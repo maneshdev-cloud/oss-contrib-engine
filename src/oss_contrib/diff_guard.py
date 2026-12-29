@@ -1,7 +1,8 @@
-"""Diff scope and secret-leak guardrails before verification/PR submission."""
+"""Diff scope, forbidden-path, binary-noise, secret-leak guardrails, and redaction."""
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from pathlib import PurePosixPath
 
@@ -20,9 +21,21 @@ _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 _SECRET_PATTERNS = [
     ("OpenAI/Anthropic-style API key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
     ("GitHub personal access token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
+    ("GitHub fine-grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    (
+        "Private key block",
+        re.compile(r"-----BEGIN (?:DSA |RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----"),
+    ),
 ]
+
+
+def redact_secrets(text: str) -> str:
+    """Mask recognized secret patterns before persisting diffs or logs."""
+    redacted = text
+    for _, pat in _SECRET_PATTERNS:
+        redacted = pat.sub("[REDACTED_SECRET]", redacted)
+    return redacted
 
 
 def _is_sensitive_path(path_str: str) -> bool:
@@ -35,6 +48,14 @@ def _is_sensitive_path(path_str: str) -> bool:
     return name.endswith(_SENSITIVE_SUFFIXES)
 
 
+def _matches_forbidden_path(path_str: str, pattern: str) -> bool:
+    norm = path_str.replace("\\", "/").removeprefix("./")
+    pat = pattern.replace("\\", "/").removeprefix("./")
+    if pat.endswith("/"):
+        return norm.startswith(pat)
+    return norm == pat or fnmatch.fnmatch(norm, pat) or norm.startswith(pat.rstrip("*") + "/")
+
+
 def evaluate_diff_safety(
     *,
     files_changed: list[str],
@@ -43,8 +64,9 @@ def evaluate_diff_safety(
     diff_text: str,
     max_files: int = 12,
     max_lines: int = 600,
+    forbidden_paths: list[str] | None = None,
 ) -> DiffCheckResult:
-    """Validate that a candidate patch is non-empty, scoped, and free of leaked secrets."""
+    """Validate that a candidate patch is non-empty, scoped, compliant, and secret-free."""
     violations: list[str] = []
 
     if not files_changed:
@@ -64,6 +86,14 @@ def evaluate_diff_safety(
     for path in files_changed:
         if _is_sensitive_path(path):
             violations.append(f"Sensitive file modified or added: {path}")
+        for forbidden in forbidden_paths or []:
+            if _matches_forbidden_path(path, forbidden):
+                violations.append(
+                    f"Modified repository forbidden path `{forbidden}` via `{path}`."
+                )
+
+    if "\x00" in diff_text:
+        violations.append("Binary or NUL-byte content detected in patch.")
 
     for line in diff_text.splitlines():
         if not line.startswith("+") or line.startswith("+++"):

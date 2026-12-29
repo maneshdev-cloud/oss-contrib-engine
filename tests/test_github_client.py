@@ -140,3 +140,80 @@ def test_api_error_raises_structured_github_api_error():
 
     assert exc_info.value.status_code == 403
     assert "rate limit" in str(exc_info.value).lower()
+
+
+def test_retries_transient_503_before_succeeding():
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(503, json={"message": "Service Unavailable"})
+        return httpx.Response(200, json={"login": "maneshdev-cloud"})
+
+    transport = httpx.MockTransport(handler)
+    http = httpx.Client(base_url="https://api.github.com", transport=transport)
+    client = GitHubClient(token="test-token", http_client=http, max_retries=2, retry_backoff_sec=0.01)
+
+    assert client.get_authenticated_user() == "maneshdev-cloud"
+    assert attempts["count"] == 2
+
+
+def test_batch_issues_have_open_prs_uses_graphql_closed_and_cross_refs():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/graphql"
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "repository": {
+                        "i10": {
+                            "closedByPullRequestsReferences": {"totalCount": 1},
+                            "timelineItems": {"nodes": []},
+                        },
+                        "i11": {
+                            "closedByPullRequestsReferences": {"totalCount": 0},
+                            "timelineItems": {
+                                "nodes": [{"source": {"state": "OPEN"}}]
+                            },
+                        },
+                        "i12": {
+                            "closedByPullRequestsReferences": {"totalCount": 0},
+                            "timelineItems": {"nodes": [{"source": {"state": "CLOSED"}}]},
+                        },
+                    }
+                }
+            },
+        )
+
+    client = _make_client(handler)
+    linked = client.batch_issues_have_open_prs("org/demo", [10, 11, 12])
+
+    assert linked == {10: True, 11: True, 12: False}
+
+
+def test_rejects_invalid_repo_full_name_and_handles_multi_label_or_union():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/org/demo/issues":
+            lbl = request.url.params.get("labels", "")
+            if lbl == "good first issue":
+                return httpx.Response(200, json=[{"number": 1, "title": "A", "labels": [{"name": "good first issue"}]}])
+            if lbl == "help wanted":
+                return httpx.Response(200, json=[{"number": 1, "title": "A", "labels": [{"name": "good first issue"}]}, {"number": 2, "title": "B", "labels": [{"name": "help wanted"}]}])
+        if request.url.path == "/search/issues":
+            return httpx.Response(
+                200,
+                json={"items": [{"title": "Upgrade to Python 3.12", "body": "Supports 3.12"}]},
+            )
+        raise AssertionError(f"Unexpected request: {request.url.path}")
+
+    client = _make_client(handler)
+    with pytest.raises(ValueError):
+        client.get_repository("../../user")
+
+    from oss_contrib.models import RepoSummary
+
+    repo = RepoSummary(full_name="org/demo", owner="org", name="demo")
+    issues = client.list_issues(repo, labels=["good first issue", "help wanted"], limit=10)
+    assert [i.number for i in issues] == [1, 2]
+    assert client.issue_has_linked_pr("org/demo", 12) is False

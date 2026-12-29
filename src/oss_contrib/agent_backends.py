@@ -1,22 +1,29 @@
-"""Pluggable coding agent backends (Claude Code, Codex, Antigravity, LLM APIs, custom)."""
+"""Pluggable coding agent backends with scrubbed env, safe paths, and multi-turn ACI tools."""
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 from pydantic import BaseModel, Field
 
 from oss_contrib.config import EngineSettings
 from oss_contrib.models import RepoGuidelines
+from oss_contrib.repo_map import build_repo_map
+from oss_contrib.sandbox import (
+    build_scrubbed_env,
+    run_popen_with_timeout,
+    select_sandbox,
+)
 
 
 class BackendUnavailableError(RuntimeError):
@@ -34,6 +41,7 @@ class AgentTask(BaseModel):
     prompt: str
     guidelines: RepoGuidelines | None = None
     previous_error: str | None = None
+    repo_map_text: str = ""
 
 
 class AgentResult(BaseModel):
@@ -89,69 +97,58 @@ def _extract_json_block(text: str) -> dict | None:
     return None
 
 
-def _collect_repo_snapshot(repo_dir: Path, max_files: int = 40, max_bytes: int = 48000) -> str:
-    """Collect a bounded directory tree and small source file snippets for API-only LLMs."""
-    skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".pytest_cache"}
-    files: list[Path] = []
-    for root, dirs, filenames in os.walk(repo_dir):
-        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
-        for fn in sorted(filenames):
-            files.append(Path(root) / fn)
-            if len(files) >= max_files:
-                break
-        if len(files) >= max_files:
-            break
-
-    lines = ["Repository files:"]
-    total = 0
-    for f in files:
-        rel = f.relative_to(repo_dir).as_posix()
-        lines.append(f"- {rel}")
-
-    lines.append("\nRelevant file contents:")
-    for f in files:
-        if f.suffix.lower() not in {
-            ".py",
-            ".ts",
-            ".tsx",
-            ".js",
-            ".jsx",
-            ".go",
-            ".rs",
-            ".md",
-            ".toml",
-            ".json",
-            ".yaml",
-            ".yml",
-        }:
-            continue
+def _validate_syntax(path: Path, content: str) -> str | None:
+    """Return an error string if a Python or JSON edit has invalid syntax."""
+    suffix = path.suffix.lower()
+    if suffix == ".py":
         try:
-            content = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if len(content) > 6000:
-            content = content[:6000] + "\n... [truncated]"
-        chunk = f"\n--- {f.relative_to(repo_dir).as_posix()} ---\n{content}\n"
-        if total + len(chunk) > max_bytes:
-            break
-        lines.append(chunk)
-        total += len(chunk)
-    return "\n".join(lines)
+            ast.parse(content)
+        except SyntaxError as exc:
+            return f"Python syntax error in {path.name} line {exc.lineno}: {exc.msg}"
+    elif suffix == ".json":
+        try:
+            json.loads(content)
+        except ValueError as exc:
+            return f"JSON syntax error in {path.name}: {exc}"
+    return None
+
+
+def _quote_shell_path(p: Path) -> str:
+    s = str(p)
+    if os.name == "nt":
+        return '"' + s.replace('"', '\\"') + '"'
+    import shlex
+
+    return shlex.quote(s)
+
+
+def _write_prompt_pointer(prompt: str) -> tuple[Path, str]:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", delete=False, suffix=".md"
+    ) as tmp:
+        tmp.write(prompt)
+        prompt_path = Path(tmp.name)
+    short_prompt = (
+        f"Read the full task instructions and repository context from `{prompt_path}` and solve the issue cleanly."
+        if len(prompt) > 6000
+        else prompt
+    )
+    return prompt_path, short_prompt
 
 
 class ClaudeCliBackend:
-    """Runs Claude Code CLI non-interactively against the checked-out fork."""
+    """Runs Claude Code CLI non-interactively with scrubbed environment."""
 
     name = "claude"
 
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or _find_cli("claude") or "claude"
 
-    def build_command(self, task: AgentTask) -> list[str]:
+    def build_command(self, task: AgentTask, *, prompt_override: str | None = None) -> list[str]:
         return [
             self.executable,
             "-p",
-            task.prompt,
+            prompt_override if prompt_override is not None else task.prompt,
             "--output-format",
             "json",
             "--permission-mode",
@@ -159,28 +156,23 @@ class ClaudeCliBackend:
         ]
 
     def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
-        cmd = self.build_command(task)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(task.repo_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-        )
-        raw = (proc.stdout or proc.stderr).strip()
-        summary = raw
-        parsed = _extract_json_block(proc.stdout or "")
-        if parsed and "result" in parsed:
-            summary = str(parsed["result"])
-        return AgentResult(
-            backend_name=self.name,
-            success=proc.returncode == 0,
-            summary=summary[:4000],
-            raw_output=raw[-6000:],
-        )
+        prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
+        try:
+            cmd = self.build_command(task, prompt_override=short_prompt)
+            env = build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"})
+            rc, raw = run_popen_with_timeout(
+                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
+            )
+            parsed = _extract_json_block(raw)
+            summary = str(parsed["result"]) if parsed and "result" in parsed else raw
+            return AgentResult(
+                backend_name=self.name,
+                success=rc == 0,
+                summary=summary[:4000],
+                raw_output=raw[-6000:],
+            )
+        finally:
+            prompt_file.unlink(missing_ok=True)
 
 
 class CodexCliBackend:
@@ -191,7 +183,13 @@ class CodexCliBackend:
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or _find_cli("codex") or "codex"
 
-    def build_command(self, task: AgentTask, *, last_message_file: Path) -> list[str]:
+    def build_command(
+        self,
+        task: AgentTask,
+        *,
+        last_message_file: Path,
+        prompt_override: str | None = None,
+    ) -> list[str]:
         return [
             self.executable,
             "exec",
@@ -202,51 +200,48 @@ class CodexCliBackend:
             "--json",
             "-o",
             str(last_message_file),
-            task.prompt,
+            prompt_override if prompt_override is not None else task.prompt,
         ]
 
     def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tmp:
             last_msg_path = Path(tmp.name)
+        prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
         try:
-            cmd = self.build_command(task, last_message_file=last_msg_path)
-            proc = subprocess.run(
-                cmd,
-                cwd=str(task.repo_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
+            cmd = self.build_command(
+                task, last_message_file=last_msg_path, prompt_override=short_prompt
+            )
+            env = build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"})
+            rc, raw = run_popen_with_timeout(
+                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
             )
             last_msg = ""
             if last_msg_path.exists():
                 last_msg = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
-            raw = (proc.stdout or proc.stderr).strip()
             return AgentResult(
                 backend_name=self.name,
-                success=proc.returncode == 0,
+                success=rc == 0,
                 summary=(last_msg or raw)[:4000],
                 raw_output=raw[-6000:],
             )
         finally:
             last_msg_path.unlink(missing_ok=True)
+            prompt_file.unlink(missing_ok=True)
 
 
 class AgyCliBackend:
-    """Runs Antigravity CLI non-interactively against the workspace."""
+    """Runs Antigravity CLI non-interactively with scrubbed environment."""
 
     name = "agy"
 
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or _find_cli("agy") or "agy"
 
-    def build_command(self, task: AgentTask) -> list[str]:
+    def build_command(self, task: AgentTask, *, prompt_override: str | None = None) -> list[str]:
         return [
             self.executable,
             "-p",
-            task.prompt,
+            prompt_override if prompt_override is not None else task.prompt,
             "--output-format",
             "json",
             "--mode",
@@ -254,30 +249,27 @@ class AgyCliBackend:
         ]
 
     def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
-        cmd = self.build_command(task)
-        proc = subprocess.run(
-            cmd,
-            cwd=str(task.repo_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-        )
-        raw = (proc.stdout or proc.stderr).strip()
-        parsed = _extract_json_block(proc.stdout or "")
-        summary = str(parsed.get("result", raw)) if parsed else raw
-        return AgentResult(
-            backend_name=self.name,
-            success=proc.returncode == 0,
-            summary=summary[:4000],
-            raw_output=raw[-6000:],
-        )
+        prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
+        try:
+            cmd = self.build_command(task, prompt_override=short_prompt)
+            env = build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+            rc, raw = run_popen_with_timeout(
+                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
+            )
+            parsed = _extract_json_block(raw)
+            summary = str(parsed.get("result", raw)) if parsed else raw
+            return AgentResult(
+                backend_name=self.name,
+                success=rc == 0,
+                summary=summary[:4000],
+                raw_output=raw[-6000:],
+            )
+        finally:
+            prompt_file.unlink(missing_ok=True)
 
 
 class CommandBackend:
-    """Runs a user-supplied shell command template with {prompt_file} and {repo_dir}."""
+    """Runs a user-supplied shell command template with scrubbed env and quoted placeholders."""
 
     name = "command"
 
@@ -291,25 +283,16 @@ class CommandBackend:
             tmp.write(task.prompt)
             prompt_file = Path(tmp.name)
         try:
-            cmd = self.template.format(
-                prompt_file=str(prompt_file),
-                repo_dir=str(task.repo_dir),
+            cmd = self.template.replace(
+                "{prompt_file}", _quote_shell_path(prompt_file)
+            ).replace("{repo_dir}", _quote_shell_path(task.repo_dir))
+            env = build_scrubbed_env()
+            rc, combined = run_popen_with_timeout(
+                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=True
             )
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(task.repo_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                check=False,
-            )
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
             return AgentResult(
                 backend_name=self.name,
-                success=proc.returncode == 0,
+                success=rc == 0,
                 summary=combined[:4000],
                 raw_output=combined[-6000:],
             )
@@ -328,8 +311,94 @@ class _StructuredPatchResponse(BaseModel):
     deletes: list[str] = Field(default_factory=list)
 
 
+_ACI_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files inside a subdirectory of the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {"subdir": {"type": "string", "default": "."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Search for a literal or regex pattern across source files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"pattern": {"type": "string"}},
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file_range",
+            "description": "Read a bounded 1-indexed line range of a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer", "default": 120},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace_in_file",
+            "description": "Replace an exact unique string in an existing file with syntax validation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file with syntax validation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_check",
+            "description": "Run a safe test or lint command inside the isolated sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+
 class OpenAICompatibleBackend:
-    """Direct REST LLM backend applying validated structured file edits."""
+    """Multi-turn tool-calling ACI agent over OpenAI-compatible chat completions."""
 
     name = "llm_api"
 
@@ -340,79 +409,287 @@ class OpenAICompatibleBackend:
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         http_client: httpx.Client | None = None,
+        max_turns: int = 10,
+        sandbox_mode: str = "local",
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.max_turns = max(1, max_turns)
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(base_url=self.base_url, timeout=120.0)
+        self._sandbox = select_sandbox(sandbox_mode)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def _safe_target_path(self, repo_dir: Path, rel_path: str) -> Path:
         root = repo_dir.resolve()
-        target = (root / rel_path).resolve()
-        if not str(target).startswith(str(root) + os.sep) and target != root:
+        candidate = root / rel_path
+        if candidate.is_symlink():
+            raise ValueError(f"Symlink targets are forbidden: {rel_path}")
+        target = candidate.resolve()
+        if not target.is_relative_to(root):
             raise ValueError(f"Unsafe path outside repository root: {rel_path}")
+        rel_parts = target.relative_to(root).parts
+        if ".git" in rel_parts:
+            raise ValueError(f"Modifying .git directory is forbidden: {rel_path}")
         return target
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
-        snapshot = _collect_repo_snapshot(task.repo_dir)
-        system_prompt = (
-            "You are an autonomous open-source contributor. "
-            "Respond ONLY with valid JSON matching: "
-            '{"summary": string, "edits": [{"path": relative_path, "content": full_file_text}], "deletes": [relative_path]}. '
-            "Keep edits minimal, clean, and include unit tests."
-        )
-        user_prompt = f"{task.prompt}\n\n{snapshot}"
-        resp = self._client.post(
-            "/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "model": self.model,
-                "temperature": 0.1,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=float(timeout_sec),
-        )
-        if resp.status_code >= 400:
-            return AgentResult(
-                backend_name=self.name,
-                success=False,
-                summary=f"LLM API error {resp.status_code}",
-                raw_output=resp.text[:3000],
-            )
-        data = resp.json()
-        raw_text = (
-            data.get("choices", [{}])[0].get("message", {}).get("content", "")
-            if isinstance(data, dict)
-            else ""
-        )
+    def _execute_aci_tool(self, repo_dir: Path, name: str, args: dict[str, Any]) -> str:
+        skip = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"}
+        root_resolved = repo_dir.resolve()
+        try:
+            if name == "list_files":
+                subdir = str(args.get("subdir") or ".")
+                base = (
+                    root_resolved
+                    if subdir in (".", "")
+                    else self._safe_target_path(repo_dir, subdir)
+                )
+                if not base.is_dir():
+                    return f"Not a directory: {subdir}"
+                found: list[str] = []
+                for walk_root, dirs, files in os.walk(base, followlinks=False):
+                    dirs[:] = sorted(
+                        d for d in dirs if d not in skip and not (Path(walk_root) / d).is_symlink()
+                    )
+                    for fn in sorted(files):
+                        fp = Path(walk_root) / fn
+                        if fp.is_symlink() or not fp.resolve().is_relative_to(root_resolved):
+                            continue
+                        found.append(fp.relative_to(root_resolved).as_posix())
+                        if len(found) >= 80:
+                            return "\n".join(found) + "\n... [truncated]"
+                return "\n".join(found) or "(empty)"
+
+            if name == "search_code":
+                pattern = args.get("pattern")
+                if not isinstance(pattern, str) or not pattern:
+                    return "Tool error: 'pattern' string is required."
+                pat = re.compile(pattern)
+                hits: list[str] = []
+                for walk_root, dirs, files in os.walk(root_resolved, followlinks=False):
+                    dirs[:] = sorted(
+                        d for d in dirs if d not in skip and not (Path(walk_root) / d).is_symlink()
+                    )
+                    for fn in sorted(files):
+                        p = Path(walk_root) / fn
+                        if p.is_symlink() or not p.resolve().is_relative_to(root_resolved):
+                            continue
+                        try:
+                            text = p.read_text(encoding="utf-8", errors="ignore")
+                        except OSError:
+                            continue
+                        for lineno, line in enumerate(text.splitlines(), start=1):
+                            if pat.search(line):
+                                rel = p.relative_to(root_resolved).as_posix()
+                                hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
+                                if len(hits) >= 40:
+                                    return "\n".join(hits)
+                return "\n".join(hits) or "No matches found."
+
+            if name == "read_file_range":
+                path_arg = args.get("path")
+                if not isinstance(path_arg, str) or not path_arg:
+                    return "Tool error: 'path' string is required."
+                target = self._safe_target_path(repo_dir, path_arg)
+                if not target.is_file():
+                    return f"File not found: {path_arg}"
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                start = max(1, int(args.get("start_line", 1)))
+                end = min(len(lines), int(args.get("end_line", start + 119)))
+                numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1)]
+                return "\n".join(numbered) or "(empty range)"
+
+            if name == "replace_in_file":
+                path_arg = args.get("path")
+                old_text = args.get("old_text")
+                new_text = args.get("new_text")
+                if not all(isinstance(v, str) for v in (path_arg, old_text, new_text)):
+                    return "Tool error: path, old_text, and new_text strings are required."
+                target = self._safe_target_path(repo_dir, str(path_arg))
+                if not target.is_file():
+                    return f"File not found: {path_arg}"
+                content = target.read_text(encoding="utf-8", errors="replace")
+                count = content.count(str(old_text))
+                if count == 0:
+                    return f"old_text not found in {path_arg}"
+                if count > 1:
+                    return f"old_text matched {count} times; provide more surrounding lines."
+                updated = content.replace(str(old_text), str(new_text), 1)
+                syntax_err = _validate_syntax(target, updated)
+                if syntax_err:
+                    return f"Edit rejected: {syntax_err}"
+                target.write_text(updated, encoding="utf-8")
+                return f"Updated {path_arg} successfully."
+
+            if name == "write_file":
+                path_arg = args.get("path")
+                content = args.get("content")
+                if not isinstance(path_arg, str) or not isinstance(content, str):
+                    return "Tool error: path and content strings are required."
+                target = self._safe_target_path(repo_dir, path_arg)
+                syntax_err = _validate_syntax(target, content)
+                if syntax_err:
+                    return f"Write rejected: {syntax_err}"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                return f"Wrote {path_arg} successfully."
+
+            if name == "run_check":
+                command = args.get("command")
+                if not isinstance(command, str) or not command.strip():
+                    return "Tool error: command string is required."
+                res = self._sandbox.run(command, cwd=repo_dir, timeout_sec=120)
+                return f"exit={res.exit_code} ({res.duration_sec}s)\n{res.output_tail}"
+
+            return f"Unknown tool: {name}"
+        except (OSError, ValueError, KeyError, TypeError, re.error) as exc:
+            return f"Tool error: {exc}"
+
+    def _apply_json_fallback(self, repo_dir: Path, raw_text: str) -> AgentResult:
         parsed = _extract_json_block(raw_text)
         if not parsed:
             return AgentResult(
                 backend_name=self.name,
                 success=False,
-                summary="Model did not return valid JSON edits.",
+                summary="Model did not return tool calls or valid JSON edits.",
                 raw_output=raw_text[:4000],
             )
-
         patch = _StructuredPatchResponse.model_validate(parsed)
+
+        # Validate ALL targets & syntax before writing anything to disk
+        validated_writes: list[tuple[Path, str]] = []
+        validated_deletes: list[Path] = []
         for edit in patch.edits:
-            target = self._safe_target_path(task.repo_dir, edit.path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(edit.content, encoding="utf-8")
+            target = self._safe_target_path(repo_dir, edit.path)
+            syntax_err = _validate_syntax(target, edit.content)
+            if syntax_err:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary=syntax_err,
+                    raw_output=raw_text[:4000],
+                )
+            validated_writes.append((target, edit.content))
         for del_path in patch.deletes:
-            target = self._safe_target_path(task.repo_dir, del_path)
+            validated_deletes.append(self._safe_target_path(repo_dir, del_path))
+
+        for target, content in validated_writes:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        for target in validated_deletes:
             if target.is_file():
                 target.unlink()
 
         return AgentResult(
             backend_name=self.name,
             success=True,
-            summary=patch.summary or f"Applied {len(patch.edits)} file edits.",
+            summary=patch.summary or f"Applied {len(validated_writes)} file edits.",
             raw_output=raw_text[:4000],
+        )
+
+    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+        deadline = time.monotonic() + float(timeout_sec)
+        repo_map = (
+            task.repo_map_text
+            or build_repo_map(
+                task.repo_dir,
+                query_text=f"{task.issue_title}\n{task.issue_body}",
+            ).map_text
+        )
+        system_prompt = (
+            "You are a senior autonomous open-source contributor. "
+            "Use the provided file/search/edit/check tools to inspect the repository, "
+            "apply minimal surgical fixes, add unit tests, and run local verification. "
+            "If tool calls are unavailable, respond with JSON: "
+            '{"summary": string, "edits": [{"path": relative_path, "content": full_file_text}], "deletes": []}.'
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"{task.prompt}\n\n{repo_map}"},
+        ]
+
+        last_content = ""
+        for _turn in range(self.max_turns):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary=f"Agent exceeded overall timeout ({timeout_sec}s).",
+                    raw_output=last_content[:4000],
+                )
+            resp = self._client.post(
+                "/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "temperature": 0.1,
+                    "tools": _ACI_TOOLS,
+                    "messages": messages,
+                },
+                timeout=max(5.0, min(remaining, 120.0)),
+            )
+            if resp.status_code >= 400:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary=f"LLM API error {resp.status_code}",
+                    raw_output=resp.text[:3000],
+                )
+            data = resp.json()
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary="LLM response contained no choices.",
+                    raw_output=str(data)[:3000],
+                )
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content") or "")
+            tool_calls = msg.get("tool_calls") or []
+            if content:
+                last_content = content
+
+            if not tool_calls:
+                parsed = _extract_json_block(content)
+                if parsed and ("edits" in parsed or "deletes" in parsed):
+                    return self._apply_json_fallback(task.repo_dir, content)
+                return AgentResult(
+                    backend_name=self.name,
+                    success=True,
+                    summary=(last_content or "Completed multi-turn tool execution.")[:4000],
+                    raw_output=last_content[:4000],
+                )
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn_obj = tc.get("function") or {}
+                fn_name = str(fn_obj.get("name") or "")
+                raw_args = fn_obj.get("arguments") or "{}"
+                try:
+                    loaded = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    parsed_args = loaded if isinstance(loaded, dict) else {}
+                except ValueError:
+                    parsed_args = {}
+                tool_out = self._execute_aci_tool(task.repo_dir, fn_name, parsed_args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", fn_name),
+                        "content": tool_out,
+                    }
+                )
+
+        return AgentResult(
+            backend_name=self.name,
+            success=False,
+            summary=(last_content or f"Reached max tool turns ({self.max_turns}) without finishing.")[:4000],
+            raw_output=last_content[:4000],
         )
 
 
@@ -420,7 +697,7 @@ def detect_available_backends(settings: EngineSettings | None = None) -> dict[st
     """Return availability map for installed CLI and API backends."""
     cfg = settings or EngineSettings()
     api_key = (
-        cfg.llm_api_key
+        cfg.get_llm_api_key()
         or os.environ.get("OPENAI_API_KEY")
         or os.environ.get("OPENROUTER_API_KEY")
     )
@@ -475,7 +752,7 @@ def resolve_backend(
         return AgyCliBackend(exe)
     if name == "llm_api":
         api_key = (
-            cfg.llm_api_key
+            cfg.get_llm_api_key()
             or os.environ.get("OPENAI_API_KEY")
             or os.environ.get("OPENROUTER_API_KEY")
         )
@@ -489,6 +766,12 @@ def resolve_backend(
             else "https://api.openai.com/v1"
         )
         model = cfg.llm_model or "gpt-4o-mini"
-        return OpenAICompatibleBackend(api_key=api_key, model=model, base_url=base_url)
+        return OpenAICompatibleBackend(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            max_turns=cfg.max_agent_tool_turns,
+            sandbox_mode=cfg.sandbox_mode,
+        )
 
     raise BackendUnavailableError(f"Unknown backend: {backend_name}")

@@ -76,3 +76,112 @@ async def test_dashboard_lists_runs_serves_ui_and_rejects_run(tmp_path):
         reject_resp = await client.post("/api/runs/dash-1/reject", json={"reason": "Skip for now"})
         assert reject_resp.status_code == 200
         assert reject_resp.json()["status"] == "rejected"
+
+        metrics_resp = await client.get("/api/metrics")
+        assert metrics_resp.status_code == 200
+        assert metrics_resp.json()["total"] == 1
+        assert metrics_resp.json()["by_status"]["rejected"] == 1
+
+
+def test_dashboard_discover_endpoint_returns_policy_enriched_candidates(tmp_path):
+    from oss_contrib.models import IssueCandidate, RepoSummary
+
+    class _FakeDashGitHub:
+        def search_repositories(self, query, limit=10):
+            return [
+                RepoSummary(
+                    full_name="org/demo",
+                    owner="org",
+                    name="demo",
+                    license_spdx="MIT",
+                    has_issues=True,
+                )
+            ]
+
+        def list_issues(self, repo, *, labels=None, limit=20):
+            return [
+                IssueCandidate(
+                    repo=repo,
+                    number=12,
+                    title="Fix empty flag crash",
+                    body="Steps to reproduce:\n```bash\ndemo --flag ''\n```",
+                    labels=["good first issue"],
+                )
+            ]
+
+        def issue_has_linked_pr(self, repo_full_name, issue_number):
+            return False
+
+        def get_file_content(self, repo_full_name, path, *, ref=None):
+            if path == "CONTRIBUTING.md":
+                return "No AI-generated pull requests allowed.\n"
+            return None
+
+        def list_directory(self, repo_full_name, path="", *, ref=None):
+            return []
+
+    store = RunStore(tmp_path / "disc.db")
+    app_inst = create_dashboard_app(store=store, github=_FakeDashGitHub())
+
+    import asyncio
+
+    async def _call():
+        transport = httpx.ASGITransport(app=app_inst)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.post("/api/discover", json={"language": "python", "limit": 3})
+
+    resp = asyncio.run(_call())
+    assert resp.status_code == 200
+    cands = resp.json()["candidates"]
+    assert len(cands) == 1
+    assert cands[0]["repo"] == "org/demo"
+    assert cands[0]["ai_policy"] == "restricted_human_only"
+    assert cands[0]["eligible"] is False
+
+
+@pytest.mark.asyncio
+async def test_dashboard_blocks_dns_rebinding_cross_site_csrf_and_unauthenticated_token(tmp_path):
+    from oss_contrib.config import EngineSettings
+
+    settings = EngineSettings(db_path=tmp_path / "sec.db", dashboard_token="secret-dash-tok")
+    store = RunStore(settings.db_path)
+    store.save_run(
+        ContributionRun(
+            run_id="sec-1",
+            status=RunStatus.AWAITING_APPROVAL,
+            mode=SubmissionMode.REVIEW_GATE,
+            backend="mock",
+            repo_full_name="org/demo",
+            issue_number=1,
+            issue_title="<script>alert(1)</script>",
+        )
+    )
+    app_inst = create_dashboard_app(settings=settings, store=store)
+    transport = httpx.ASGITransport(app=app_inst)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Invalid Host header (DNS rebinding) blocked
+        bad_host = await client.get("/api/runs", headers={"Host": "evil.example.com"})
+        assert bad_host.status_code == 403
+
+        # 2. Cross-site Sec-Fetch-Site blocked
+        csrf = await client.post(
+            "/api/runs/sec-1/reject",
+            json={"reason": "csrf"},
+            headers={"Sec-Fetch-Site": "cross-site", "Authorization": "Bearer secret-dash-tok"},
+        )
+        assert csrf.status_code == 403
+
+        # 3. Missing bearer token when configured returns 401
+        unauth = await client.post("/api/runs/sec-1/reject", json={"reason": "no-auth"})
+        assert unauth.status_code == 401
+
+        # 4. Valid bearer token + local Host succeeds
+        ok = await client.post(
+            "/api/runs/sec-1/reject",
+            json={"reason": "valid"},
+            headers={"Authorization": "Bearer secret-dash-tok"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "rejected"
+

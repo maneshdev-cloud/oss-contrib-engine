@@ -33,3 +33,11 @@ def test_store_saves_retrieves_updates_and_lists_runs(tmp_path):
     assert len(runs) == 1
     assert runs[0].status == RunStatus.AWAITING_APPROVAL
     assert runs[0].branch_name == "contrib/issue-10-fix"
+
+    # Verify atomic transition claim prevents double submission races
+    assert store.claim_for_submission("run-001", (RunStatus.AWAITING_APPROVAL,)) is True
+    assert store.claim_for_submission("run-001", (RunStatus.AWAITING_APPROVAL,)) is False
+
+    # Verify connections are closed cleanly so db file can be removed on Windows
+    db_path.unlink()
+    assert not db_path.exists()

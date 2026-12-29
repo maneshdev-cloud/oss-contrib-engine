@@ -257,3 +257,64 @@ def test_pipeline_self_corrects_on_test_failure_stages_and_approves_to_pr_and_me
     gh.merged = True
     watched = pipeline.watch_run(run.run_id)
     assert watched["run"].status == RunStatus.MERGED
+
+    # Second approval of an already-opened PR must be rejected atomically
+    import pytest
+
+    with pytest.raises(ValueError):
+        pipeline.approve_and_submit(run.run_id)
+
+
+def test_pipeline_redacts_caught_secrets_from_artifacts_and_db(tmp_path):
+    upstream_bare, fork_bare = _create_test_upstream_and_fork(
+        tmp_path,
+        contributing_text="AI-assisted PRs are allowed if disclosed.\n",
+    )
+    repo = RepoSummary(
+        full_name="org/leakcheck",
+        owner="org",
+        name="leakcheck",
+        clone_url=str(upstream_bare),
+        license_spdx="MIT",
+    )
+    issue = IssueCandidate(
+        repo=repo,
+        number=8,
+        title="Update config",
+        body="Update calc",
+        labels=["bug"],
+    )
+    gh = _FakePipelineGitHub(
+        repo=repo,
+        issue=issue,
+        files={"CONTRIBUTING.md": "AI-assisted PRs are allowed if disclosed.\n"},
+        fork_url=str(fork_bare),
+    )
+
+    def leak_agent(repo_dir: Path) -> str:
+        (repo_dir / "calc.py").write_text(
+            "API_KEY = 'github_pat_11AAAAAA00000000000000_ABCDEFGHIJKLMNOPQRSTUVWXYZ'\n",
+            encoding="utf-8",
+        )
+        return "Attempted edit"
+
+    settings = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+        max_fix_attempts=0,
+    )
+    store = RunStore(settings.db_path)
+    pipeline = ContributionPipeline(github=gh, settings=settings, store=store)
+
+    run = pipeline.run_auto(
+        DiscoverFilter(explicit_repos=["org/leakcheck"], limit=1),
+        backend=ScriptedMockBackend(leak_agent),
+        mode=SubmissionMode.READY_PR,
+    )[0]
+
+    assert run.status == RunStatus.FAILED_VERIFICATION
+    assert "github_pat_" not in run.diff_patch
+    assert "[REDACTED_SECRET]" in run.diff_patch
+    saved_json = (settings.artifacts_dir / run.run_id / "run.json").read_text(encoding="utf-8")
+    assert "github_pat_" not in saved_json

@@ -1,18 +1,23 @@
-"""GitHub REST API client with gh CLI token auto-discovery."""
+"""GitHub REST & GraphQL API client with input validation, retry/backoff, and resource cleanup."""
 
 from __future__ import annotations
 
 import base64
+import binascii
 import os
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
 from oss_contrib.models import IssueCandidate, RepoSummary
+
+_RETRYABLE_STATUSES = {429, 502, 503, 504}
+_VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class GitHubAPIError(RuntimeError):
@@ -23,6 +28,14 @@ class GitHubAPIError(RuntimeError):
         self.message = message
         self.url = url
         super().__init__(f"GitHub API error {status_code} ({url}): {message}")
+
+
+def validate_repo_full_name(repo_full_name: str) -> str:
+    """Validate owner/repo format to prevent path traversal or URL injection."""
+    cleaned = repo_full_name.strip()
+    if not _VALID_REPO_RE.match(cleaned) or ".." in cleaned.split("/"):
+        raise ValueError(f"Invalid GitHub repository slug: {repo_full_name!r}")
+    return cleaned
 
 
 def find_gh_executable() -> str | None:
@@ -72,6 +85,8 @@ def _parse_repo_summary(item: dict[str, Any]) -> RepoSummary:
     license_obj = item.get("license") or {}
     full_name = item["full_name"]
     owner = owner_obj.get("login") or full_name.split("/")[0]
+    raw_spdx = license_obj.get("spdx_id") if isinstance(license_obj, dict) else None
+    spdx = None if not raw_spdx or raw_spdx == "NOASSERTION" else str(raw_spdx)
     return RepoSummary(
         full_name=full_name,
         owner=owner,
@@ -81,7 +96,7 @@ def _parse_repo_summary(item: dict[str, Any]) -> RepoSummary:
         stars=int(item.get("stargazers_count") or 0),
         language=item.get("language") or "",
         topics=list(item.get("topics") or []),
-        license_spdx=license_obj.get("spdx_id") if isinstance(license_obj, dict) else None,
+        license_spdx=spdx,
         archived=bool(item.get("archived", False)),
         disabled=bool(item.get("disabled", False)),
         has_issues=bool(item.get("has_issues", True)),
@@ -92,30 +107,37 @@ def _parse_repo_summary(item: dict[str, Any]) -> RepoSummary:
 
 
 class GitHubClient:
-    """Thin, testable GitHub REST API v3 client."""
+    """Thin, testable GitHub REST & GraphQL API client."""
 
     def __init__(
         self,
         token: str | None = None,
         http_client: httpx.Client | None = None,
+        max_retries: int = 3,
+        retry_backoff_sec: float = 0.5,
     ) -> None:
         self._token = resolve_github_token(token)
-        headers = {
+        self._max_retries = max(0, max_retries)
+        self._retry_backoff_sec = max(0.0, retry_backoff_sec)
+        self._default_headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "oss-contrib-engine/0.1.0",
+            "User-Agent": "oss-contrib-engine/0.2.0",
         }
         if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+            self._default_headers["Authorization"] = f"Bearer {self._token}"
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             base_url="https://api.github.com",
-            headers=headers,
+            headers=self._default_headers,
             timeout=30.0,
         )
-        if http_client is not None and self._token:
-            self._client.headers.setdefault("Authorization", f"Bearer {self._token}")
-            self._client.headers.setdefault("Accept", "application/vnd.github+json")
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     @property
     def has_token(self) -> bool:
@@ -124,7 +146,7 @@ class GitHubClient:
 
     @property
     def token(self) -> str | None:
-        """Return configured token (for git credential helper use only)."""
+        """Return configured token (for git credential env use only)."""
         return self._token
 
     def close(self) -> None:
@@ -141,7 +163,28 @@ class GitHubClient:
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
     ) -> Any:
-        resp = self._client.request(method, path, params=params, json=json_body)
+        headers = None if self._owns_client else dict(self._default_headers)
+        resp: httpx.Response | None = None
+        for attempt in range(self._max_retries + 1):
+            resp = self._client.request(
+                method, path, params=params, json=json_body, headers=headers
+            )
+            is_rate_limited = resp.status_code == 403 and (
+                "retry-after" in {k.lower() for k in resp.headers}
+                or "rate limit" in resp.text.lower()
+            )
+            if (resp.status_code in _RETRYABLE_STATUSES or is_rate_limited) and attempt < self._max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                delay = (
+                    float(retry_after)
+                    if retry_after and retry_after.isdigit()
+                    else self._retry_backoff_sec * (2**attempt)
+                )
+                time.sleep(min(delay, 10.0))
+                continue
+            break
+
+        assert resp is not None
         if allow_404 and resp.status_code == 404:
             return None
         if resp.status_code >= 400:
@@ -153,7 +196,10 @@ class GitHubClient:
             raise GitHubAPIError(resp.status_code, message, str(resp.url))
         if not resp.content:
             return {}
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise GitHubAPIError(resp.status_code, f"Invalid JSON response: {exc}", str(resp.url)) from exc
 
     def get_authenticated_user(self) -> str:
         """Return the login handle of the authenticated GitHub account."""
@@ -162,7 +208,8 @@ class GitHubClient:
 
     def get_repository(self, full_name: str) -> RepoSummary:
         """Fetch repository metadata by owner/repo."""
-        data = self._request("GET", f"/repos/{full_name}")
+        clean = validate_repo_full_name(full_name)
+        data = self._request("GET", f"/repos/{clean}")
         return _parse_repo_summary(data)
 
     def search_repositories(self, query: str, limit: int = 10) -> list[RepoSummary]:
@@ -181,39 +228,53 @@ class GitHubClient:
         labels: list[str] | None = None,
         limit: int = 20,
     ) -> list[IssueCandidate]:
-        """List open issues (excluding pull requests) for a repository."""
-        params: dict[str, Any] = {"state": "open", "per_page": min(limit * 2, 100)}
-        if labels:
-            params["labels"] = ",".join(labels)
-        items = self._request("GET", f"/repos/{repo.full_name}/issues", params=params)
+        """List open issues (unioning across labels when multiple are passed)."""
+        clean = validate_repo_full_name(repo.full_name)
+        label_queries: list[str | None] = (
+            list(labels) if labels and len(labels) > 1 else [",".join(labels) if labels else None]
+        )
+        seen_numbers: set[int] = set()
         results: list[IssueCandidate] = []
-        for item in items:
-            if "pull_request" in item:
-                continue
-            results.append(
-                IssueCandidate(
-                    repo=repo,
-                    number=int(item["number"]),
-                    title=item.get("title") or "",
-                    body=item.get("body") or "",
-                    labels=[lbl["name"] for lbl in item.get("labels", []) if "name" in lbl],
-                    state=item.get("state") or "open",
-                    assignees=[a["login"] for a in item.get("assignees", []) if "login" in a],
-                    comments_count=int(item.get("comments") or 0),
-                    created_at=item.get("created_at") or "",
-                    updated_at=item.get("updated_at") or "",
-                    html_url=item.get("html_url")
-                    or f"https://github.com/{repo.full_name}/issues/{item['number']}",
+
+        for lbl in label_queries:
+            params: dict[str, Any] = {"state": "open", "per_page": min(limit * 2, 100)}
+            if lbl:
+                params["labels"] = lbl
+            items = self._request("GET", f"/repos/{clean}/issues", params=params)
+            for item in items:
+                if "pull_request" in item:
+                    continue
+                num = int(item["number"])
+                if num in seen_numbers:
+                    continue
+                seen_numbers.add(num)
+                results.append(
+                    IssueCandidate(
+                        repo=repo,
+                        number=num,
+                        title=item.get("title") or "",
+                        body=item.get("body") or "",
+                        labels=[lbl_obj["name"] for lbl_obj in item.get("labels", []) if "name" in lbl_obj],
+                        state=item.get("state") or "open",
+                        assignees=[a["login"] for a in item.get("assignees", []) if "login" in a],
+                        comments_count=int(item.get("comments") or 0),
+                        created_at=item.get("created_at") or "",
+                        updated_at=item.get("updated_at") or "",
+                        html_url=item.get("html_url")
+                        or f"https://github.com/{clean}/issues/{num}",
+                    )
                 )
-            )
-            if len(results) >= limit:
-                break
+                if len(results) >= limit:
+                    return results
         return results
 
     def get_issue(self, repo_full_name: str, issue_number: int) -> IssueCandidate:
         """Fetch a single issue along with its parent repository metadata."""
-        repo = self.get_repository(repo_full_name)
-        item = self._request("GET", f"/repos/{repo_full_name}/issues/{issue_number}")
+        clean = validate_repo_full_name(repo_full_name)
+        repo = self.get_repository(clean)
+        item = self._request("GET", f"/repos/{clean}/issues/{issue_number}")
+        if "pull_request" in item:
+            raise ValueError(f"{clean}#{issue_number} is a pull request, not an issue.")
         return IssueCandidate(
             repo=repo,
             number=int(item["number"]),
@@ -226,14 +287,15 @@ class GitHubClient:
             created_at=item.get("created_at") or "",
             updated_at=item.get("updated_at") or "",
             html_url=item.get("html_url")
-            or f"https://github.com/{repo_full_name}/issues/{issue_number}",
+            or f"https://github.com/{clean}/issues/{issue_number}",
         )
 
     def get_issue_comments(self, repo_full_name: str, issue_number: int) -> list[dict[str, str]]:
         """Return comments on an issue as author/body dicts."""
+        clean = validate_repo_full_name(repo_full_name)
         items = self._request(
             "GET",
-            f"/repos/{repo_full_name}/issues/{issue_number}/comments",
+            f"/repos/{clean}/issues/{issue_number}/comments",
             params={"per_page": 30},
         )
         return [
@@ -246,36 +308,112 @@ class GitHubClient:
         ]
 
     def issue_has_linked_pr(self, repo_full_name: str, issue_number: int) -> bool:
-        """Check whether an open PR already references this issue."""
-        q = f"repo:{repo_full_name} is:pr is:open {issue_number}"
-        data = self._request("GET", "/search/issues", params={"q": q, "per_page": 5})
-        return int(data.get("total_count") or 0) > 0
+        """Check whether an open PR explicitly references #issue_number."""
+        clean = validate_repo_full_name(repo_full_name)
+        q = f"repo:{clean} is:pr is:open #{issue_number}"
+        data = self._request("GET", "/search/issues", params={"q": q, "per_page": 10})
+        exact_pat = re.compile(
+            rf"(?:(?:#|gh-){issue_number}(?!\d)|/issues/{issue_number}(?!\d))",
+            re.IGNORECASE,
+        )
+        for item in data.get("items", []):
+            text = f"{item.get('title', '')}\n{item.get('body', '')}"
+            if exact_pat.search(text):
+                return True
+        return False
+
+    def batch_issues_have_open_prs(
+        self, repo_full_name: str, issue_numbers: list[int]
+    ) -> dict[int, bool]:
+        """Batch-check open linked/closing PRs via GraphQL, falling back cleanly to REST."""
+        clean = validate_repo_full_name(repo_full_name)
+        if not issue_numbers:
+            return {}
+        if not self.has_token:
+            return {n: self.issue_has_linked_pr(clean, n) for n in issue_numbers}
+
+        owner, name = clean.split("/", 1)
+        issue_blocks = "\n".join(
+            f"""
+            i{num}: issue(number: {int(num)}) {{
+              closedByPullRequestsReferences(first: 5, includeClosedPrs: false) {{ totalCount }}
+              timelineItems(first: 10, itemTypes: [CROSS_REFERENCED_EVENT]) {{
+                nodes {{
+                  ... on CrossReferencedEvent {{
+                    source {{
+                      ... on PullRequest {{ state }}
+                    }}
+                  }}
+                }}
+              }}
+            }}"""
+            for num in issue_numbers
+        )
+        query = f"""
+        query($owner: String!, $name: String!) {{
+          repository(owner: $owner, name: $name) {{
+            {issue_blocks}
+          }}
+        }}
+        """
+        try:
+            payload = self._request(
+                "POST",
+                "/graphql",
+                json_body={"query": query, "variables": {"owner": owner, "name": name}},
+            )
+            repo_node = ((payload or {}).get("data") or {}).get("repository") or {}
+            if not repo_node:
+                raise GitHubAPIError(400, "Empty GraphQL repository node", "/graphql")
+            results: dict[int, bool] = {}
+            for num in issue_numbers:
+                node = repo_node.get(f"i{num}") or {}
+                closed_refs = int(
+                    (node.get("closedByPullRequestsReferences") or {}).get("totalCount") or 0
+                )
+                cross_open = any(
+                    ((n or {}).get("source") or {}).get("state") == "OPEN"
+                    for n in ((node.get("timelineItems") or {}).get("nodes") or [])
+                )
+                results[num] = closed_refs > 0 or cross_open
+            return results
+        except GitHubAPIError:
+            return {n: self.issue_has_linked_pr(clean, n) for n in issue_numbers}
 
     def get_file_content(
         self, repo_full_name: str, path: str, *, ref: str | None = None
     ) -> str | None:
         """Fetch decoded UTF-8 file contents from a repo, or None if missing."""
+        clean = validate_repo_full_name(repo_full_name)
         params = {"ref": ref} if ref else None
         data = self._request(
             "GET",
-            f"/repos/{repo_full_name}/contents/{path.lstrip('/')}",
+            f"/repos/{clean}/contents/{path.lstrip('/')}",
             params=params,
             allow_404=True,
         )
         if not data or not isinstance(data, dict) or data.get("type") != "file":
             return None
         raw = data.get("content") or ""
-        if data.get("encoding") == "base64":
-            return base64.b64decode(raw).decode("utf-8", errors="replace")
-        return str(raw)
+        if data.get("encoding") == "base64" and raw:
+            try:
+                return base64.b64decode(raw, validate=False).decode("utf-8", errors="replace")
+            except (binascii.Error, ValueError):
+                return None
+        if raw:
+            return str(raw)
+        return None
 
     def list_directory(
         self, repo_full_name: str, path: str = "", *, ref: str | None = None
     ) -> list[str]:
         """List file/dir names in a repository directory, or [] if missing."""
+        clean_repo = validate_repo_full_name(repo_full_name)
         params = {"ref": ref} if ref else None
         clean = path.strip("/")
-        url_path = f"/repos/{repo_full_name}/contents/{clean}" if clean else f"/repos/{repo_full_name}/contents"
+        url_path = (
+            f"/repos/{clean_repo}/contents/{clean}" if clean else f"/repos/{clean_repo}/contents"
+        )
         data = self._request("GET", url_path, params=params, allow_404=True)
         if not isinstance(data, list):
             return []
@@ -289,26 +427,28 @@ class GitHubClient:
         wait_seconds: float = 15.0,
     ) -> dict[str, Any]:
         """Ensure the authenticated user owns a fork of upstream_repo and sync it."""
+        clean = validate_repo_full_name(upstream_repo)
         login = self.get_authenticated_user()
-        repo_name = upstream_repo.split("/")[-1]
+        repo_name = clean.split("/")[-1]
         expected_fork = f"{login}/{repo_name}"
 
         existing = self._request("GET", f"/repos/{expected_fork}", allow_404=True)
         if existing and existing.get("fork"):
             parent_name = (existing.get("parent") or {}).get("full_name")
-            if parent_name == upstream_repo:
+            if parent_name == clean:
+                actual_fork = existing.get("full_name", expected_fork)
                 if sync_branch:
                     try:
                         self._request(
                             "POST",
-                            f"/repos/{expected_fork}/merge-upstream",
+                            f"/repos/{actual_fork}/merge-upstream",
                             json_body={"branch": sync_branch},
                         )
                     except GitHubAPIError:
                         pass
                 return existing
 
-        fork_data = self._request("POST", f"/repos/{upstream_repo}/forks", json_body={})
+        fork_data = self._request("POST", f"/repos/{clean}/forks", json_body={})
         fork_full_name = fork_data.get("full_name", expected_fork)
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
@@ -329,9 +469,10 @@ class GitHubClient:
         draft: bool = True,
     ) -> dict[str, Any]:
         """Open a pull request against upstream_repo."""
+        clean = validate_repo_full_name(upstream_repo)
         return self._request(
             "POST",
-            f"/repos/{upstream_repo}/pulls",
+            f"/repos/{clean}/pulls",
             json_body={
                 "title": title,
                 "body": body,
@@ -343,20 +484,22 @@ class GitHubClient:
 
     def get_pull_request(self, upstream_repo: str, pr_number: int) -> dict[str, Any]:
         """Fetch PR status, merge state, and head SHA."""
-        return self._request("GET", f"/repos/{upstream_repo}/pulls/{pr_number}")
+        clean = validate_repo_full_name(upstream_repo)
+        return self._request("GET", f"/repos/{clean}/pulls/{pr_number}")
 
     def get_pull_request_comments(
         self, upstream_repo: str, pr_number: int
     ) -> list[dict[str, Any]]:
         """Fetch issue-level and review comments on a PR."""
+        clean = validate_repo_full_name(upstream_repo)
         issue_comments = self._request(
             "GET",
-            f"/repos/{upstream_repo}/issues/{pr_number}/comments",
+            f"/repos/{clean}/issues/{pr_number}/comments",
             params={"per_page": 50},
         )
         review_comments = self._request(
             "GET",
-            f"/repos/{upstream_repo}/pulls/{pr_number}/comments",
+            f"/repos/{clean}/pulls/{pr_number}/comments",
             params={"per_page": 50},
         )
         combined: list[dict[str, Any]] = []
@@ -384,9 +527,10 @@ class GitHubClient:
 
     def get_pr_checks(self, upstream_repo: str, head_sha: str) -> list[dict[str, Any]]:
         """Return GitHub Actions check runs for a PR head commit SHA."""
+        clean = validate_repo_full_name(upstream_repo)
         data = self._request(
             "GET",
-            f"/repos/{upstream_repo}/commits/{head_sha}/check-runs",
+            f"/repos/{clean}/commits/{head_sha}/check-runs",
             params={"per_page": 50},
         )
         return [
@@ -401,8 +545,9 @@ class GitHubClient:
 
     def post_pr_comment(self, upstream_repo: str, pr_number: int, body: str) -> dict[str, Any]:
         """Post a comment on a pull request."""
+        clean = validate_repo_full_name(upstream_repo)
         return self._request(
             "POST",
-            f"/repos/{upstream_repo}/issues/{pr_number}/comments",
+            f"/repos/{clean}/issues/{pr_number}/comments",
             json_body={"body": body},
         )

@@ -63,3 +63,36 @@ def test_prepare_workspace_clones_creates_branch_commits_and_pushes_to_fork(tmp_
     ws.push_branch("contrib/issue-5-fix")
     fork_branches = _git(fork_bare, "branch", "--list")
     assert "contrib/issue-5-fix" in fork_branches
+
+
+def test_diff_stats_catches_nested_untracked_dirs_staged_edits_and_agent_commits(tmp_path):
+    upstream_bare, fork_bare = _create_bare_upstream_and_fork(tmp_path)
+    work_dir = tmp_path / "ws_nested"
+
+    ws = GitWorkspace.clone_and_branch(
+        fork_url=str(fork_bare),
+        upstream_url=str(upstream_bare),
+        work_dir=work_dir,
+        branch_name="contrib/issue-9-nested",
+        base_branch="main",
+    )
+
+    # 1. File inside new nested untracked directory
+    (work_dir / "nested").mkdir()
+    (work_dir / "nested" / "secret.py").write_text("KEY = 'ghp_12345'\n", encoding="utf-8")
+    stats1 = ws.diff_stats()
+    assert "nested/secret.py" in stats1["files_changed"]
+    assert "ghp_12345" in stats1["diff_text"]
+    assert stats1["insertions"] >= 1
+
+    # 2. Staged edit + direct agent commit inside workspace
+    _git(work_dir, "add", "nested/secret.py")
+    _git(work_dir, "commit", "-m", "agent commit")
+    stats2 = ws.diff_stats()
+    assert "nested/secret.py" in stats2["files_changed"]
+    assert "ghp_12345" in stats2["diff_text"]
+
+    # 3. Reset rolls back agent commit and untracked files cleanly
+    ws.reset_working_tree()
+    assert not (work_dir / "nested").exists()
+    assert ws.diff_stats()["files_changed"] == []

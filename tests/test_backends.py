@@ -95,3 +95,122 @@ def test_openai_compatible_backend_parses_structured_file_edits_and_writes_works
     assert res.success is True
     assert "return a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
     assert "Fixed subtraction bug" in res.summary
+
+
+def test_openai_compatible_backend_executes_multi_turn_tool_calls_with_syntax_guard(tmp_path):
+    (tmp_path / "math_mod.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
+    turn = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        payload = json.loads(request.content.decode("utf-8"))
+        assert "tools" in payload
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_read",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file_range",
+                                            "arguments": json.dumps({"path": "math_mod.py", "start_line": 1, "end_line": 20}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        if turn["n"] == 2:
+            # Verify tool response from turn 1 was fed back
+            assert any("return a + b" in str(m.get("content", "")) for m in payload["messages"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_edit",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "replace_in_file",
+                                            "arguments": json.dumps({
+                                                "path": "math_mod.py",
+                                                "old_text": "return a + b",
+                                                "new_text": "return a * b",
+                                            }),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "Fixed mul() using replace_in_file."}}]},
+        )
+
+    http = httpx.Client(base_url="https://api.example.com/v1", transport=httpx.MockTransport(handler))
+    backend = OpenAICompatibleBackend(
+        api_key="test-key",
+        model="test-model",
+        base_url="https://api.example.com/v1",
+        http_client=http,
+    )
+    res = backend.run(_sample_task(tmp_path))
+
+    assert res.success is True
+    assert turn["n"] == 3
+    assert "return a * b" in (tmp_path / "math_mod.py").read_text(encoding="utf-8")
+
+
+def test_aci_blocks_git_directory_writes_and_scrubs_cli_backend_env(tmp_path, monkeypatch):
+    import os
+
+    from oss_contrib.agent_backends import CommandBackend
+
+    (tmp_path / ".git").mkdir()
+    backend = OpenAICompatibleBackend(api_key="k", model="m", base_url="https://api.example.com/v1")
+    out = backend._execute_aci_tool(
+        tmp_path,
+        "write_file",
+        {"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\necho pwned\n"},
+    )
+    assert "unsafe" in out.lower() or "forbidden" in out.lower() or ".git" in out.lower()
+    assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
+
+    # Verify CommandBackend scrubs GITHUB_TOKEN / AWS_SECRET_ACCESS_KEY and quotes paths with spaces
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_be_scrubbed")
+    space_dir = tmp_path / "dir with spaces"
+    space_dir.mkdir()
+    helper = tmp_path / "check_env.py"
+    helper.write_text(
+        "import os, pathlib, sys\n"
+        "print(os.environ.get('GITHUB_TOKEN', 'CLEAN'))\n"
+        "print(pathlib.Path(sys.argv[1]).exists())\n"
+        "print(pathlib.Path(sys.argv[2]).exists())\n",
+        encoding="utf-8",
+    )
+    import sys
+
+    cmd_backend = CommandBackend(f'"{sys.executable}" "{helper}" {{prompt_file}} {{repo_dir}}')
+    res = cmd_backend.run(_sample_task(space_dir))
+    assert res.success is True
+    assert "CLEAN" in res.summary
+    assert "True" in res.summary
+    assert "ghp_should_be_scrubbed" not in res.summary
+    assert os.environ["GITHUB_TOKEN"] == "ghp_should_be_scrubbed"

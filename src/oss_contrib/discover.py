@@ -13,6 +13,7 @@ class DiscoveryGitHub(Protocol):
 
     def search_repositories(self, query: str, limit: int = 10) -> list[RepoSummary]: ...
     def get_repository(self, full_name: str) -> RepoSummary: ...
+    def get_issue(self, repo_full_name: str, issue_number: int) -> IssueCandidate: ...
     def list_issues(
         self, repo: RepoSummary, *, labels: list[str] | None = None, limit: int = 20
     ) -> list[IssueCandidate]: ...
@@ -21,7 +22,10 @@ class DiscoveryGitHub(Protocol):
 
 def build_repo_search_query(flt: DiscoverFilter) -> str:
     """Build a GitHub repository search query from DiscoverFilter."""
-    parts = ["archived:false", "is:public", "good-first-issues:>0"]
+    parts = ["archived:false", "is:public"]
+    lower_labels = {lbl.strip().lower() for lbl in flt.labels}
+    if not lower_labels or "good first issue" in lower_labels:
+        parts.append("good-first-issues:>0")
     if flt.max_stars is not None:
         parts.append(f"stars:{flt.min_stars}..{flt.max_stars}")
     else:
@@ -71,7 +75,7 @@ def score_issue_candidate(issue: IssueCandidate) -> tuple[float, list[str]]:
         score -= 20.0
         reasons.append("Issue description is very short")
 
-    if issue.repo.license_spdx:
+    if issue.repo.license_spdx and issue.repo.license_spdx != "NOASSERTION":
         score += 10.0
         reasons.append(f"OSI/SPDX license present ({issue.repo.license_spdx})")
 
@@ -87,36 +91,57 @@ def score_issue_candidate(issue: IssueCandidate) -> tuple[float, list[str]]:
 def discover_candidates(
     github: DiscoveryGitHub,
     flt: DiscoverFilter,
+    *,
+    skip_issues: set[tuple[str, int]] | None = None,
 ) -> list[IssueCandidate]:
     """Auto-detect eligible repositories and rank actionable open issues."""
     repos: list[RepoSummary] = []
     if flt.explicit_repos:
         for full_name in flt.explicit_repos:
-            repo = github.get_repository(full_name)
-            repos.append(repo)
+            repos.append(github.get_repository(full_name))
     else:
         query = build_repo_search_query(flt)
         repos = github.search_repositories(query, limit=max(flt.limit * 2, 10))
 
     candidates: list[IssueCandidate] = []
     label_filter = flt.labels if flt.labels else None
+    skipped = skip_issues or set()
+    batch_checker = getattr(github, "batch_issues_have_open_prs", None)
 
     for repo in repos:
         if repo.archived or repo.disabled or not repo.has_issues:
             continue
 
-        raw_issues = github.list_issues(repo, labels=label_filter, limit=15)
-        if not raw_issues and label_filter and flt.explicit_repos:
-            raw_issues = github.list_issues(repo, labels=None, limit=15)
+        if flt.explicit_repos and flt.explicit_issues:
+            raw_issues = [
+                github.get_issue(repo.full_name, num) for num in flt.explicit_issues
+            ]
+        else:
+            raw_issues = github.list_issues(repo, labels=label_filter, limit=15)
+            if not raw_issues and label_filter and flt.explicit_repos:
+                raw_issues = github.list_issues(repo, labels=None, limit=15)
 
-        for issue in raw_issues:
-            if flt.explicit_issues and issue.number not in flt.explicit_issues:
-                continue
-            if issue.state.lower() != "open":
-                continue
-            if issue.assignees:
-                continue
-            if github.issue_has_linked_pr(repo.full_name, issue.number):
+        pre_filtered = [
+            issue
+            for issue in raw_issues
+            if (not flt.explicit_issues or issue.number in flt.explicit_issues)
+            and issue.state.lower() == "open"
+            and not issue.assignees
+            and (repo.full_name, issue.number) not in skipped
+        ]
+        if not pre_filtered:
+            continue
+
+        if callable(batch_checker):
+            linked_map = batch_checker(repo.full_name, [i.number for i in pre_filtered])
+        else:
+            linked_map = {
+                i.number: github.issue_has_linked_pr(repo.full_name, i.number)
+                for i in pre_filtered
+            }
+
+        for issue in pre_filtered:
+            if linked_map.get(issue.number, False):
                 continue
 
             score, reasons = score_issue_candidate(issue)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -18,9 +22,12 @@ from oss_contrib.agent_backends import (
 )
 from oss_contrib.config import EngineSettings
 from oss_contrib.dashboard import create_dashboard_app
+from oss_contrib.eval_bench import run_benchmark_suite
+from oss_contrib.git_ops import GitCommandError
 from oss_contrib.github_client import GitHubAPIError, GitHubClient, find_gh_executable
 from oss_contrib.models import DiscoverFilter, RunStatus, SubmissionMode
 from oss_contrib.pipeline import ContributionPipeline
+from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
 
 app = typer.Typer(
@@ -31,20 +38,26 @@ app = typer.Typer(
 console = Console()
 
 
-def _make_pipeline() -> tuple[EngineSettings, GitHubClient, ContributionPipeline]:
+@contextlib.contextmanager
+def _pipeline_session() -> Iterator[tuple[EngineSettings, GitHubClient, ContributionPipeline]]:
     settings = EngineSettings()
-    github = GitHubClient(token=settings.github_token)
+    github = GitHubClient(
+        token=settings.get_github_token(),
+        max_retries=settings.github_retries,
+    )
     store = RunStore(settings.db_path)
-    return settings, github, ContributionPipeline(github=github, settings=settings, store=store)
+    try:
+        yield settings, github, ContributionPipeline(github=github, settings=settings, store=store)
+    finally:
+        github.close()
 
 
 @app.command()
 def doctor() -> None:
-    """Check git, GitHub auth, coding agent backends, and local environment readiness."""
+    """Check git, GitHub auth, Docker sandbox, coding backends, and local database readiness."""
     settings = EngineSettings()
     git_path = shutil.which("git")
     gh_path = find_gh_executable()
-    github = GitHubClient(token=settings.github_token)
     backends = detect_available_backends(settings)
 
     table = Table(title="OSS Contrib Engine Doctor")
@@ -55,18 +68,25 @@ def doctor() -> None:
     table.add_row("git", "OK" if git_path else "MISSING", git_path or "Install git")
     table.add_row("gh CLI", "OK" if gh_path else "MISSING", gh_path or "Optional if GITHUB_TOKEN set")
 
-    gh_user = "Not authenticated"
-    if github.has_token:
-        try:
-            gh_user = f"Authenticated as {github.get_authenticated_user()}"
-        except GitHubAPIError as exc:
-            gh_user = f"Token present (check failed: {exc})"
-    table.add_row("GitHub API", "OK" if github.has_token else "NO TOKEN", gh_user)
+    with GitHubClient(token=settings.get_github_token()) as github:
+        gh_user = "Not authenticated"
+        if github.has_token:
+            try:
+                gh_user = f"Authenticated as {github.get_authenticated_user()}"
+            except GitHubAPIError as exc:
+                gh_user = f"Token present (check failed: {exc})"
+        table.add_row("GitHub API", "OK" if github.has_token else "NO TOKEN", gh_user)
+
+    table.add_row(
+        "Docker Sandbox",
+        "AVAILABLE" if DockerSandbox.is_available() else "LOCAL SCRUBBED",
+        "Container isolation active when Docker daemon runs",
+    )
 
     for name, ok in backends.items():
         table.add_row(f"Backend: {name}", "AVAILABLE" if ok else "UNAVAILABLE", "")
 
-    table.add_row("SQLite DB", "READY", str(settings.db_path.resolve()))
+    table.add_row("SQLite DB (WAL)", "READY", str(settings.db_path.resolve()))
     console.print(table)
 
 
@@ -83,72 +103,82 @@ def discover(
     check_policy: Annotated[bool, typer.Option("--check-policy/--no-check-policy")] = True,
 ) -> None:
     """Auto-detect active GitHub repositories and open issues suitable for contribution."""
-    _, github, pipe = _make_pipeline()
-    if not github.has_token:
-        console.print("[yellow]Warning:[/yellow] No GitHub token found; public search rate limits apply.")
+    with _pipeline_session() as (_, github, pipe):
+        if not github.has_token:
+            console.print("[yellow]Warning:[/yellow] No GitHub token found; public search rate limits apply.")
 
-    flt = DiscoverFilter(
-        languages=language or ["python", "typescript"],
-        topics=topic or [],
-        labels=label or ["good first issue", "help wanted"],
-        min_stars=min_stars,
-        max_stars=max_stars,
-        pushed_within_days=days,
-        limit=limit,
-        explicit_repos=repo or [],
-    )
-    candidates = pipe.discover(flt)
-
-    table = Table(title=f"Discovered Candidates ({len(candidates)})")
-    table.add_column("Score", justify="right")
-    table.add_column("Repo / Issue")
-    table.add_column("Labels")
-    table.add_column("AI Policy")
-    table.add_column("URL")
-
-    for c in candidates:
-        policy_str = "unchecked"
-        if check_policy:
-            g = pipe.inspect_repo(c.repo.full_name)
-            eligible, _ = g.is_eligible_for_automation()
-            policy_str = f"{g.ai_policy.value} ({'OK' if eligible else 'BLOCKED'})"
-        table.add_row(
-            f"{c.score:.1f}",
-            f"{c.repo.full_name}#{c.number}\n[dim]{c.title[:60]}[/dim]",
-            ", ".join(c.labels[:4]),
-            policy_str,
-            c.html_url,
+        flt = DiscoverFilter(
+            languages=language or ["python", "typescript"],
+            topics=topic or [],
+            labels=label or ["good first issue", "help wanted"],
+            min_stars=min_stars,
+            max_stars=max_stars,
+            pushed_within_days=days,
+            limit=limit,
+            explicit_repos=repo or [],
         )
-    console.print(table)
+        try:
+            candidates = pipe.discover(flt)
+        except (GitHubAPIError, ValueError) as exc:
+            console.print(f"[red]Discovery failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        table = Table(title=f"Discovered Candidates ({len(candidates)})")
+        table.add_column("Score", justify="right")
+        table.add_column("Repo / Issue")
+        table.add_column("Labels")
+        table.add_column("AI Policy")
+        table.add_column("URL")
+
+        for c in candidates:
+            policy_str = "unchecked"
+            if check_policy:
+                g = pipe.inspect_repo(c.repo.full_name)
+                eligible, _ = g.is_eligible_for_automation()
+                policy_str = f"{g.ai_policy.value} ({'OK' if eligible else 'BLOCKED'})"
+            table.add_row(
+                f"{c.score:.1f}",
+                f"{c.repo.full_name}#{c.number}\n[dim]{c.title[:60]}[/dim]",
+                ", ".join(c.labels[:4]),
+                policy_str,
+                c.html_url,
+            )
+        console.print(table)
 
 
 @app.command()
 def inspect(repo: Annotated[str, typer.Argument(help="Repository owner/name")]) -> None:
-    """Inspect CONTRIBUTING.md, AGENTS.md, PR template, and AI policy compliance."""
-    _, _, pipe = _make_pipeline()
-    g = pipe.inspect_repo(repo)
-    eligible, reasons = g.is_eligible_for_automation()
+    """Inspect CONTRIBUTING.md, AGENTS.md, CI workflows, forbidden paths, and PR templates."""
+    with _pipeline_session() as (_, _, pipe):
+        try:
+            g = pipe.inspect_repo(repo)
+        except (GitHubAPIError, ValueError) as exc:
+            console.print(f"[red]Inspect failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        eligible, reasons = g.is_eligible_for_automation()
 
-    lines = [
-        f"[bold]Repository:[/bold] {g.repo_full_name}",
-        f"[bold]Eligible for automation:[/bold] {'YES' if eligible else 'NO'}",
-        f"[bold]AI Policy:[/bold] {g.ai_policy.value}",
-        f"[bold]Governance files found:[/bold] {', '.join(g.found_files) or '(none)'}",
-        f"[bold]Conventional commits:[/bold] {g.conventional_commits}",
-        f"[bold]DCO Signed-off-by:[/bold] {g.requires_dco_signoff}",
-        f"[bold]Requires assignment / discussion:[/bold] {g.requires_issue_assignment} / {g.requires_pre_discussion}",
-        f"[bold]Lint commands:[/bold] {', '.join(g.lint_commands) or '(none)'}",
-        f"[bold]Test commands:[/bold] {', '.join(g.test_commands) or '(auto-detect)'}",
-        f"[bold]Build commands:[/bold] {', '.join(g.build_commands) or '(none)'}",
-    ]
-    if reasons:
-        lines.append(f"[red][bold]Block reasons:[/bold][/red] {'; '.join(reasons)}")
-    if g.ai_policy_evidence:
-        lines.append("[bold]AI Policy Evidence:[/bold]")
-        for ev in g.ai_policy_evidence:
-            lines.append(f"  - {ev}")
+        lines = [
+            f"[bold]Repository:[/bold] {g.repo_full_name}",
+            f"[bold]Eligible for automation:[/bold] {'YES' if eligible else 'NO'}",
+            f"[bold]AI Policy:[/bold] {g.ai_policy.value}",
+            f"[bold]Governance files found:[/bold] {', '.join(g.found_files) or '(none)'}",
+            f"[bold]Conventional commits:[/bold] {g.conventional_commits}",
+            f"[bold]DCO Signed-off-by:[/bold] {g.requires_dco_signoff}",
+            f"[bold]Requires assignment / discussion:[/bold] {g.requires_issue_assignment} / {g.requires_pre_discussion}",
+            f"[bold]Forbidden paths:[/bold] {', '.join(g.forbidden_paths) or '(none)'}",
+            f"[bold]Lint commands:[/bold] {', '.join(g.lint_commands) or '(none)'}",
+            f"[bold]Test commands:[/bold] {', '.join(g.test_commands) or '(auto-detect)'}",
+            f"[bold]Build commands:[/bold] {', '.join(g.build_commands) or '(none)'}",
+            f"[bold]CI workflow commands:[/bold] {', '.join(g.ci_commands) or '(none)'}",
+        ]
+        if reasons:
+            lines.append(f"[red][bold]Block reasons:[/bold][/red] {'; '.join(reasons)}")
+        if g.ai_policy_evidence:
+            lines.append("[bold]AI Policy Evidence:[/bold]")
+            for ev in g.ai_policy_evidence:
+                lines.append(f"  - {ev}")
 
-    console.print(Panel("\n".join(lines), title="Repository Policy Inspection"))
+        console.print(Panel("\n".join(lines), title="Repository Policy Inspection"))
 
 
 @app.command()
@@ -166,52 +196,59 @@ def run(
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
     """Run the full pipeline: discover -> fork -> check CONTRIBUTING.md -> solve -> verify -> PR."""
-    settings, _, pipe = _make_pipeline()
-    try:
-        agent = resolve_backend(backend, settings=settings, command_template=command_template)
-    except BackendUnavailableError as exc:
-        console.print(f"[red]Backend error:[/red] {exc}")
-        raise typer.Exit(code=2) from exc
+    with _pipeline_session() as (settings, _, pipe):
+        try:
+            agent = resolve_backend(backend, settings=settings, command_template=command_template)
+        except BackendUnavailableError as exc:
+            console.print(f"[red]Backend error:[/red] {exc}")
+            raise typer.Exit(code=2) from exc
 
-    if repo and issue is not None:
-        runs = [
-            pipe.run_issue(
-                repo,
-                issue,
-                backend=agent,
-                mode=mode,
-                override_ai_ban=override_ai_ban,
-                ask_for_merge=ask_merge,
-            )
-        ]
-    else:
-        flt = DiscoverFilter(
-            languages=language or ["python", "typescript"],
-            topics=topic or [],
-            labels=label or ["good first issue", "help wanted"],
-            explicit_repos=[repo] if repo else [],
-            limit=limit,
-        )
-        runs = pipe.run_auto(
-            flt,
-            backend=agent,
-            mode=mode,
-            override_ai_ban=override_ai_ban,
-            ask_for_merge=ask_merge,
-        )
+        try:
+            if repo and issue is not None:
+                runs = [
+                    pipe.run_issue(
+                        repo,
+                        issue,
+                        backend=agent,
+                        mode=mode,
+                        override_ai_ban=override_ai_ban,
+                        ask_for_merge=ask_merge,
+                    )
+                ]
+            else:
+                flt = DiscoverFilter(
+                    languages=language or ["python", "typescript"],
+                    topics=topic or [],
+                    labels=label or ["good first issue", "help wanted"],
+                    explicit_repos=[repo] if repo else [],
+                    limit=limit,
+                )
+                runs = pipe.run_auto(
+                    flt,
+                    backend=agent,
+                    mode=mode,
+                    override_ai_ban=override_ai_ban,
+                    ask_for_merge=ask_merge,
+                )
+        except (GitHubAPIError, ValueError) as exc:
+            console.print(f"[red]Run error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
 
-    for r in runs:
-        console.print(
-            Panel(
-                f"Run ID: [bold]{r.run_id}[/bold]\n"
-                f"Repo: {r.repo_full_name}#{r.issue_number}\n"
-                f"Status: [bold]{r.status.value}[/bold]\n"
-                f"Branch: {r.branch_name or '-'}\n"
-                f"PR URL: {r.pr_url or '-'}\n"
-                f"Error: {r.error or '-'}",
-                title="Contribution Run Result",
+        for r in runs:
+            q_str = f"{r.quality.score}/100" if r.quality else "-"
+            console.print(
+                Panel(
+                    f"Run ID: [bold]{r.run_id}[/bold]\n"
+                    f"Repo: {r.repo_full_name}#{r.issue_number}\n"
+                    f"Status: [bold]{r.status.value}[/bold]\n"
+                    f"Quality Score: {q_str} | Sandbox: {r.telemetry.sandbox_kind} | "
+                    f"Attempts: {r.telemetry.solve_attempts} | Duration: {r.telemetry.total_duration_sec:.2f}s\n"
+                    f"Branch: {r.branch_name or '-'}\n"
+                    f"PR URL: {r.pr_url or '-'}\n"
+                    f"Error: {r.error or '-'}",
+                    title="Contribution Run Result",
+                )
             )
-        )
 
 
 @app.command("list")
@@ -227,13 +264,16 @@ def list_runs(
     table.add_column("Run ID")
     table.add_column("Status")
     table.add_column("Repo / Issue")
+    table.add_column("Quality")
     table.add_column("PR")
     table.add_column("Updated")
     for r in runs:
+        q = f"{r.quality.score}/100" if r.quality else "-"
         table.add_row(
             r.run_id,
             r.status.value,
             f"{r.repo_full_name}#{r.issue_number or ''}",
+            q,
             r.pr_url or "-",
             r.updated_at,
         )
@@ -261,9 +301,13 @@ def approve(
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
     """Push a staged branch to your fork and open the upstream PR."""
-    _, _, pipe = _make_pipeline()
-    run_obj = pipe.approve_and_submit(run_id, draft=draft, request_merge_comment=ask_merge)
-    console.print(f"[green]Opened PR:[/green] {run_obj.pr_url}")
+    with _pipeline_session() as (_, _, pipe):
+        try:
+            run_obj = pipe.approve_and_submit(run_id, draft=draft, request_merge_comment=ask_merge)
+        except (KeyError, ValueError, GitHubAPIError, GitCommandError) as exc:
+            console.print(f"[red]Approve failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        console.print(f"[green]Opened PR:[/green] {run_obj.pr_url}")
 
 
 @app.command()
@@ -272,21 +316,29 @@ def reject(
     reason: Annotated[str, typer.Option("--reason")] = "Rejected by user",
 ) -> None:
     """Reject a staged run without pushing."""
-    _, _, pipe = _make_pipeline()
-    run_obj = pipe.reject_run(run_id, reason=reason)
-    console.print(f"[yellow]Run {run_obj.run_id} marked {run_obj.status.value}[/yellow]")
+    with _pipeline_session() as (_, _, pipe):
+        try:
+            run_obj = pipe.reject_run(run_id, reason=reason)
+        except KeyError as exc:
+            console.print(f"[red]Reject failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        console.print(f"[yellow]Run {run_obj.run_id} marked {run_obj.status.value}[/yellow]")
 
 
 @app.command()
 def watch(run_id: Annotated[str, typer.Argument()]) -> None:
     """Check CI status, reviewer comments, and merge state on an opened PR."""
-    _, _, pipe = _make_pipeline()
-    snap = pipe.watch_run(run_id)
-    r = snap["run"]
-    console.print(
-        f"Run {r.run_id} | PR #{r.pr_number} | status={r.status.value} | "
-        f"checks={len(snap['checks'])} | comments={len(snap['comments'])}"
-    )
+    with _pipeline_session() as (_, _, pipe):
+        try:
+            snap = pipe.watch_run(run_id)
+        except (KeyError, GitHubAPIError) as exc:
+            console.print(f"[red]Watch failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        r = snap["run"]
+        console.print(
+            f"Run {r.run_id} | PR #{r.pr_number} | status={r.status.value} | "
+            f"checks={len(snap['checks'])} | comments={len(snap['comments'])}"
+        )
 
 
 @app.command()
@@ -295,10 +347,46 @@ def respond(
     backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
 ) -> None:
     """Address reviewer comments or CI failures on an open PR branch."""
-    settings, _, pipe = _make_pipeline()
-    agent = resolve_backend(backend, settings=settings)
-    run_obj = pipe.respond_to_pr(run_id, backend=agent)
-    console.print(f"Updated PR {run_obj.pr_url} (status={run_obj.status.value})")
+    with _pipeline_session() as (settings, _, pipe):
+        try:
+            agent = resolve_backend(backend, settings=settings)
+            run_obj = pipe.respond_to_pr(run_id, backend=agent)
+        except (KeyError, ValueError, BackendUnavailableError, GitHubAPIError, GitCommandError) as exc:
+            console.print(f"[red]Respond failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+        console.print(f"Updated PR {run_obj.pr_url} (status={run_obj.status.value})")
+
+
+@app.command()
+def benchmark() -> None:
+    """Run the reproducible real-git + pytest pipeline benchmark suite."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        report = run_benchmark_suite(work_root=Path(tmp_dir))
+
+    table = Table(
+        title=(
+            f"Pipeline Benchmark ({report.passed_scenarios}/{report.total_scenarios} passed | "
+            f"Pass Rate {report.pass_rate * 100:.0f}% | "
+            f"Policy Compliance {report.policy_compliance_rate * 100:.0f}% | "
+            f"Secret Guard {report.secret_guard_catch_rate * 100:.0f}%)"
+        )
+    )
+    table.add_column("Scenario")
+    table.add_column("Result")
+    table.add_column("Status (Actual / Expected)")
+    table.add_column("Quality")
+    table.add_column("Duration")
+    for s in report.scenarios:
+        table.add_row(
+            s.name,
+            "PASS" if s.passed else "FAIL",
+            f"{s.actual_status} / {s.expected_status}",
+            f"{s.quality_score}/100" if s.quality_score is not None else "-",
+            f"{s.duration_sec:.2f}s",
+        )
+    console.print(table)
+    if report.passed_scenarios < report.total_scenarios:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -308,5 +396,11 @@ def dashboard(
 ) -> None:
     """Launch the local FastAPI web dashboard to monitor and approve contributions."""
     settings = EngineSettings()
-    web_app = create_dashboard_app(settings=settings)
+    if host not in ("127.0.0.1", "localhost", "::1") and not settings.get_dashboard_token():
+        console.print(
+            "[red]Refusing to bind non-loopback host without OSS_CONTRIB_DASHBOARD_TOKEN set.[/red]"
+        )
+        raise typer.Exit(code=2)
+    allowed = {"127.0.0.1", "localhost", "::1", "[::1]", host.lower()}
+    web_app = create_dashboard_app(settings=settings, allowed_hosts=allowed)
     uvicorn.run(web_app, host=host, port=port)

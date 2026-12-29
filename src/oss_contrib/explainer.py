@@ -8,6 +8,7 @@ from oss_contrib.models import (
     AIPolicyStatus,
     ContributionSummary,
     DiffCheckResult,
+    QualityReport,
     RepoGuidelines,
     VerificationReport,
 )
@@ -24,8 +25,10 @@ def _infer_conventional_type(
         tok in title_l for tok in ("fix", "bug", "crash", "error", "typeerror", "fail", "broken")
     ):
         return "fix"
-    if "documentation" in labels_l or "docs" in labels_l or (
-        files_changed and all(f.lower().endswith((".md", ".rst", ".txt")) for f in files_changed)
+    if (
+        "documentation" in labels_l
+        or "docs" in labels_l
+        or (files_changed and all(f.lower().endswith((".md", ".rst", ".txt")) for f in files_changed))
     ):
         return "docs"
     if files_changed and all("test" in f.lower() for f in files_changed):
@@ -70,6 +73,21 @@ def _render_verification_block(verification: VerificationReport) -> str:
     return "\n".join(lines)
 
 
+def _smart_fill_template(template: str, *, verif_passed: bool, is_fix: bool) -> str:
+    """Clean HTML comments and tick matching verification/bugfix checkboxes in PR templates."""
+    cleaned = re.sub(r"<!--.*?-->", "", template, flags=re.DOTALL)
+    out_lines: list[str] = []
+    for line in cleaned.splitlines():
+        lower = line.lower()
+        if re.match(r"^\s*-\s*\[\s\]", line) and (
+            (verif_passed and any(tok in lower for tok in ("test", "lint", "check", "pass")))
+            or (is_fix and "bug" in lower)
+        ):
+            line = re.sub(r"\[\s\]", "[x]", line, count=1)
+        out_lines.append(line)
+    return "\n".join(out_lines).strip()
+
+
 def build_contribution_summary(
     *,
     repo_full_name: str,
@@ -80,6 +98,7 @@ def build_contribution_summary(
     verification: VerificationReport,
     guidelines: RepoGuidelines | None,
     issue_labels: list[str] | None = None,
+    quality: QualityReport | None = None,
     include_ai_disclosure: bool = True,
     ask_for_merge: bool = True,
 ) -> ContributionSummary:
@@ -106,8 +125,8 @@ def build_contribution_summary(
     if include_ai_disclosure or disclosure_required:
         disclosure_block = (
             "\n### Transparency / AI Assistance\n"
-            "Prepared with `oss-contrib-engine` using repo guidelines compliance checking, "
-            "scoped diff validation, and local test verification.\n"
+            "Prepared with `oss-contrib-engine` using repository guideline compliance checking, "
+            "scoped diff validation, and sandboxed local test verification.\n"
         )
 
     merge_note = ""
@@ -133,19 +152,32 @@ def build_contribution_summary(
     ).strip()
 
     if guidelines and guidelines.pr_template:
-        cleaned_tpl = re.sub(r"<!--.*?-->", "", guidelines.pr_template, flags=re.DOTALL).strip()
-        pr_body = f"{cleaned_tpl}\n\n---\n\n{core_sections}"
+        is_fix = _infer_conventional_type(
+            issue_title, diff_check.files_changed, issue_labels=issue_labels
+        ) == "fix"
+        filled_tpl = _smart_fill_template(
+            guidelines.pr_template,
+            verif_passed=verification.passed,
+            is_fix=is_fix,
+        )
+        pr_body = f"{filled_tpl}\n\n---\n\n{core_sections}"
     else:
         pr_body = core_sections
 
     policy_status = guidelines.ai_policy.value if guidelines else "unknown"
+    quality_line = (
+        f"- **Quality Readiness Score:** `{quality.score}/{quality.max_score}` (passed=`{quality.passed}`)\n"
+        if quality is not None
+        else ""
+    )
     explanation_md = (
         f"# Contribution Report: {repo_full_name}\n\n"
         f"- **Issue:** {f'#{issue_number} — ' if issue_number is not None else ''}{issue_title}\n"
         f"- **AI Policy:** `{policy_status}`\n"
         f"- **Diff Scope:** {len(diff_check.files_changed)} files "
         f"(+{diff_check.insertions} / -{diff_check.deletions})\n"
-        f"- **Verification Passed:** `{verification.passed}`\n\n"
+        f"- **Verification Passed:** `{verification.passed}`\n"
+        f"{quality_line}\n"
         f"{core_sections}\n"
     )
 

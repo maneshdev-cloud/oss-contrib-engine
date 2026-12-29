@@ -1,10 +1,12 @@
-"""Isolated git workspace operations for cloning, branching, diffing, committing, and pushing."""
+"""Isolated git workspace operations with env-only auth, base-SHA tracking, and Windows cleanup."""
 
 from __future__ import annotations
 
 import base64
+import os
 import re
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,24 +14,6 @@ from typing import Any
 
 class GitCommandError(RuntimeError):
     """Raised when a git subprocess fails."""
-
-
-def slugify_branch(issue_number: int | None, title: str, prefix: str = "contrib") -> str:
-    """Create a clean git branch name from an issue number and title."""
-    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    slug = slug[:40].strip("-") or "contribution"
-    clean_prefix = prefix.strip("/") or "contrib"
-    if issue_number is not None:
-        return f"{clean_prefix}/issue-{issue_number}-{slug}"
-    return f"{clean_prefix}/{slug}"
-
-
-def _auth_git_args(url: str, token: str | None) -> list[str]:
-    if token and url.startswith("https://github.com/"):
-        raw = f"x-access-token:{token}".encode()
-        encoded = base64.b64encode(raw).decode("ascii")
-        return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}"]
-    return []
 
 
 _IGNORED_UNTRACKED_PREFIXES = (
@@ -52,17 +36,50 @@ def _is_ignored_untracked(rel_path: str) -> bool:
     )
 
 
+def _handle_remove_readonly(func: Any, path: str, exc: BaseException) -> None:
+    """Clear read-only attribute on Windows git pack files during shutil.rmtree."""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        raise exc
+
+
+def slugify_branch(issue_number: int | None, title: str, prefix: str = "contrib") -> str:
+    """Create a clean git branch name from an issue number and title."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    slug = slug[:40].strip("-") or "contribution"
+    clean_prefix = prefix.strip("/") or "contrib"
+    if issue_number is not None:
+        return f"{clean_prefix}/issue-{issue_number}-{slug}"
+    return f"{clean_prefix}/{slug}"
+
+
+def _auth_git_env(url: str, token: str | None) -> dict[str, str]:
+    """Pass GitHub credentials via GIT_CONFIG_* environment variables, never CLI argv."""
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if token and url.startswith("https://github.com/"):
+        raw = f"x-access-token:{token}".encode()
+        encoded = base64.b64encode(raw).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {encoded}"
+    return env
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path | None = None,
-    extra_config: list[str] | None = None,
+    env: dict[str, str] | None = None,
     strip_output: bool = True,
 ) -> str:
-    cmd = ["git", *(extra_config or []), *args]
+    cmd = ["git", *args]
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -70,21 +87,26 @@ def _run_git(
         check=False,
     )
     if res.returncode != 0:
-        safe_cmd = " ".join(
-            "<redacted-header>" if "AUTHORIZATION:" in part else part for part in cmd
-        )
         raise GitCommandError(
-            f"git failed ({res.returncode}) running `{safe_cmd}`:\n{res.stderr.strip() or res.stdout.strip()}"
+            f"git failed ({res.returncode}) running `{' '.join(cmd)}`:\n"
+            f"{res.stderr.strip() or res.stdout.strip()}"
         )
-    return res.stdout.strip() if strip_output else res.stdout.rstrip("\r\n")
+    return res.stdout.strip() if strip_output else res.stdout.rstrip("\r\n\0")
 
 
 class GitWorkspace:
     """Manages an isolated cloned fork checkout on a dedicated feature branch."""
 
-    def __init__(self, work_dir: Path, *, token: str | None = None) -> None:
+    def __init__(
+        self,
+        work_dir: Path,
+        *,
+        token: str | None = None,
+        base_sha: str | None = None,
+    ) -> None:
         self.work_dir = work_dir
         self._token = token
+        self.base_sha = base_sha
 
     @classmethod
     def clone_and_branch(
@@ -100,14 +122,14 @@ class GitWorkspace:
     ) -> GitWorkspace:
         """Clone fork_url into work_dir, attach upstream, and create branch_name."""
         if work_dir.exists():
-            shutil.rmtree(work_dir)
+            shutil.rmtree(work_dir, onexc=_handle_remove_readonly)
         work_dir.parent.mkdir(parents=True, exist_ok=True)
 
         clone_args = ["clone"]
         if depth and depth > 0:
             clone_args.extend(["--depth", str(depth)])
         clone_args.extend([fork_url, str(work_dir)])
-        _run_git(clone_args, extra_config=_auth_git_args(fork_url, token))
+        _run_git(clone_args, env=_auth_git_env(fork_url, token))
 
         ws = cls(work_dir=work_dir, token=token)
         ws._ensure_git_identity()
@@ -122,12 +144,13 @@ class GitWorkspace:
             _run_git(
                 ["fetch", "upstream", base_branch],
                 cwd=work_dir,
-                extra_config=_auth_git_args(upstream_url, token),
+                env=_auth_git_env(upstream_url, token),
             )
             _run_git(["checkout", "-B", branch_name, f"upstream/{base_branch}"], cwd=work_dir)
         except GitCommandError:
             _run_git(["checkout", "-B", branch_name], cwd=work_dir)
 
+        ws.base_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
         return ws
 
     def _ensure_git_identity(self) -> None:
@@ -157,25 +180,55 @@ class GitWorkspace:
         """Return currently checked-out branch name."""
         return _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=self.work_dir)
 
-    def diff_stats(self) -> dict[str, Any]:
-        """Collect changed/untracked files, insertions, deletions, and unified patch text."""
-        status_out = _run_git(["status", "--porcelain"], cwd=self.work_dir, strip_output=False)
-        untracked: list[str] = []
-        tracked_changed: list[str] = []
-        for line in status_out.splitlines():
-            if not line.strip():
-                continue
-            code = line[:2]
-            rel_path = line[3:].strip().strip('"')
-            if " -> " in rel_path:
-                rel_path = rel_path.split(" -> ")[-1]
-            if code == "??":
-                if not _is_ignored_untracked(rel_path):
-                    untracked.append(rel_path)
-            else:
-                tracked_changed.append(rel_path)
+    def checkout_branch(self, branch_name: str) -> None:
+        """Ensure branch_name is checked out before making follow-up edits."""
+        if self.current_branch() != branch_name:
+            _run_git(["checkout", branch_name], cwd=self.work_dir)
 
-        numstat = _run_git(["diff", "--numstat"], cwd=self.work_dir)
+    def _effective_base_sha(self) -> str:
+        if self.base_sha:
+            return self.base_sha
+        try:
+            return _run_git(["rev-parse", "HEAD"], cwd=self.work_dir)
+        except GitCommandError:
+            return "HEAD"
+
+    def diff_stats(self) -> dict[str, Any]:
+        """Collect all changed, staged, agent-committed, and nested untracked files/diffs."""
+        base_ref = self._effective_base_sha()
+        status_raw = _run_git(
+            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+            cwd=self.work_dir,
+            strip_output=False,
+        )
+        untracked: list[str] = []
+        working_paths: list[str] = []
+
+        tokens = [t for t in status_raw.split("\0") if t]
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            code = entry[:2]
+            rel_path = entry[3:]
+            if code[0] in ("R", "C") and idx + 1 < len(tokens):
+                orig_path = tokens[idx + 1]
+                working_paths.extend([orig_path, rel_path])
+                idx += 2
+            else:
+                if code == "??":
+                    if not _is_ignored_untracked(rel_path):
+                        untracked.append(rel_path)
+                else:
+                    working_paths.append(rel_path)
+                idx += 1
+
+        committed_files_out = _run_git(
+            ["-c", "core.quotepath=false", "diff", "--name-only", base_ref],
+            cwd=self.work_dir,
+        )
+        committed_files = [ln.strip() for ln in committed_files_out.splitlines() if ln.strip()]
+
+        numstat = _run_git(["diff", "--numstat", base_ref], cwd=self.work_dir)
         insertions = 0
         deletions = 0
         for row in numstat.splitlines():
@@ -186,20 +239,27 @@ class GitWorkspace:
                 if parts[1].isdigit():
                     deletions += int(parts[1])
 
-        diff_parts = [_run_git(["diff"], cwd=self.work_dir)]
+        diff_parts = [_run_git(["diff", base_ref], cwd=self.work_dir)]
+        root_resolved = self.work_dir.resolve()
         for rel_path in untracked:
             file_path = self.work_dir / rel_path
-            if file_path.is_file():
-                try:
-                    content = file_path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
+            if file_path.is_symlink():
+                continue
+            try:
+                resolved = file_path.resolve()
+                if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
                     continue
-                lines = content.splitlines()
-                insertions += len(lines)
-                added = "\n".join(f"+{ln}" for ln in lines)
-                diff_parts.append(f"--- /dev/null\n+++ b/{rel_path}\n{added}")
+                if resolved.stat().st_size > 262144:
+                    continue
+                content = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lines = content.splitlines()
+            insertions += len(lines)
+            added = "\n".join(f"+{ln}" for ln in lines)
+            diff_parts.append(f"--- /dev/null\n+++ b/{rel_path}\n{added}")
 
-        all_files = sorted(set(tracked_changed + untracked))
+        all_files = sorted(set(working_paths + committed_files + untracked))
         return {
             "files_changed": all_files,
             "insertions": insertions,
@@ -208,23 +268,45 @@ class GitWorkspace:
         }
 
     def commit_all(self, message: str, *, signoff: bool = False) -> str:
-        """Stage clean workspace changes (excluding local caches) and commit them."""
-        stats = self.diff_stats()
-        files_to_stage = stats["files_changed"]
-        if files_to_stage:
-            _run_git(["add", "--", *files_to_stage], cwd=self.work_dir)
-        else:
-            _run_git(["add", "-u"], cwd=self.work_dir)
-        args = ["commit", "-m", message]
-        if signoff:
-            args.append("-s")
-        _run_git(args, cwd=self.work_dir)
+        """Stage clean workspace changes (excluding local caches) and commit if dirty."""
+        status_raw = _run_git(
+            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+            cwd=self.work_dir,
+            strip_output=False,
+        )
+        to_stage: list[str] = []
+        tokens = [t for t in status_raw.split("\0") if t]
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            code = entry[:2]
+            rel_path = entry[3:]
+            if code[0] in ("R", "C") and idx + 1 < len(tokens):
+                to_stage.extend([rel_path, tokens[idx + 1]])
+                idx += 2
+            else:
+                if code != "??" or not _is_ignored_untracked(rel_path):
+                    to_stage.append(rel_path)
+                idx += 1
+
+        if to_stage:
+            _run_git(["add", "--", *to_stage], cwd=self.work_dir)
+            args = ["commit", "-m", message]
+            if signoff:
+                args.append("-s")
+            _run_git(args, cwd=self.work_dir)
         return _run_git(["rev-parse", "HEAD"], cwd=self.work_dir)
 
+    def reset_working_tree(self) -> None:
+        """Discard uncommitted edits, agent commits, and untracked files back to base_sha."""
+        base_ref = self._effective_base_sha()
+        _run_git(["reset", "--hard", base_ref], cwd=self.work_dir)
+        _run_git(["clean", "-fd"], cwd=self.work_dir)
+
     def push_branch(self, branch_name: str, *, force_with_lease: bool = False) -> None:
-        """Push feature branch to the origin (fork) remote."""
+        """Push feature branch to the origin (fork) remote without exposing token in argv."""
         origin_url = _run_git(["remote", "get-url", "origin"], cwd=self.work_dir)
         args = ["push", "-u", "origin", branch_name]
         if force_with_lease:
             args.insert(1, "--force-with-lease")
-        _run_git(args, cwd=self.work_dir, extra_config=_auth_git_args(origin_url, self._token))
+        _run_git(args, cwd=self.work_dir, env=_auth_git_env(origin_url, self._token))

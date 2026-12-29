@@ -36,6 +36,7 @@ class RunStatus(str, Enum):
     """Lifecycle status of an automated contribution run."""
 
     PENDING = "pending"
+    RUNNING = "running"
     DISCOVERED = "discovered"
     BLOCKED_POLICY = "blocked_policy"
     FORKED = "forked"
@@ -114,9 +115,11 @@ class RepoGuidelines(BaseModel):
     conventional_commits: bool = False
     branch_prefix: str | None = None
     preferred_base_branch: str | None = None
+    forbidden_paths: list[str] = Field(default_factory=list)
     test_commands: list[str] = Field(default_factory=list)
     lint_commands: list[str] = Field(default_factory=list)
     build_commands: list[str] = Field(default_factory=list)
+    ci_commands: list[str] = Field(default_factory=list)
     pr_template: str | None = None
     found_files: list[str] = Field(default_factory=list)
     raw_excerpts: dict[str, str] = Field(default_factory=dict)
@@ -169,6 +172,35 @@ class VerificationReport(BaseModel):
     detected_stack: str = "unknown"
 
 
+class QualityCheckItem(BaseModel):
+    """Individual score component from the pre-PR quality gate."""
+
+    name: str
+    points: int
+    max_points: int
+    passed: bool
+    detail: str = ""
+
+
+class QualityReport(BaseModel):
+    """Pre-PR readiness evaluation score and diagnostics."""
+
+    score: int
+    max_score: int = 100
+    passed: bool
+    checks: list[QualityCheckItem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TelemetryStats(BaseModel):
+    """Measured runtime and execution telemetry for a contribution run."""
+
+    stage_durations_sec: dict[str, float] = Field(default_factory=dict)
+    total_duration_sec: float = 0.0
+    solve_attempts: int = 0
+    sandbox_kind: str = "local-scrubbed"
+
+
 class ContributionSummary(BaseModel):
     """Human-readable explanation and PR metadata grounded in diff & tests."""
 
@@ -194,8 +226,13 @@ class ContributionRun(BaseModel):
     branch_name: str | None = None
     workspace_path: str | None = None
     guidelines: RepoGuidelines | None = None
+    repo_map_excerpt: str = ""
     diff_check: DiffCheckResult | None = None
+    diff_patch: str = ""
+    baseline_verification: VerificationReport | None = None
     verification: VerificationReport | None = None
+    quality: QualityReport | None = None
+    telemetry: TelemetryStats = Field(default_factory=TelemetryStats)
     summary: ContributionSummary | None = None
     pr_url: str | None = None
     pr_number: int | None = None
