@@ -1,19 +1,24 @@
-"""Command-line interface for oss-contrib-engine."""
+"""Command-line interface with real-time Rich loading screen and step progress telemetry."""
 
 from __future__ import annotations
 
 import contextlib
 import shutil
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Self
 
 import typer
 import uvicorn
-from rich.console import Console
+from rich.console import Console, Group
+from rich.live import Live
 from rich.panel import Panel
+from rich.spinner import Spinner
 from rich.table import Table
+from rich.text import Text
 
 from oss_contrib.agent_backends import (
     BackendUnavailableError,
@@ -25,7 +30,7 @@ from oss_contrib.dashboard import create_dashboard_app
 from oss_contrib.eval_bench import run_benchmark_suite
 from oss_contrib.git_ops import GitCommandError
 from oss_contrib.github_client import GitHubAPIError, GitHubClient, find_gh_executable
-from oss_contrib.models import DiscoverFilter, RunStatus, SubmissionMode
+from oss_contrib.models import DiscoverFilter, RepoGuidelines, RunStatus, SubmissionMode
 from oss_contrib.pipeline import ContributionPipeline
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
@@ -38,16 +43,152 @@ app = typer.Typer(
 console = Console()
 
 
+class CliProgressDisplay:
+    """Thread-safe Rich live progress screen with animated spinner, stage history, and elapsed timer."""
+
+    def __init__(self, title: str, target_console: Console | None = None) -> None:
+        self.title = title
+        self.console = target_console or console
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self._history: list[tuple[str, str, str]] = []
+        self._current_stage: str = "init"
+        self._current_msg: str = "Starting..."
+        self._stream_line: str = ""
+        self._live: Live | None = None
+        self._stop_event = threading.Event()
+        self._ticker: threading.Thread | None = None
+
+    def _elapsed(self) -> str:
+        secs = int(time.monotonic() - self._started)
+        mins, rem = divmod(secs, 60)
+        return f"{mins:02d}:{rem:02d}"
+
+    def _render(self) -> Panel:
+        with self._lock:
+            elapsed = self._elapsed()
+            history_copy = list(self._history[-7:])
+            cur_stage = self._current_stage
+            cur_msg = self._current_msg
+            stream = self._stream_line
+
+        lines: list[Any] = []
+        for ts, stage, msg in history_copy:
+            lines.append(
+                Text.assemble(
+                    ("✓ ", "green"),
+                    (f"{ts} ", "dim"),
+                    (f"[{stage}] ", "cyan"),
+                    msg,
+                )
+            )
+
+        spinner_text = Text.assemble(
+            (f"{elapsed} ", "bold"),
+            (f"[{cur_stage}] ", "yellow"),
+            cur_msg,
+        )
+        lines.append(Spinner("dots", text=spinner_text))
+        if stream:
+            lines.append(Text(f"   ↳ {stream}", style="dim"))
+
+        return Panel(
+            Group(*lines),
+            title=Text(self.title, style="bold blue"),
+            border_style="blue",
+        )
+
+    def _tick_loop(self) -> None:
+        while not self._stop_event.wait(0.25):
+            if self._live is not None:
+                self._live.update(self._render())
+
+    def __enter__(self) -> Self:
+        self._started = time.monotonic()
+        if self.console.is_terminal:
+            self._live = Live(self._render(), console=self.console, refresh_per_second=6, transient=True)
+            self._live.__enter__()
+            self._stop_event.clear()
+            self._ticker = threading.Thread(target=self._tick_loop, daemon=True)
+            self._ticker.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop_event.set()
+        if self._ticker is not None:
+            self._ticker.join(timeout=1.0)
+        if self._live is not None:
+            self._live.__exit__(None, None, None)
+            self._live = None
+            with self._lock:
+                final_history = list(self._history)
+                if self._current_msg and (
+                    not final_history or final_history[-1][2] != self._current_msg
+                ):
+                    final_history.append((self._elapsed(), self._current_stage, self._current_msg))
+            for ts, stage, msg in final_history:
+                self.console.print(
+                    Text.assemble(
+                        ("✓ ", "green"),
+                        (f"{ts} ", "dim"),
+                        (f"[{stage}] ", "cyan"),
+                        msg,
+                    )
+                )
+
+    def update(self, stage: str, message: str) -> None:
+        """Record a progress update from pipeline stages or live subprocess streams."""
+        clean = message.strip()
+        if not clean:
+            return
+        with self._lock:
+            if stage.endswith("_stream"):
+                self._stream_line = clean
+            else:
+                if (
+                    self._current_msg
+                    and self._current_msg != "Starting..."
+                    and (not self._history or self._history[-1][2] != self._current_msg)
+                ):
+                    self._history.append((self._elapsed(), self._current_stage, self._current_msg))
+                self._current_stage = stage
+                self._current_msg = clean
+                self._stream_line = ""
+                if not self.console.is_terminal:
+                    self.console.print(
+                        Text.assemble(
+                            (f"[{self._elapsed()}] ", "dim"),
+                            (f"[{stage}] ", "cyan"),
+                            clean,
+                        )
+                    )
+
+        if self._live is not None:
+            self._live.update(self._render())
+
+
 @contextlib.contextmanager
-def _pipeline_session() -> Iterator[tuple[EngineSettings, GitHubClient, ContributionPipeline]]:
+def _pipeline_session(
+    progress: CliProgressDisplay | None = None,
+) -> Iterator[tuple[EngineSettings, GitHubClient, ContributionPipeline]]:
     settings = EngineSettings()
     github = GitHubClient(
         token=settings.get_github_token(),
         max_retries=settings.github_retries,
     )
     store = RunStore(settings.db_path)
+    callback = progress.update if progress is not None else None
     try:
-        yield settings, github, ContributionPipeline(github=github, settings=settings, store=store)
+        yield (
+            settings,
+            github,
+            ContributionPipeline(
+                github=github,
+                settings=settings,
+                store=store,
+                on_progress=callback,
+            ),
+        )
     finally:
         github.close()
 
@@ -103,9 +244,14 @@ def discover(
     check_policy: Annotated[bool, typer.Option("--check-policy/--no-check-policy")] = True,
 ) -> None:
     """Auto-detect active GitHub repositories and open issues suitable for contribution."""
-    with _pipeline_session() as (_, github, pipe):
+    with (
+        CliProgressDisplay("Discovering Open-Source Repositories") as progress,
+        _pipeline_session(progress) as (_, github, pipe),
+    ):
         if not github.has_token:
-            console.print("[yellow]Warning:[/yellow] No GitHub token found; public search rate limits apply.")
+            console.print(
+                "[yellow]Warning:[/yellow] No GitHub token found; public search rate limits apply."
+            )
 
         flt = DiscoverFilter(
             languages=language or ["python", "typescript"],
@@ -123,62 +269,73 @@ def discover(
             console.print(f"[red]Discovery failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-        table = Table(title=f"Discovered Candidates ({len(candidates)})")
-        table.add_column("Score", justify="right")
-        table.add_column("Repo / Issue")
-        table.add_column("Labels")
-        table.add_column("AI Policy")
-        table.add_column("URL")
-
+        policy_cache: dict[str, RepoGuidelines] = {}
+        rows: list[tuple[str, str, str, str, str]] = []
         for c in candidates:
             policy_str = "unchecked"
             if check_policy:
-                g = pipe.inspect_repo(c.repo.full_name)
+                if c.repo.full_name not in policy_cache:
+                    policy_cache[c.repo.full_name] = pipe.inspect_repo(c.repo.full_name)
+                g = policy_cache[c.repo.full_name]
                 eligible, _ = g.is_eligible_for_automation()
                 policy_str = f"{g.ai_policy.value} ({'OK' if eligible else 'BLOCKED'})"
-            table.add_row(
-                f"{c.score:.1f}",
-                f"{c.repo.full_name}#{c.number}\n[dim]{c.title[:60]}[/dim]",
-                ", ".join(c.labels[:4]),
-                policy_str,
-                c.html_url,
+            rows.append(
+                (
+                    f"{c.score:.1f}",
+                    f"{c.repo.full_name}#{c.number}\n[dim]{c.title[:80]}[/dim]",
+                    ", ".join(c.labels[:4]),
+                    policy_str,
+                    c.html_url,
+                )
             )
-        console.print(table)
+
+    table = Table(title=f"Discovered Candidates ({len(rows)})", show_lines=True)
+    table.add_column("Score", justify="right", no_wrap=True)
+    table.add_column("Repo / Issue", overflow="fold")
+    table.add_column("Labels", overflow="fold")
+    table.add_column("AI Policy", overflow="fold")
+    table.add_column("URL", overflow="fold")
+    for row in rows:
+        table.add_row(*row)
+    console.print(table)
 
 
 @app.command()
 def inspect(repo: Annotated[str, typer.Argument(help="Repository owner/name")]) -> None:
     """Inspect CONTRIBUTING.md, AGENTS.md, CI workflows, forbidden paths, and PR templates."""
-    with _pipeline_session() as (_, _, pipe):
+    with (
+        CliProgressDisplay(f"Inspecting {repo}") as progress,
+        _pipeline_session(progress) as (_, _, pipe),
+    ):
         try:
             g = pipe.inspect_repo(repo)
         except (GitHubAPIError, ValueError) as exc:
             console.print(f"[red]Inspect failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
-        eligible, reasons = g.is_eligible_for_automation()
 
-        lines = [
-            f"[bold]Repository:[/bold] {g.repo_full_name}",
-            f"[bold]Eligible for automation:[/bold] {'YES' if eligible else 'NO'}",
-            f"[bold]AI Policy:[/bold] {g.ai_policy.value}",
-            f"[bold]Governance files found:[/bold] {', '.join(g.found_files) or '(none)'}",
-            f"[bold]Conventional commits:[/bold] {g.conventional_commits}",
-            f"[bold]DCO Signed-off-by:[/bold] {g.requires_dco_signoff}",
-            f"[bold]Requires assignment / discussion:[/bold] {g.requires_issue_assignment} / {g.requires_pre_discussion}",
-            f"[bold]Forbidden paths:[/bold] {', '.join(g.forbidden_paths) or '(none)'}",
-            f"[bold]Lint commands:[/bold] {', '.join(g.lint_commands) or '(none)'}",
-            f"[bold]Test commands:[/bold] {', '.join(g.test_commands) or '(auto-detect)'}",
-            f"[bold]Build commands:[/bold] {', '.join(g.build_commands) or '(none)'}",
-            f"[bold]CI workflow commands:[/bold] {', '.join(g.ci_commands) or '(none)'}",
-        ]
-        if reasons:
-            lines.append(f"[red][bold]Block reasons:[/bold][/red] {'; '.join(reasons)}")
-        if g.ai_policy_evidence:
-            lines.append("[bold]AI Policy Evidence:[/bold]")
-            for ev in g.ai_policy_evidence:
-                lines.append(f"  - {ev}")
+    eligible, reasons = g.is_eligible_for_automation()
+    lines = [
+        f"[bold]Repository:[/bold] {g.repo_full_name}",
+        f"[bold]Eligible for automation:[/bold] {'YES' if eligible else 'NO'}",
+        f"[bold]AI Policy:[/bold] {g.ai_policy.value}",
+        f"[bold]Governance files found:[/bold] {', '.join(g.found_files) or '(none)'}",
+        f"[bold]Conventional commits:[/bold] {g.conventional_commits}",
+        f"[bold]DCO Signed-off-by:[/bold] {g.requires_dco_signoff}",
+        f"[bold]Requires assignment / discussion:[/bold] {g.requires_issue_assignment} / {g.requires_pre_discussion}",
+        f"[bold]Forbidden paths:[/bold] {', '.join(g.forbidden_paths) or '(none)'}",
+        f"[bold]Lint commands:[/bold] {', '.join(g.lint_commands) or '(none)'}",
+        f"[bold]Test commands:[/bold] {', '.join(g.test_commands) or '(auto-detect)'}",
+        f"[bold]Build commands:[/bold] {', '.join(g.build_commands) or '(none)'}",
+        f"[bold]CI workflow commands:[/bold] {', '.join(g.ci_commands) or '(none)'}",
+    ]
+    if reasons:
+        lines.append(f"[red][bold]Block reasons:[/bold][/red] {'; '.join(reasons)}")
+    if g.ai_policy_evidence:
+        lines.append("[bold]AI Policy Evidence:[/bold]")
+        for ev in g.ai_policy_evidence:
+            lines.append(f"  - {ev}")
 
-        console.print(Panel("\n".join(lines), title="Repository Policy Inspection"))
+    console.print(Panel("\n".join(lines), title="Repository Policy Inspection"))
 
 
 @app.command()
@@ -196,9 +353,15 @@ def run(
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
     """Run the full pipeline: discover -> fork -> check CONTRIBUTING.md -> solve -> verify -> PR."""
-    with _pipeline_session() as (settings, _, pipe):
+    with (
+        CliProgressDisplay("OSS Contribution Pipeline") as progress,
+        _pipeline_session(progress) as (settings, _, pipe),
+    ):
+        progress.update("init", f"Resolving coding backend `{backend}`...")
         try:
-            agent = resolve_backend(backend, settings=settings, command_template=command_template)
+            agent = resolve_backend(
+                backend, settings=settings, command_template=command_template
+            )
         except BackendUnavailableError as exc:
             console.print(f"[red]Backend error:[/red] {exc}")
             raise typer.Exit(code=2) from exc
@@ -234,21 +397,21 @@ def run(
             console.print(f"[red]Run error:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-        for r in runs:
-            q_str = f"{r.quality.score}/100" if r.quality else "-"
-            console.print(
-                Panel(
-                    f"Run ID: [bold]{r.run_id}[/bold]\n"
-                    f"Repo: {r.repo_full_name}#{r.issue_number}\n"
-                    f"Status: [bold]{r.status.value}[/bold]\n"
-                    f"Quality Score: {q_str} | Sandbox: {r.telemetry.sandbox_kind} | "
-                    f"Attempts: {r.telemetry.solve_attempts} | Duration: {r.telemetry.total_duration_sec:.2f}s\n"
-                    f"Branch: {r.branch_name or '-'}\n"
-                    f"PR URL: {r.pr_url or '-'}\n"
-                    f"Error: {r.error or '-'}",
-                    title="Contribution Run Result",
-                )
+    for r in runs:
+        q_str = f"{r.quality.score}/100" if r.quality else "-"
+        console.print(
+            Panel(
+                f"Run ID: [bold]{r.run_id}[/bold]\n"
+                f"Repo: {r.repo_full_name}#{r.issue_number}\n"
+                f"Status: [bold]{r.status.value}[/bold]\n"
+                f"Quality Score: {q_str} | Sandbox: {r.telemetry.sandbox_kind} | "
+                f"Attempts: {r.telemetry.solve_attempts} | Duration: {r.telemetry.total_duration_sec:.2f}s\n"
+                f"Branch: {r.branch_name or '-'}\n"
+                f"PR URL: {r.pr_url or '-'}\n"
+                f"Error: {r.error or '-'}",
+                title="Contribution Run Result",
             )
+        )
 
 
 @app.command("list")
@@ -301,13 +464,19 @@ def approve(
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
     """Push a staged branch to your fork and open the upstream PR."""
-    with _pipeline_session() as (_, _, pipe):
+    with (
+        CliProgressDisplay(f"Publishing PR for {run_id}") as progress,
+        _pipeline_session(progress) as (_, _, pipe),
+    ):
+        progress.update("pr", f"Pushing branch and creating PR for {run_id}...")
         try:
-            run_obj = pipe.approve_and_submit(run_id, draft=draft, request_merge_comment=ask_merge)
+            run_obj = pipe.approve_and_submit(
+                run_id, draft=draft, request_merge_comment=ask_merge
+            )
         except (KeyError, ValueError, GitHubAPIError, GitCommandError) as exc:
             console.print(f"[red]Approve failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
-        console.print(f"[green]Opened PR:[/green] {run_obj.pr_url}")
+    console.print(f"[green]Opened PR:[/green] {run_obj.pr_url}")
 
 
 @app.command()
@@ -328,17 +497,21 @@ def reject(
 @app.command()
 def watch(run_id: Annotated[str, typer.Argument()]) -> None:
     """Check CI status, reviewer comments, and merge state on an opened PR."""
-    with _pipeline_session() as (_, _, pipe):
+    with (
+        CliProgressDisplay(f"Watching PR for {run_id}") as progress,
+        _pipeline_session(progress) as (_, _, pipe),
+    ):
+        progress.update("watch", f"Fetching live PR checks & comments for {run_id}...")
         try:
             snap = pipe.watch_run(run_id)
         except (KeyError, GitHubAPIError) as exc:
             console.print(f"[red]Watch failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
-        r = snap["run"]
-        console.print(
-            f"Run {r.run_id} | PR #{r.pr_number} | status={r.status.value} | "
-            f"checks={len(snap['checks'])} | comments={len(snap['comments'])}"
-        )
+    r = snap["run"]
+    console.print(
+        f"Run {r.run_id} | PR #{r.pr_number} | status={r.status.value} | "
+        f"checks={len(snap['checks'])} | comments={len(snap['comments'])}"
+    )
 
 
 @app.command()
@@ -347,21 +520,36 @@ def respond(
     backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
 ) -> None:
     """Address reviewer comments or CI failures on an open PR branch."""
-    with _pipeline_session() as (settings, _, pipe):
+    with (
+        CliProgressDisplay(f"Responding to PR feedback ({run_id})") as progress,
+        _pipeline_session(progress) as (settings, _, pipe),
+    ):
         try:
             agent = resolve_backend(backend, settings=settings)
             run_obj = pipe.respond_to_pr(run_id, backend=agent)
-        except (KeyError, ValueError, BackendUnavailableError, GitHubAPIError, GitCommandError) as exc:
+        except (
+            KeyError,
+            ValueError,
+            BackendUnavailableError,
+            GitHubAPIError,
+            GitCommandError,
+        ) as exc:
             console.print(f"[red]Respond failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
-        console.print(f"Updated PR {run_obj.pr_url} (status={run_obj.status.value})")
+    console.print(f"Updated PR {run_obj.pr_url} (status={run_obj.status.value})")
 
 
 @app.command()
 def benchmark() -> None:
     """Run the reproducible real-git + pytest pipeline benchmark suite."""
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-        report = run_benchmark_suite(work_root=Path(tmp_dir))
+    with (
+        CliProgressDisplay("Running Pipeline Benchmark Suite") as progress,
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir,
+    ):
+        report = run_benchmark_suite(
+            work_root=Path(tmp_dir),
+            on_progress=progress.update,
+        )
 
     table = Table(
         title=(

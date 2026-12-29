@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -123,8 +126,9 @@ def run_popen_with_timeout(
     timeout_sec: int,
     shell: bool = False,
     stdin_text: str | None = None,
+    on_line: Callable[[str], None] | None = None,
 ) -> tuple[int, str]:
-    """Run a subprocess in an isolated process group and terminate cleanly on timeout."""
+    """Run a subprocess in an isolated process group, stream output lines, and kill on timeout."""
     popen_kwargs: dict = {
         "cwd": str(cwd),
         "env": env,
@@ -135,6 +139,7 @@ def run_popen_with_timeout(
         "encoding": "utf-8",
         "errors": "replace",
         "shell": shell,
+        "bufsize": 1,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -142,17 +147,90 @@ def run_popen_with_timeout(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(args, **popen_kwargs)
-    try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
-        return proc.returncode or 0, (stdout + "\n" + stderr).strip()
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc)
+    if stdin_text is not None and proc.stdin is not None:
         try:
-            stdout, stderr = proc.communicate(timeout=5)
+            proc.stdin.write(stdin_text)
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    line_q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader(stream: Any) -> None:
+        if stream is None:
+            line_q.put(None)
+            return
+        try:
+            for raw_line in iter(stream.readline, ""):
+                line_q.put(raw_line.rstrip("\r\n"))
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+            line_q.put(None)
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr,), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    collected: list[str] = []
+    eof_count = 0
+    deadline = time.monotonic() + float(timeout_sec)
+    timed_out = False
+
+    while eof_count < 2:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            kill_process_tree(proc)
+            break
+        try:
+            item = line_q.get(timeout=min(0.2, remaining))
+        except queue.Empty:
+            if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                break
+            continue
+        if item is None:
+            eof_count += 1
+        else:
+            collected.append(item)
+            if on_line is not None and item.strip():
+                on_line(item)
+
+    if not timed_out:
+        remaining = max(0.5, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-        combined = (stdout + "\n" + stderr + f"\nTimed out after {timeout_sec}s").strip()
+            timed_out = True
+            kill_process_tree(proc)
+            proc.wait(timeout=5)
+    else:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    while not line_q.empty():
+        extra = line_q.get_nowait()
+        if extra is not None:
+            collected.append(extra)
+            if on_line is not None and extra.strip():
+                on_line(extra)
+
+    combined = "\n".join(collected).strip()
+    if timed_out:
+        combined = (combined + f"\nTimed out after {timeout_sec}s").strip()
         return 124, combined
+    return proc.returncode or 0, combined
 
 
 class LocalSandbox:
@@ -167,6 +245,7 @@ class LocalSandbox:
         cwd: Path,
         timeout_sec: int = 300,
         allow_shell: bool = False,
+        on_line: Callable[[str], None] | None = None,
     ) -> SandboxCommandResult:
         started = time.monotonic()
         env = build_scrubbed_env()
@@ -188,6 +267,7 @@ class LocalSandbox:
                 env=env,
                 timeout_sec=timeout_sec,
                 shell=use_shell,
+                on_line=on_line,
             )
         except OSError as exc:
             elapsed = round(time.monotonic() - started, 3)
@@ -267,6 +347,7 @@ class DockerSandbox:
         *,
         cwd: Path,
         timeout_sec: int = 300,
+        on_line: Callable[[str], None] | None = None,
     ) -> SandboxCommandResult:
         started = time.monotonic()
         cmd_str = " ".join(command) if isinstance(command, list) else command
@@ -277,6 +358,7 @@ class DockerSandbox:
             env=build_scrubbed_env(),
             timeout_sec=timeout_sec,
             shell=False,
+            on_line=on_line,
         )
         elapsed = round(time.monotonic() - started, 3)
         tail = combined[-3000:] if len(combined) > 3000 else combined

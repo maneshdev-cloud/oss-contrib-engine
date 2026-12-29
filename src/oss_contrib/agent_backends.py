@@ -136,6 +136,37 @@ def _write_prompt_pointer(prompt: str) -> tuple[Path, str]:
     return prompt_path, short_prompt
 
 
+def _summarize_codex_jsonl_line(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if not stripped.startswith("{"):
+        return stripped[:120]
+    try:
+        ev = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    ev_type = str(ev.get("type") or "")
+    if ev_type == "turn.started":
+        return "codex: reasoning on fix..."
+    item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+    item_type = str(item.get("type") or "")
+    if item_type == "command_execution":
+        cmd = str(item.get("command") or "")[:90]
+        return f"codex: cmd `{cmd}`" if cmd else "codex: executing command..."
+    if item_type == "file_change":
+        changes = item.get("changes") or []
+        paths = ", ".join(str(c.get("path", "")) for c in changes[:3] if isinstance(c, dict))
+        return f"codex: edited {paths}" if paths else "codex: editing files..."
+    if item_type == "agent_message":
+        txt = str(item.get("text") or "").strip().splitlines()[0:1]
+        if txt:
+            return f"codex: {txt[0][:100]}"
+    return None
+
+
 class ClaudeCliBackend:
     """Runs Claude Code CLI non-interactively via stdin with scrubbed environment."""
 
@@ -154,7 +185,13 @@ class ClaudeCliBackend:
             "acceptEdits",
         ]
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         cmd = self.build_command(task)
         env = build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"})
         rc, raw = run_popen_with_timeout(
@@ -164,6 +201,11 @@ class ClaudeCliBackend:
             timeout_sec=timeout_sec,
             shell=False,
             stdin_text=task.prompt,
+            on_line=(
+                (lambda ln: on_progress("solve_stream", f"claude: {ln[:110]}"))
+                if on_progress is not None
+                else None
+            ),
         )
         parsed = _extract_json_block(raw)
         is_error = bool(parsed and parsed.get("is_error"))
@@ -203,9 +245,23 @@ class CodexCliBackend:
             "-",
         ]
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tmp:
             last_msg_path = Path(tmp.name)
+
+        def _handle_line(ln: str) -> None:
+            if on_progress is None:
+                return
+            summary = _summarize_codex_jsonl_line(ln)
+            if summary:
+                on_progress("solve_stream", summary)
+
         try:
             cmd = self.build_command(task, last_message_file=last_msg_path)
             env = build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"})
@@ -216,6 +272,7 @@ class CodexCliBackend:
                 timeout_sec=timeout_sec,
                 shell=False,
                 stdin_text=task.prompt,
+                on_line=_handle_line if on_progress is not None else None,
             )
             last_msg = ""
             if last_msg_path.exists():
@@ -249,13 +306,28 @@ class AgyCliBackend:
             "accept-edits",
         ]
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
         try:
             cmd = self.build_command(task, prompt_override=short_prompt)
             env = build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"})
             rc, raw = run_popen_with_timeout(
-                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
+                cmd,
+                cwd=task.repo_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+                shell=False,
+                on_line=(
+                    (lambda ln: on_progress("solve_stream", f"agy: {ln[:110]}"))
+                    if on_progress is not None
+                    else None
+                ),
             )
             parsed = _extract_json_block(raw)
             is_error = bool(parsed and parsed.get("is_error"))
@@ -278,7 +350,13 @@ class CommandBackend:
     def __init__(self, template: str) -> None:
         self.template = template
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", delete=False, suffix=".md"
         ) as tmp:
@@ -290,7 +368,16 @@ class CommandBackend:
             ).replace("{repo_dir}", _quote_shell_path(task.repo_dir))
             env = build_scrubbed_env()
             rc, combined = run_popen_with_timeout(
-                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=True
+                cmd,
+                cwd=task.repo_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+                shell=True,
+                on_line=(
+                    (lambda ln: on_progress("solve_stream", ln[:120]))
+                    if on_progress is not None
+                    else None
+                ),
             )
             return AgentResult(
                 backend_name=self.name,
@@ -593,7 +680,13 @@ class OpenAICompatibleBackend:
             raw_output=raw_text[:4000],
         )
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         deadline = time.monotonic() + float(timeout_sec)
         repo_map = (
             task.repo_map_text
@@ -615,7 +708,9 @@ class OpenAICompatibleBackend:
         ]
 
         last_content = ""
-        for _turn in range(self.max_turns):
+        for turn in range(self.max_turns):
+            if on_progress is not None:
+                on_progress("solve_stream", f"llm_api: turn {turn + 1}/{self.max_turns} ({self.model})...")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return AgentResult(
@@ -678,6 +773,8 @@ class OpenAICompatibleBackend:
                     parsed_args = loaded if isinstance(loaded, dict) else {}
                 except ValueError:
                     parsed_args = {}
+                if on_progress is not None:
+                    on_progress("solve_stream", f"llm_api: tool `{fn_name}`")
                 tool_out = self._execute_aci_tool(task.repo_dir, fn_name, parsed_args)
                 messages.append(
                     {
@@ -704,13 +801,26 @@ class FallbackChainBackend:
         self._backends = backends
         self.name = backends[0].name
 
-    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        timeout_sec: int = 300,
+        on_progress: Callable[[str, str], None] | None = None,
+    ) -> AgentResult:
         errors: list[str] = []
-        for backend in self._backends:
-            res = backend.run(task, timeout_sec=timeout_sec)
+        for idx, backend in enumerate(self._backends):
+            if on_progress is not None:
+                on_progress("solve_stream", f"Running backend `{backend.name}` ({idx + 1}/{len(self._backends)})...")
+            try:
+                res = backend.run(task, timeout_sec=timeout_sec, on_progress=on_progress)
+            except TypeError:
+                res = backend.run(task, timeout_sec=timeout_sec)
             if res.success:
                 return res
             errors.append(f"{backend.name}: {res.summary[:300]}")
+            if on_progress is not None:
+                on_progress("solve_stream", f"`{backend.name}` failed, trying fallback...")
         return AgentResult(
             backend_name=self.name,
             success=False,

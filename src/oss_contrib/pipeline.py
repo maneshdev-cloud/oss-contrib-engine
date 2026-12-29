@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,21 @@ def _build_agent_prompt(
     )
 
 
+def _invoke_backend(
+    backend: CodingAgentBackend,
+    task: AgentTask,
+    *,
+    timeout_sec: int,
+    on_progress: Callable[[str, str], None] | None,
+) -> Any:
+    if on_progress is None:
+        return backend.run(task, timeout_sec=timeout_sec)
+    try:
+        return backend.run(task, timeout_sec=timeout_sec, on_progress=on_progress)
+    except TypeError:
+        return backend.run(task, timeout_sec=timeout_sec)
+
+
 class ContributionPipeline:
     """Orchestrates discovery, policy checking, forking, solving, verification, and PRs."""
 
@@ -155,13 +171,20 @@ class ContributionPipeline:
         github: Any,
         settings: EngineSettings | None = None,
         store: RunStore | None = None,
+        on_progress: Callable[[str, str], None] | None = None,
     ) -> None:
         self.github = github
         self.settings = settings or EngineSettings()
         self.store = store or RunStore(self.settings.db_path)
+        self.on_progress = on_progress
+
+    def _emit(self, stage: str, message: str) -> None:
+        if self.on_progress is not None:
+            self.on_progress(stage, message)
 
     def inspect_repo(self, repo_full_name: str) -> RepoGuidelines:
         """Fetch and analyze CONTRIBUTING.md, AGENTS.md, CI workflows, and PR template."""
+        self._emit("policy", f"Inspecting governance files for {repo_full_name}...")
         return fetch_guidelines_from_github(self.github, repo_full_name)
 
     def discover(
@@ -169,7 +192,12 @@ class ContributionPipeline:
     ) -> list[IssueCandidate]:
         """Discover and rank candidate issues, optionally skipping already-tracked issues."""
         skip_keys = self.store.known_issue_keys() if deduplicate and not flt.explicit_repos else None
-        return discover_candidates(self.github, flt, skip_issues=skip_keys)
+        return discover_candidates(
+            self.github,
+            flt,
+            skip_issues=skip_keys,
+            on_progress=self.on_progress,
+        )
 
     def run_auto(
         self,
@@ -259,11 +287,13 @@ class ContributionPipeline:
         )
         run.telemetry.sandbox_kind = sandbox.kind
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
+        self._emit("discover", f"Selected {candidate.repo.full_name}#{candidate.number}: {candidate.title[:70]}")
         self.store.save_run(run)
 
         try:
             # Stage 2: Check CONTRIBUTING.md / AGENTS.md / workflows before forking
             t0 = time.monotonic()
+            self._emit("policy", f"Checking CONTRIBUTING.md & CI workflows for {candidate.repo.full_name}...")
             remote_guidelines = fetch_guidelines_from_github(
                 self.github, candidate.repo.full_name, ref=candidate.repo.default_branch
             )
@@ -278,11 +308,13 @@ class ContributionPipeline:
                 run.error = "; ".join(reasons)
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
+                self._emit("policy", f"Blocked by policy: {run.error}")
                 self.store.save_run(run)
                 return run
 
             # Stage 3: Fork & create isolated branch workspace
             t0 = time.monotonic()
+            self._emit("fork", f"Forking {candidate.repo.full_name} and syncing {candidate.repo.default_branch}...")
             fork_info = self.github.ensure_fork(
                 candidate.repo.full_name,
                 sync_branch=candidate.repo.default_branch,
@@ -300,6 +332,7 @@ class ContributionPipeline:
             if not work_dir.is_relative_to(ws_root):
                 raise ValueError(f"Unsafe workspace path resolved outside root: {work_dir}")
             token = getattr(self.github, "token", None)
+            self._emit("fork", f"Cloning {run.fork_full_name} onto branch {branch_name}...")
             ws = GitWorkspace.clone_and_branch(
                 fork_url=fork_clone_url,
                 upstream_url=candidate.repo.clone_url,
@@ -328,6 +361,7 @@ class ContributionPipeline:
                 run.error = "; ".join(reasons)
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked after local guideline check: {run.error}")
+                self._emit("policy", f"Blocked after local check: {run.error}")
                 _prune_workspace(run.workspace_path)
                 run.workspace_path = None
                 self.store.save_run(run)
@@ -335,6 +369,7 @@ class ContributionPipeline:
 
             # Stage 4a: Build AST Repo Map & capture upstream baseline verification
             t0 = time.monotonic()
+            self._emit("baseline", "Indexing repository AST map and running baseline verification...")
             repo_map = build_repo_map(
                 work_dir,
                 query_text=f"{candidate.title}\n{candidate.body}",
@@ -346,6 +381,7 @@ class ContributionPipeline:
                 timeout_sec=self.settings.command_timeout_sec,
                 extra_commands=extra_commands,
                 sandbox_mode=self.settings.sandbox_mode,
+                on_progress=self.on_progress,
             )
             run.baseline_verification = baseline
             run.telemetry.stage_durations_sec["index_and_baseline"] = round(
@@ -355,6 +391,10 @@ class ContributionPipeline:
                 run,
                 "baseline",
                 f"Indexed {repo_map.indexed_files} files; baseline verification passed={baseline.passed}",
+            )
+            self._emit(
+                "baseline",
+                f"Indexed {repo_map.indexed_files} files (baseline passed={baseline.passed})",
             )
 
             # Stage 4b & 5: Solve + self-correct loop with diff guard & sandboxed verification
@@ -366,7 +406,8 @@ class ContributionPipeline:
             verification = None
             t_solve = time.monotonic()
 
-            for attempt in range(1, self.settings.max_fix_attempts + 2):
+            max_attempts = self.settings.max_fix_attempts + 1
+            for attempt in range(1, max_attempts + 1):
                 run.telemetry.solve_attempts = attempt
                 prompt = _build_agent_prompt(
                     candidate,
@@ -388,7 +429,14 @@ class ContributionPipeline:
                     repo_map_text=repo_map.map_text,
                 )
                 _record_event(run, "solve", f"Attempt {attempt} with backend `{backend.name}`")
-                agent_res = backend.run(task, timeout_sec=self.settings.agent_timeout_sec)
+                self._emit("solve", f"Running `{backend.name}` agent (attempt {attempt}/{max_attempts})...")
+                self.store.save_run(run)
+                agent_res = _invoke_backend(
+                    backend,
+                    task,
+                    timeout_sec=self.settings.agent_timeout_sec,
+                    on_progress=self.on_progress,
+                )
                 agent_summary = agent_res.summary
                 if not agent_res.success:
                     _record_event(
@@ -397,6 +445,7 @@ class ContributionPipeline:
                         f"Backend `{agent_res.backend_name}` reported error: {agent_res.summary[:300]}",
                     )
 
+                self._emit("diff_guard", "Checking diff scope, forbidden paths, and secret leaks...")
                 stats = ws.diff_stats()
                 diff_text = stats["diff_text"]
                 diff_check = evaluate_diff_safety(
@@ -414,18 +463,25 @@ class ContributionPipeline:
                         detail = f"Backend error: {agent_res.summary[:500]}\n{detail}"
                     previous_error = f"Diff safety check failed:\n{detail}"
                     _record_event(run, "diff_guard", previous_error)
+                    self._emit("diff_guard", f"Diff guard rejected attempt {attempt}: {diff_check.violations[0]}")
                     ws.reset_working_tree()
                     continue
 
+                self._emit(
+                    "verify",
+                    f"Verifying {len(diff_check.files_changed)} changed file(s) in {sandbox.kind}...",
+                )
                 verification = run_verification(
                     work_dir,
                     guidelines,
                     timeout_sec=self.settings.command_timeout_sec,
                     extra_commands=extra_commands,
                     sandbox_mode=self.settings.sandbox_mode,
+                    on_progress=self.on_progress,
                 )
                 if verification.passed:
                     _record_event(run, "verify", f"Verification passed on attempt {attempt}")
+                    self._emit("verify", f"All verification checks passed on attempt {attempt}.")
                     break
 
                 failed_logs = "\n\n".join(
@@ -435,6 +491,7 @@ class ContributionPipeline:
                 )
                 previous_error = failed_logs
                 _record_event(run, "verify", f"Attempt {attempt} failed verification")
+                self._emit("verify", f"Attempt {attempt} failed checks; feeding trace back to agent...")
 
             run.telemetry.stage_durations_sec["solve_verify"] = round(
                 time.monotonic() - t_solve, 3
@@ -452,6 +509,7 @@ class ContributionPipeline:
                 return run
 
             # Stage 6a: Pre-PR Quality Gate
+            self._emit("quality", "Scoring patch readiness against pre-PR quality gate...")
             quality = evaluate_contribution_quality(
                 repo_dir=work_dir,
                 guidelines=guidelines,
@@ -470,11 +528,13 @@ class ContributionPipeline:
                 )
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "quality_gate", run.error)
+                self._emit("quality", f"Blocked by quality gate ({quality.score}/100)")
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
 
             # Stage 6b: Explain what changed & commit cleanly to feature branch
+            self._emit("commit", f"Quality {quality.score}/100 passed — generating PR summary & committing...")
             summary = build_contribution_summary(
                 repo_full_name=candidate.repo.full_name,
                 issue_number=candidate.number,
@@ -501,12 +561,14 @@ class ContributionPipeline:
             if effective_mode == SubmissionMode.DRY_RUN:
                 run.status = RunStatus.SOLVED
                 _record_event(run, "dry_run", "Dry-run complete; branch committed locally.")
+                self._emit("done", f"Dry-run complete ({commit_sha[:8]}).")
                 self.store.save_run(run)
                 return run
 
             if effective_mode == SubmissionMode.REVIEW_GATE:
                 run.status = RunStatus.AWAITING_APPROVAL
                 _record_event(run, "gate", "Staged for human approval before pushing/PR.")
+                self._emit("done", f"Staged for review approval (run_id={run.run_id}).")
                 self.store.save_run(run)
                 return run
 

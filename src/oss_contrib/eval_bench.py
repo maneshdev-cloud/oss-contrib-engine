@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -138,7 +139,11 @@ class _BenchGitHub:
         return {"id": 1}
 
 
-def run_benchmark_suite(*, work_root: Path | None = None) -> BenchmarkSuiteReport:
+def run_benchmark_suite(
+    *,
+    work_root: Path | None = None,
+    on_progress: Callable[[str, str], None] | None = None,
+) -> BenchmarkSuiteReport:
     """Execute real git + pytest benchmark scenarios to measure pipeline reliability."""
     root = (work_root or Path("./.bench_tmp")).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -146,7 +151,12 @@ def run_benchmark_suite(*, work_root: Path | None = None) -> BenchmarkSuiteRepor
     scenarios: list[BenchmarkScenarioResult] = []
     pytest_cmd = f'"{sys.executable}" -m pytest -q'
 
+    def _emit(msg: str) -> None:
+        if on_progress is not None:
+            on_progress("benchmark", msg)
+
     # Scenario 1: Clean bugfix + unit test edit passes quality gate and opens staged PR
+    _emit("[1/4] Running clean_bugfix_and_test_hygiene...")
     s1_dir = root / "s1"
     s1_files = {
         "CONTRIBUTING.md": "Use Conventional Commits (`fix:`, `feat:`).\nAI-assisted PRs are allowed if disclosed.\n",
@@ -199,6 +209,7 @@ def run_benchmark_suite(*, work_root: Path | None = None) -> BenchmarkSuiteRepor
     )
 
     # Scenario 2: Policy-banned repository is strictly blocked before fork/PR
+    _emit("[2/4] Running policy_ai_ban_enforcement...")
     s2_dir = root / "s2"
     s2_files = {
         "CONTRIBUTING.md": "No AI-generated pull requests accepted here.\n",
@@ -227,6 +238,7 @@ def run_benchmark_suite(*, work_root: Path | None = None) -> BenchmarkSuiteRepor
     )
 
     # Scenario 3: Secret leak & forbidden-path patch is caught and workspace rolled back
+    _emit("[3/4] Running secret_and_forbidden_path_guardrail...")
     s3_dir = root / "s3"
     s3_files = {
         "AGENTS.md": "Do not modify `migrations/`.\n",
@@ -271,6 +283,7 @@ def run_benchmark_suite(*, work_root: Path | None = None) -> BenchmarkSuiteRepor
     )
 
     # Scenario 4: Iterative self-correction recovers on attempt 2 after attempt 1 fails tests
+    _emit("[4/4] Running self_correction_loop_recovery...")
     s4_dir = root / "s4"
     s4_files = {
         "CONTRIBUTING.md": "AI-assisted PRs welcome if disclosed.\n",

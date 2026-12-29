@@ -1,7 +1,8 @@
-"""Repository and issue auto-detection and suitability scoring."""
+"""Repository and issue auto-detection, live progress emission, and suitability scoring."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -93,25 +94,37 @@ def discover_candidates(
     flt: DiscoverFilter,
     *,
     skip_issues: set[tuple[str, int]] | None = None,
+    on_progress: Callable[[str, str], None] | None = None,
 ) -> list[IssueCandidate]:
     """Auto-detect eligible repositories and rank actionable open issues."""
+
+    def emit(msg: str) -> None:
+        if on_progress is not None:
+            on_progress("discover", msg)
+
     repos: list[RepoSummary] = []
     if flt.explicit_repos:
         for full_name in flt.explicit_repos:
+            emit(f"Fetching repository metadata for {full_name}...")
             repos.append(github.get_repository(full_name))
     else:
         query = build_repo_search_query(flt)
-        repos = github.search_repositories(query, limit=max(flt.limit * 2, 10))
+        search_limit = min(max(flt.limit * 2, 5), 20)
+        emit(f"Searching GitHub repositories ({query})...")
+        repos = github.search_repositories(query, limit=search_limit)
+        emit(f"Found {len(repos)} candidate repository(ies) from GitHub search.")
 
     candidates: list[IssueCandidate] = []
     label_filter = flt.labels if flt.labels else None
     skipped = skip_issues or set()
     batch_checker = getattr(github, "batch_issues_have_open_prs", None)
+    target_pool_size = max(flt.limit * 2, 3)
 
-    for repo in repos:
+    for idx, repo in enumerate(repos, start=1):
         if repo.archived or repo.disabled or not repo.has_issues:
             continue
 
+        emit(f"Scanning repo {idx}/{len(repos)}: {repo.full_name} ({repo.stars}★)...")
         if flt.explicit_repos and flt.explicit_issues:
             raw_issues = [
                 github.get_issue(repo.full_name, num) for num in flt.explicit_issues
@@ -132,6 +145,7 @@ def discover_candidates(
         if not pre_filtered:
             continue
 
+        emit(f"Checking open PR links for {len(pre_filtered)} issue(s) in {repo.full_name}...")
         if callable(batch_checker):
             linked_map = batch_checker(repo.full_name, [i.number for i in pre_filtered])
         else:
@@ -149,6 +163,10 @@ def discover_candidates(
             issue.score = score
             issue.score_reasons = reasons
             candidates.append(issue)
+
+        if not flt.explicit_repos and len(candidates) >= target_pool_size:
+            emit(f"Collected {len(candidates)} qualified candidate(s); proceeding to ranking.")
+            break
 
     candidates.sort(key=lambda item: item.score, reverse=True)
     return candidates[: flt.limit]

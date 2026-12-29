@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from oss_contrib.models import RepoGuidelines, VerificationCheck, VerificationReport
@@ -119,6 +120,7 @@ def run_verification(
     timeout_sec: int = 300,
     extra_commands: list[tuple[str, str]] | None = None,
     sandbox_mode: str = "local",
+    on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """Execute detected verification commands inside an isolated sandbox."""
     stack = _detect_stack(repo_dir)
@@ -136,9 +138,23 @@ def run_verification(
     checks: list[VerificationCheck] = []
     all_passed = True
 
-    for kind, cmd in commands:
-        res = sandbox.run(cmd, cwd=repo_dir, timeout_sec=timeout_sec)
+    for idx, (kind, cmd) in enumerate(commands, start=1):
+        if on_progress is not None:
+            on_progress("verify", f"Running {kind} check [{idx}/{len(commands)}]: {cmd}")
+        res = sandbox.run(
+            cmd,
+            cwd=repo_dir,
+            timeout_sec=timeout_sec,
+            on_line=(
+                (lambda ln: on_progress("verify_stream", ln[:140]))
+                if on_progress is not None
+                else None
+            ),
+        )
         passed = res.exit_code == 0
+        if on_progress is not None:
+            badge = "PASS" if passed else f"FAIL (exit {res.exit_code})"
+            on_progress("verify", f"{kind} check [{idx}/{len(commands)}] -> {badge} ({res.duration_sec:.2f}s)")
         checks.append(
             VerificationCheck(
                 command=cmd,
