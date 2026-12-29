@@ -1,0 +1,206 @@
+"""Core domain models for oss-contrib-engine."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+class SubmissionMode(str, Enum):
+    """Controls whether changes stay local, pause for approval, or open a PR."""
+
+    DRY_RUN = "dry-run"
+    REVIEW_GATE = "review-gate"
+    DRAFT_PR = "draft-pr"
+    READY_PR = "ready-pr"
+
+
+class AIPolicyStatus(str, Enum):
+    """Classification of a repository's stance on AI/automated contributions."""
+
+    ALLOWED = "allowed"
+    ALLOWED_WITH_DISCLOSURE = "allowed_with_disclosure"
+    RESTRICTED_HUMAN_ONLY = "restricted_human_only"
+    UNKNOWN = "unknown"
+
+
+class RunStatus(str, Enum):
+    """Lifecycle status of an automated contribution run."""
+
+    PENDING = "pending"
+    DISCOVERED = "discovered"
+    BLOCKED_POLICY = "blocked_policy"
+    FORKED = "forked"
+    SOLVED = "solved"
+    FAILED_VERIFICATION = "failed_verification"
+    AWAITING_APPROVAL = "awaiting_approval"
+    PR_OPENED = "pr_opened"
+    MERGED = "merged"
+    CLOSED = "closed"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+class DiscoverFilter(BaseModel):
+    """Filter criteria for auto-detecting candidate repositories and issues."""
+
+    languages: list[str] = Field(default_factory=lambda: ["python", "typescript"])
+    topics: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
+    min_stars: int = Field(default=50, ge=0)
+    max_stars: int | None = Field(default=25000, ge=1)
+    pushed_within_days: int = Field(default=60, ge=1)
+    limit: int = Field(default=10, ge=1, le=50)
+    explicit_repos: list[str] = Field(default_factory=list)
+    explicit_issues: list[int] = Field(default_factory=list)
+
+
+class RepoSummary(BaseModel):
+    """Metadata for a candidate upstream GitHub repository."""
+
+    full_name: str
+    owner: str
+    name: str
+    description: str = ""
+    default_branch: str = "main"
+    stars: int = 0
+    language: str = ""
+    topics: list[str] = Field(default_factory=list)
+    license_spdx: str | None = None
+    archived: bool = False
+    disabled: bool = False
+    has_issues: bool = True
+    pushed_at: str = ""
+    html_url: str = ""
+    clone_url: str = ""
+
+
+class IssueCandidate(BaseModel):
+    """Candidate GitHub issue scored for automated contribution suitability."""
+
+    repo: RepoSummary
+    number: int
+    title: str
+    body: str = ""
+    labels: list[str] = Field(default_factory=list)
+    state: str = "open"
+    assignees: list[str] = Field(default_factory=list)
+    comments_count: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+    html_url: str = ""
+    has_linked_pr: bool = False
+    score: float = 0.0
+    score_reasons: list[str] = Field(default_factory=list)
+
+
+class RepoGuidelines(BaseModel):
+    """Extracted governance, AI policy, workflow commands, and PR template."""
+
+    repo_full_name: str
+    ai_policy: AIPolicyStatus = AIPolicyStatus.UNKNOWN
+    ai_policy_evidence: list[str] = Field(default_factory=list)
+    requires_issue_assignment: bool = False
+    requires_pre_discussion: bool = False
+    requires_dco_signoff: bool = False
+    conventional_commits: bool = False
+    branch_prefix: str | None = None
+    preferred_base_branch: str | None = None
+    test_commands: list[str] = Field(default_factory=list)
+    lint_commands: list[str] = Field(default_factory=list)
+    build_commands: list[str] = Field(default_factory=list)
+    pr_template: str | None = None
+    found_files: list[str] = Field(default_factory=list)
+    raw_excerpts: dict[str, str] = Field(default_factory=dict)
+
+    def is_eligible_for_automation(
+        self,
+        *,
+        allow_unknown: bool = True,
+        override_ai_ban: bool = False,
+    ) -> tuple[bool, list[str]]:
+        """Return whether automated contribution is permitted under parsed guidelines."""
+        reasons: list[str] = []
+        if self.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY and not override_ai_ban:
+            reasons.append("Repository explicitly restricts AI/automated pull requests.")
+        if self.ai_policy == AIPolicyStatus.UNKNOWN and not allow_unknown:
+            reasons.append("Repository AI contribution policy is unknown.")
+        if self.requires_issue_assignment:
+            reasons.append("Repository requires prior issue assignment before opening a PR.")
+        if self.requires_pre_discussion:
+            reasons.append("Repository requires maintainer discussion/approval before a PR.")
+        return (len(reasons) == 0, reasons)
+
+
+class DiffCheckResult(BaseModel):
+    """Result of diff safety and scope validation."""
+
+    passed: bool
+    files_changed: list[str] = Field(default_factory=list)
+    insertions: int = 0
+    deletions: int = 0
+    violations: list[str] = Field(default_factory=list)
+
+
+class VerificationCheck(BaseModel):
+    """Outcome of executing a single local verification command."""
+
+    command: str
+    kind: str
+    exit_code: int
+    duration_sec: float
+    passed: bool
+    output_tail: str = ""
+
+
+class VerificationReport(BaseModel):
+    """Aggregated outcome of all local lint/test/build verification commands."""
+
+    passed: bool
+    checks: list[VerificationCheck] = Field(default_factory=list)
+    detected_stack: str = "unknown"
+
+
+class ContributionSummary(BaseModel):
+    """Human-readable explanation and PR metadata grounded in diff & tests."""
+
+    pr_title: str
+    pr_body: str
+    commit_message: str
+    explanation_md: str
+    files_summary: list[str] = Field(default_factory=list)
+
+
+class ContributionRun(BaseModel):
+    """Persistent state for one end-to-end contribution pipeline run."""
+
+    run_id: str
+    status: RunStatus = RunStatus.PENDING
+    mode: SubmissionMode = SubmissionMode.REVIEW_GATE
+    backend: str = "auto"
+    repo_full_name: str
+    issue_number: int | None = None
+    issue_title: str = ""
+    issue_url: str = ""
+    fork_full_name: str | None = None
+    branch_name: str | None = None
+    workspace_path: str | None = None
+    guidelines: RepoGuidelines | None = None
+    diff_check: DiffCheckResult | None = None
+    verification: VerificationReport | None = None
+    summary: ContributionSummary | None = None
+    pr_url: str | None = None
+    pr_number: int | None = None
+    pr_state: str | None = None
+    error: str | None = None
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
