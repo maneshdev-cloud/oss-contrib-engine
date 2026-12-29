@@ -137,18 +137,17 @@ def _write_prompt_pointer(prompt: str) -> tuple[Path, str]:
 
 
 class ClaudeCliBackend:
-    """Runs Claude Code CLI non-interactively with scrubbed environment."""
+    """Runs Claude Code CLI non-interactively via stdin with scrubbed environment."""
 
     name = "claude"
 
     def __init__(self, executable: str | None = None) -> None:
         self.executable = executable or _find_cli("claude") or "claude"
 
-    def build_command(self, task: AgentTask, *, prompt_override: str | None = None) -> list[str]:
+    def build_command(self, task: AgentTask) -> list[str]:
         return [
             self.executable,
             "-p",
-            prompt_override if prompt_override is not None else task.prompt,
             "--output-format",
             "json",
             "--permission-mode",
@@ -156,27 +155,29 @@ class ClaudeCliBackend:
         ]
 
     def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
-        prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
-        try:
-            cmd = self.build_command(task, prompt_override=short_prompt)
-            env = build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"})
-            rc, raw = run_popen_with_timeout(
-                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
-            )
-            parsed = _extract_json_block(raw)
-            summary = str(parsed["result"]) if parsed and "result" in parsed else raw
-            return AgentResult(
-                backend_name=self.name,
-                success=rc == 0,
-                summary=summary[:4000],
-                raw_output=raw[-6000:],
-            )
-        finally:
-            prompt_file.unlink(missing_ok=True)
+        cmd = self.build_command(task)
+        env = build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"})
+        rc, raw = run_popen_with_timeout(
+            cmd,
+            cwd=task.repo_dir,
+            env=env,
+            timeout_sec=timeout_sec,
+            shell=False,
+            stdin_text=task.prompt,
+        )
+        parsed = _extract_json_block(raw)
+        is_error = bool(parsed and parsed.get("is_error"))
+        summary = str(parsed["result"]) if parsed and "result" in parsed else raw
+        return AgentResult(
+            backend_name=self.name,
+            success=(rc == 0 and not is_error),
+            summary=summary[:4000],
+            raw_output=raw[-6000:],
+        )
 
 
 class CodexCliBackend:
-    """Runs OpenAI Codex CLI non-interactively inside workspace-write sandbox."""
+    """Runs OpenAI Codex CLI non-interactively via stdin inside workspace-write sandbox."""
 
     name = "codex"
 
@@ -188,7 +189,6 @@ class CodexCliBackend:
         task: AgentTask,
         *,
         last_message_file: Path,
-        prompt_override: str | None = None,
     ) -> list[str]:
         return [
             self.executable,
@@ -200,20 +200,22 @@ class CodexCliBackend:
             "--json",
             "-o",
             str(last_message_file),
-            prompt_override if prompt_override is not None else task.prompt,
+            "-",
         ]
 
     def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tmp:
             last_msg_path = Path(tmp.name)
-        prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
         try:
-            cmd = self.build_command(
-                task, last_message_file=last_msg_path, prompt_override=short_prompt
-            )
+            cmd = self.build_command(task, last_message_file=last_msg_path)
             env = build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"})
             rc, raw = run_popen_with_timeout(
-                cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
+                cmd,
+                cwd=task.repo_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+                shell=False,
+                stdin_text=task.prompt,
             )
             last_msg = ""
             if last_msg_path.exists():
@@ -226,7 +228,6 @@ class CodexCliBackend:
             )
         finally:
             last_msg_path.unlink(missing_ok=True)
-            prompt_file.unlink(missing_ok=True)
 
 
 class AgyCliBackend:
@@ -257,10 +258,11 @@ class AgyCliBackend:
                 cmd, cwd=task.repo_dir, env=env, timeout_sec=timeout_sec, shell=False
             )
             parsed = _extract_json_block(raw)
+            is_error = bool(parsed and parsed.get("is_error"))
             summary = str(parsed.get("result", raw)) if parsed else raw
             return AgentResult(
                 backend_name=self.name,
-                success=rc == 0,
+                success=(rc == 0 and not is_error),
                 summary=summary[:4000],
                 raw_output=raw[-6000:],
             )
@@ -693,6 +695,30 @@ class OpenAICompatibleBackend:
         )
 
 
+class FallbackChainBackend:
+    """Tries configured coding backends in priority order until one succeeds."""
+
+    def __init__(self, backends: list[CodingAgentBackend]) -> None:
+        if not backends:
+            raise BackendUnavailableError("FallbackChainBackend requires at least one backend.")
+        self._backends = backends
+        self.name = backends[0].name
+
+    def run(self, task: AgentTask, *, timeout_sec: int = 300) -> AgentResult:
+        errors: list[str] = []
+        for backend in self._backends:
+            res = backend.run(task, timeout_sec=timeout_sec)
+            if res.success:
+                return res
+            errors.append(f"{backend.name}: {res.summary[:300]}")
+        return AgentResult(
+            backend_name=self.name,
+            success=False,
+            summary="All backends failed: " + " | ".join(errors),
+            raw_output="\n".join(errors),
+        )
+
+
 def detect_available_backends(settings: EngineSettings | None = None) -> dict[str, bool]:
     """Return availability map for installed CLI and API backends."""
     cfg = settings or EngineSettings()
@@ -702,8 +728,8 @@ def detect_available_backends(settings: EngineSettings | None = None) -> dict[st
         or os.environ.get("OPENROUTER_API_KEY")
     )
     return {
-        "claude": _find_cli("claude") is not None,
         "codex": _find_cli("codex") is not None,
+        "claude": _find_cli("claude") is not None,
         "agy": _find_cli("agy") is not None,
         "llm_api": bool(api_key),
     }
@@ -715,7 +741,7 @@ def resolve_backend(
     settings: EngineSettings | None = None,
     command_template: str | None = None,
 ) -> CodingAgentBackend:
-    """Resolve a concrete coding agent backend by name or auto-detection."""
+    """Resolve a concrete coding agent backend or an auto-fallback chain."""
     cfg = settings or EngineSettings()
     name = backend_name.strip().lower()
 
@@ -726,14 +752,15 @@ def resolve_backend(
 
     if name == "auto":
         avail = detect_available_backends(cfg)
-        for candidate in ("claude", "codex", "agy", "llm_api"):
+        chain: list[CodingAgentBackend] = []
+        for candidate in ("codex", "llm_api", "claude", "agy"):
             if avail.get(candidate):
-                name = candidate
-                break
-        else:
+                chain.append(resolve_backend(candidate, settings=cfg))
+        if not chain:
             raise BackendUnavailableError(
-                "No coding agent backend found. Install claude/codex/agy CLI or set OSS_CONTRIB_LLM_API_KEY / OPENAI_API_KEY."
+                "No coding agent backend found. Install codex/claude/agy CLI or set OSS_CONTRIB_LLM_API_KEY / OPENAI_API_KEY."
             )
+        return chain[0] if len(chain) == 1 else FallbackChainBackend(chain)
 
     if name == "claude":
         exe = _find_cli("claude")

@@ -43,6 +43,8 @@ def test_cli_backends_build_expected_non_interactive_commands(tmp_path):
     assert "-p" in claude_cmd
     assert "--output-format" in claude_cmd
     assert "json" in claude_cmd
+    # Prompt is delivered via stdin, not positional argv (safe against Windows .CMD mangling)
+    assert "Fix the bug" not in " ".join(claude_cmd)
 
     codex_cmd = CodexCliBackend(executable="codex").build_command(
         _sample_task(tmp_path), last_message_file=tmp_path / "last.txt"
@@ -51,6 +53,26 @@ def test_cli_backends_build_expected_non_interactive_commands(tmp_path):
     assert "-s" in codex_cmd
     assert "workspace-write" in codex_cmd
     assert "-C" in codex_cmd
+    assert codex_cmd[-1] == "-"
+
+
+def test_fallback_chain_backend_switches_when_primary_fails(tmp_path):
+    from oss_contrib.agent_backends import AgentResult, FallbackChainBackend
+
+    class _FailBackend:
+        name = "primary"
+
+        def run(self, task, *, timeout_sec=300):
+            return AgentResult(backend_name="primary", success=False, summary="Quota exhausted")
+
+    primary = _FailBackend()
+    secondary = ScriptedMockBackend(lambda d: "Recovered via secondary")
+    chain = FallbackChainBackend([primary, secondary])
+    res = chain.run(_sample_task(tmp_path))
+
+    assert res.success is True
+    assert res.backend_name == "mock"
+    assert "Recovered via secondary" in res.summary
 
 
 def test_openai_compatible_backend_parses_structured_file_edits_and_writes_workspace(tmp_path):

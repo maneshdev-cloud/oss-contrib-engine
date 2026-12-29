@@ -390,6 +390,12 @@ class ContributionPipeline:
                 _record_event(run, "solve", f"Attempt {attempt} with backend `{backend.name}`")
                 agent_res = backend.run(task, timeout_sec=self.settings.agent_timeout_sec)
                 agent_summary = agent_res.summary
+                if not agent_res.success:
+                    _record_event(
+                        run,
+                        "solve_warning",
+                        f"Backend `{agent_res.backend_name}` reported error: {agent_res.summary[:300]}",
+                    )
 
                 stats = ws.diff_stats()
                 diff_text = stats["diff_text"]
@@ -403,7 +409,10 @@ class ContributionPipeline:
                     forbidden_paths=guidelines.forbidden_paths,
                 )
                 if not diff_check.passed:
-                    previous_error = "Diff safety check failed:\n" + "\n".join(diff_check.violations)
+                    detail = "\n".join(diff_check.violations)
+                    if not agent_res.success and agent_res.summary:
+                        detail = f"Backend error: {agent_res.summary[:500]}\n{detail}"
+                    previous_error = f"Diff safety check failed:\n{detail}"
                     _record_event(run, "diff_guard", previous_error)
                     ws.reset_working_tree()
                     continue

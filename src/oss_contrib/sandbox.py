@@ -122,11 +122,13 @@ def run_popen_with_timeout(
     env: dict[str, str],
     timeout_sec: int,
     shell: bool = False,
+    stdin_text: str | None = None,
 ) -> tuple[int, str]:
     """Run a subprocess in an isolated process group and terminate cleanly on timeout."""
     popen_kwargs: dict = {
         "cwd": str(cwd),
         "env": env,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -141,7 +143,7 @@ def run_popen_with_timeout(
 
     proc = subprocess.Popen(args, **popen_kwargs)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_sec)
         return proc.returncode or 0, (stdout + "\n" + stderr).strip()
     except subprocess.TimeoutExpired:
         kill_process_tree(proc)
