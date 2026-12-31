@@ -34,6 +34,7 @@ from oss_contrib.models import DiscoverFilter, RepoGuidelines, RunStatus, Submis
 from oss_contrib.pipeline import ContributionPipeline
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
+from oss_contrib.triage import build_ai_triage_evaluator, format_decision_markdown
 
 app = typer.Typer(
     name="oss-contrib",
@@ -279,10 +280,16 @@ def discover(
                 g = policy_cache[c.repo.full_name]
                 eligible, _ = g.is_eligible_for_automation()
                 policy_str = f"{g.ai_policy.value} ({'OK' if eligible else 'BLOCKED'})"
+            health_str = (
+                f"{c.repo_health.receptivity_score}/100 ({c.repo_health.external_merged_prs}/{c.repo_health.recent_merged_prs} ext)"
+                if c.repo_health
+                else "-"
+            )
             rows.append(
                 (
                     f"{c.score:.1f}",
                     f"{c.repo.full_name}#{c.number}\n[dim]{c.title[:80]}[/dim]",
+                    health_str,
                     ", ".join(c.labels[:4]),
                     policy_str,
                     c.html_url,
@@ -292,12 +299,49 @@ def discover(
     table = Table(title=f"Discovered Candidates ({len(rows)})", show_lines=True)
     table.add_column("Score", justify="right", no_wrap=True)
     table.add_column("Repo / Issue", overflow="fold")
+    table.add_column("Receptivity", overflow="fold")
     table.add_column("Labels", overflow="fold")
     table.add_column("AI Policy", overflow="fold")
     table.add_column("URL", overflow="fold")
     for row in rows:
         table.add_row(*row)
     console.print(table)
+
+
+@app.command()
+def triage(
+    repo: Annotated[str, typer.Argument(help="Repository owner/name")],
+    issue: Annotated[int, typer.Argument(help="Issue number")],
+    think: Annotated[bool, typer.Option("--think/--no-think")] = True,
+    backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
+) -> None:
+    """Evaluate maintainer health, comments, OS compatibility, and Pros/Cons BEFORE forking."""
+    with (
+        CliProgressDisplay(f"Triaging {repo}#{issue}") as progress,
+        _pipeline_session(progress) as (settings, _, pipe),
+    ):
+        evaluator = (
+            build_ai_triage_evaluator(
+                preferred_backend=backend,
+                api_key=settings.get_llm_api_key(),
+                base_url=settings.llm_base_url,
+                model=settings.llm_model,
+            )
+            if think
+            else None
+        )
+        try:
+            cand, guidelines, brief = pipe.triage_issue(
+                repo,
+                issue,
+                llm_evaluator=evaluator,
+            )
+        except (GitHubAPIError, ValueError) as exc:
+            console.print(f"[red]Triage failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    md = format_decision_markdown(brief, cand.repo.full_name, cand.number, cand.title)
+    console.print(Panel(md, title=f"Triage Verdict: {brief.verdict.value.upper()} ({guidelines.ai_policy.value})"))
 
 
 @app.command()
@@ -350,9 +394,11 @@ def run(
     backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
     command_template: Annotated[str | None, typer.Option("--command-template")] = None,
     override_ai_ban: Annotated[bool, typer.Option("--override-ai-ban")] = False,
+    force_triage: Annotated[bool, typer.Option("--force-triage")] = False,
+    think: Annotated[bool, typer.Option("--think/--no-think")] = True,
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
-    """Run the full pipeline: discover -> fork -> check CONTRIBUTING.md -> solve -> verify -> PR."""
+    """Run the full pipeline: discover -> policy -> pre-fork triage -> fork -> solve -> verify -> PR."""
     with (
         CliProgressDisplay("OSS Contribution Pipeline") as progress,
         _pipeline_session(progress) as (settings, _, pipe),
@@ -366,6 +412,17 @@ def run(
             console.print(f"[red]Backend error:[/red] {exc}")
             raise typer.Exit(code=2) from exc
 
+        triage_eval = (
+            build_ai_triage_evaluator(
+                preferred_backend=backend,
+                api_key=settings.get_llm_api_key(),
+                base_url=settings.llm_base_url,
+                model=settings.llm_model,
+            )
+            if think
+            else None
+        )
+
         try:
             if repo and issue is not None:
                 runs = [
@@ -376,6 +433,8 @@ def run(
                         mode=mode,
                         override_ai_ban=override_ai_ban,
                         ask_for_merge=ask_merge,
+                        force_triage=force_triage,
+                        llm_triage_evaluator=triage_eval,
                     )
                 ]
             else:
@@ -392,6 +451,8 @@ def run(
                     mode=mode,
                     override_ai_ban=override_ai_ban,
                     ask_for_merge=ask_merge,
+                    force_triage=force_triage,
+                    llm_triage_evaluator=triage_eval,
                 )
         except (GitHubAPIError, ValueError) as exc:
             console.print(f"[red]Run error:[/red] {exc}")
@@ -536,7 +597,10 @@ def respond(
         ) as exc:
             console.print(f"[red]Respond failed:[/red] {exc}")
             raise typer.Exit(code=1) from exc
-    console.print(f"Updated PR {run_obj.pr_url} (status={run_obj.status.value})")
+    if run_obj.error:
+        console.print(f"[red]Respond failed:[/red] {run_obj.error}")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Updated PR:[/green] {run_obj.pr_url} (status={run_obj.status.value})")
 
 
 @app.command()

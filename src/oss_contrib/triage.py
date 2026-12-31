@@ -1,0 +1,587 @@
+"""Human-like senior engineering decision engine: repo worthiness, issue triage, and pros/cons reasoning."""
+
+from __future__ import annotations
+
+import json
+import platform
+import re
+import shutil
+import subprocess
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+from oss_contrib.models import (
+    AIPolicyStatus,
+    DecisionBrief,
+    DecisionVerdict,
+    ImpactLevel,
+    IssueCandidate,
+    RepoGuidelines,
+    RepoHealthMetrics,
+    RepoSummary,
+)
+
+_SOFT_CLAIM_PATTERNS = [
+    re.compile(r"\b(?:i'?m|i\s+am|we'?re)\s+(?:currently\s+)?working\s+on\b", re.IGNORECASE),
+    re.compile(r"\b(?:i'?ll|i\s+will|let\s+me)\s+(?:take|pick\s+up|fix|handle|open\s+a\s+pr)\b", re.IGNORECASE),
+    re.compile(r"\b(?:pr|pull\s+request)\s+(?:coming|in\s+progress|soon|opened|ready)\b", re.IGNORECASE),
+    re.compile(r"\bassigned\s+to\s+me\b", re.IGNORECASE),
+]
+
+_HOLD_BLOCK_PATTERNS = [
+    re.compile(r"\b(?:on\s+hold|blocked\s+by|won'?t\s+fix|wontfix|not\s+planned)\b", re.IGNORECASE),
+    re.compile(r"\b(?:duplicate\s+of\s+#\d+|needs\s+rfc|don'?t\s+implement\s+yet)\b", re.IGNORECASE),
+    re.compile(r"\bclosing\s+as\s+(?:stale|duplicate|wontfix)\b", re.IGNORECASE),
+]
+
+_MACOS_ONLY_RE = re.compile(
+    r"\b(?:macos\s+only|only\s+on\s+macos|xcode|homebrew\s+only|apple\s+silicon|darwin\s+only|launchctl|cocoa|swiftui)\b",
+    re.IGNORECASE,
+)
+_LINUX_KERNEL_ONLY_RE = re.compile(
+    r"\b(?:linux\s+only|systemd\s+unit|ebpf|ioctl|dpkg|apt-get\s+install)\b",
+    re.IGNORECASE,
+)
+_WINDOWS_ONLY_RE = re.compile(
+    r"\b(?:windows\s+only|win32\s+api|powershell\s+registry|msvc\s+only)\b",
+    re.IGNORECASE,
+)
+
+_TRIVIAL_NOISE_RE = re.compile(
+    r"\b(?:fix\s+typo|spelling\s+mistake|whitespace|trailing\s+space|comma\s+in\s+readme)\b",
+    re.IGNORECASE,
+)
+
+_VAGUE_WISHLIST_RE = re.compile(
+    r"\b(?:make\s+(?:it|code|everything)\s+(?:better|cleaner|faster)|clean\s+up\s+codebase|optimize\s+everything|refactor\s+the\s+whole)\b",
+    re.IGNORECASE,
+)
+
+
+def compute_receptivity_score(health: RepoHealthMetrics) -> tuple[int, list[str]]:
+    """Compute a 0-100 maintainer receptivity score from observable PR telemetry."""
+    score = 50
+    signals: list[str] = []
+
+    if health.recent_merged_prs == 0:
+        signals.append("No recent merged PR history (new or low-PR repository)")
+    else:
+        ratio = health.external_merged_prs / max(1, health.recent_merged_prs)
+        if health.external_merged_prs >= 3:
+            score += 25
+            signals.append(
+                f"Maintainers actively merge external PRs ({health.external_merged_prs}/{health.recent_merged_prs}, {ratio:.0%})"
+            )
+        elif health.external_merged_prs >= 1:
+            score += 12
+            signals.append(
+                f"External PRs accepted ({health.external_merged_prs}/{health.recent_merged_prs} merged)"
+            )
+        elif health.recent_merged_prs >= 8:
+            score -= 35
+            signals.append(
+                f"Closed-shop pattern: {health.recent_merged_prs} recent merges, 0 external contributors"
+            )
+
+    if health.days_since_last_merge is not None:
+        if health.days_since_last_merge <= 14:
+            score += 15
+            signals.append(f"Active review cadence (last PR merged {health.days_since_last_merge}d ago)")
+        elif health.days_since_last_merge > 180:
+            score -= 25
+            signals.append(f"Stale merge pipeline (last PR merged {health.days_since_last_merge}d ago)")
+
+    if health.open_prs_count > 300:
+        score -= 20
+        signals.append(f"Heavy open PR backlog ({health.open_prs_count} open PRs)")
+    elif health.open_prs_count > 100:
+        score -= 10
+        signals.append(f"Moderate open PR queue ({health.open_prs_count} open PRs)")
+
+    if health.has_cla_gate:
+        score -= 15
+        signals.append("Repository uses an automated CLA/ICLA check gate")
+
+    bounded = max(0, min(100, score))
+    return bounded, signals
+
+
+def evaluate_repo_worthiness(
+    repo: RepoSummary,
+    guidelines: RepoGuidelines | None,
+    health: RepoHealthMetrics | None,
+    *,
+    strict_welcoming: bool = True,
+    max_open_prs: int = 300,
+) -> tuple[bool, int, list[str], list[str]]:
+    """Determine whether a repository is healthy, receptive, and safe to target."""
+    pros: list[str] = []
+    cons: list[str] = []
+    score = 55
+
+    if repo.archived or repo.disabled or not repo.has_issues:
+        cons.append("Repository is archived, disabled, or has issues turned off.")
+        return False, 0, pros, cons
+
+    if repo.license_spdx and repo.license_spdx != "NOASSERTION":
+        score += 10
+        pros.append(f"Clear open-source license ({repo.license_spdx})")
+    else:
+        score -= 10
+        cons.append("Missing explicit SPDX open-source license")
+
+    if guidelines is not None:
+        if guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
+            cons.append("Explicit AI/automated contribution restriction in governance files")
+            return False, 0, pros, cons
+        if guidelines.ai_policy in (AIPolicyStatus.ALLOWED, AIPolicyStatus.ALLOWED_WITH_DISCLOSURE):
+            score += 15
+            pros.append(f"Governance documents clear AI policy ({guidelines.ai_policy.value})")
+        elif guidelines.ai_policy == AIPolicyStatus.UNKNOWN and guidelines.found_files:
+            pros.append(f"Governance files parsed ({len(guidelines.found_files)} file(s))")
+        else:
+            score -= 5
+            cons.append("No CONTRIBUTING.md / governance guide found")
+
+    if health is not None:
+        score = round((score + health.receptivity_score) / 2)
+        if health.external_merged_prs > 0:
+            pros.append(
+                f"{health.external_merged_prs}/{health.recent_merged_prs} recent merged PRs came from external contributors"
+            )
+        if health.recent_merged_prs >= 8 and health.external_merged_prs == 0:
+            cons.append(
+                f"Zero external PRs accepted across last {health.recent_merged_prs} merges (likely internal-only repo)"
+            )
+            if strict_welcoming:
+                return False, min(score, 25), pros, cons
+        if health.open_prs_count > max_open_prs:
+            cons.append(f"High unmerged backlog ({health.open_prs_count} > {max_open_prs} open PRs)")
+            if strict_welcoming:
+                return False, min(score, 30), pros, cons
+        if health.days_since_last_merge is not None and health.days_since_last_merge > 180:
+            cons.append(f"Inactive merge pipeline (last merge {health.days_since_last_merge} days ago)")
+            if strict_welcoming:
+                return False, min(score, 30), pros, cons
+        if health.has_cla_gate:
+            cons.append("Requires CLA/ICLA signature check on PRs")
+
+    return score >= 35, max(0, min(100, score)), pros, cons
+
+
+def detect_comment_blockers(comments: list[dict[str, str]]) -> tuple[bool, list[str]]:
+    """Detect whether another contributor claimed the issue or maintainers paused it."""
+    blockers: list[str] = []
+    claimed = False
+    for comment in comments:
+        author = comment.get("author") or "unknown"
+        body = comment.get("body") or ""
+        if any(pat.search(body) for pat in _SOFT_CLAIM_PATTERNS):
+            claimed = True
+            blockers.append(f"Soft-claimed by @{author} in comments")
+        if any(pat.search(body) for pat in _HOLD_BLOCK_PATTERNS):
+            blockers.append(f"Maintainer/thread hold or duplicate signal from @{author}")
+    return claimed, blockers
+
+
+def detect_host_incompatibility(text: str, host_os: str | None = None) -> str | None:
+    """Detect explicit OS/hardware requirements that cannot be tested on host_os."""
+    os_name = (host_os or platform.system()).lower()
+    if "windows" in os_name:
+        if _MACOS_ONLY_RE.search(text):
+            return "Issue explicitly targets macOS/Apple environment (cannot natively execute macOS verification on Windows host)"
+        if _LINUX_KERNEL_ONLY_RE.search(text):
+            return "Issue explicitly requires Linux-only kernel/system tooling on Windows host"
+    elif "darwin" in os_name or "mac" in os_name:
+        if _WINDOWS_ONLY_RE.search(text):
+            return "Issue requires Windows-only APIs on macOS host"
+    elif "linux" in os_name:
+        if _MACOS_ONLY_RE.search(text):
+            return "Issue requires macOS/Xcode environment on Linux host"
+        if _WINDOWS_ONLY_RE.search(text):
+            return "Issue requires Windows-only APIs on Linux host"
+    return None
+
+
+def evaluate_issue_triage(
+    candidate: IssueCandidate,
+    guidelines: RepoGuidelines | None,
+    comments: list[dict[str, str]],
+    *,
+    health: RepoHealthMetrics | None = None,
+    host_os: str | None = None,
+    allow_trivial: bool = False,
+    strict_welcoming: bool = False,
+    llm_evaluator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+) -> DecisionBrief:
+    """
+    Evaluate pros, cons, risks, claims, reproducibility, and impact BEFORE forking.
+
+    Returns a structured DecisionBrief with VERDICT in (proceed, needs_clarification, skip).
+    """
+    active_os = host_os or platform.system()
+    comment_text = "\n".join(c.get("body") or "" for c in comments[:12])
+    full_text = f"{candidate.title}\n{candidate.body}\n{comment_text}"
+    lower_labels = {lbl.lower() for lbl in candidate.labels}
+
+    pros: list[str] = []
+    cons: list[str] = []
+    risks: list[str] = []
+    confidence = 75
+    impact = ImpactLevel.MEDIUM
+
+    if health is not None:
+        _, repo_score, repo_pros, repo_cons = evaluate_repo_worthiness(
+            candidate.repo,
+            guidelines,
+            health,
+            strict_welcoming=strict_welcoming,
+        )
+        pros.extend(repo_pros)
+        cons.extend(repo_cons)
+        if repo_score < 35 and strict_welcoming:
+            return DecisionBrief(
+                verdict=DecisionVerdict.SKIP,
+                impact_level=ImpactLevel.LOW,
+                confidence=85,
+                reproducible_on_host=True,
+                already_claimed=False,
+                host_os=active_os,
+                repo_health=health,
+                pros=pros,
+                cons=cons,
+                risks=["Low likelihood of maintainer acceptance or merge"],
+                rationale=f"Skipped before forking: repo receptivity score {repo_score}/100 failed strict welcoming checks.",
+            )
+
+    if candidate.assignees:
+        cons.append(f"Issue already assigned to {', '.join(candidate.assignees)}")
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=ImpactLevel.LOW,
+            confidence=95,
+            reproducible_on_host=True,
+            already_claimed=True,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=["Duplicate effort against assigned contributor"],
+            rationale="Skipped before forking: issue already has GitHub assignees.",
+        )
+
+    claimed, comment_blockers = detect_comment_blockers(comments)
+    if comment_blockers:
+        cons.extend(comment_blockers)
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=ImpactLevel.LOW,
+            confidence=90,
+            reproducible_on_host=True,
+            already_claimed=claimed,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=["Active contributor overlap or maintainer hold in comments"],
+            rationale="Skipped before forking: " + "; ".join(comment_blockers),
+        )
+
+    os_mismatch = detect_host_incompatibility(full_text, host_os=active_os)
+    if os_mismatch:
+        cons.append(os_mismatch)
+        risks.append("Cannot execute native integration/reproduction tests on current host OS")
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=ImpactLevel.LOW,
+            confidence=90,
+            reproducible_on_host=False,
+            already_claimed=False,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=risks,
+            rationale=f"Skipped before forking: {os_mismatch}.",
+        )
+
+    # Assess impact & scope clarity
+    body_stripped = (candidate.body or "").strip()
+    has_concrete_context = any(
+        tok in full_text.lower()
+        for tok in ("```", "traceback", "steps to reproduce", "assert ", "line ", ".py", ".ts", ".js", "error", "bug")
+    )
+
+    if _TRIVIAL_NOISE_RE.search(candidate.title) and "bug" not in lower_labels and not allow_trivial:
+        impact = ImpactLevel.TRIVIAL_NOISE
+        cons.append("Appears to be low-impact typo/cosmetic churn rather than functional improvement")
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=impact,
+            confidence=82,
+            reproducible_on_host=True,
+            already_claimed=False,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=["Maintainers often close automated micro-typo PRs as low-value noise"],
+            rationale="Skipped: low engineering value (trivial typo/whitespace noise).",
+        )
+
+    if _VAGUE_WISHLIST_RE.search(full_text) and not has_concrete_context:
+        impact = ImpactLevel.LOW
+        cons.append("Request is broad/subjective without repro steps, target files, or acceptance criteria")
+        risks.append("High probability of writing a misaligned or rejected refactor")
+        return DecisionBrief(
+            verdict=DecisionVerdict.NEEDS_CLARIFICATION,
+            impact_level=impact,
+            confidence=80,
+            reproducible_on_host=True,
+            already_claimed=False,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=risks,
+            rationale="Needs clarification before coding: broad non-specific request lacking target scope.",
+        )
+
+    if len(body_stripped) < 15 and not has_concrete_context and candidate.comments_count > 6:
+        cons.append("Sparse issue body combined with heavy comment thread indicates ambiguous scope")
+        return DecisionBrief(
+            verdict=DecisionVerdict.NEEDS_CLARIFICATION,
+            impact_level=ImpactLevel.LOW,
+            confidence=75,
+            reproducible_on_host=True,
+            already_claimed=False,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=["Unclear scope across multi-comment discussion"],
+            rationale="Needs clarification before forking: ambiguous specification.",
+        )
+
+    # Positive engineering fit signals
+    if "bug" in lower_labels or "traceback" in full_text.lower():
+        impact = ImpactLevel.HIGH
+        confidence += 10
+        pros.append("Concrete bug/defect target with clear verification outcome")
+    elif "enhancement" in lower_labels or "feature" in lower_labels or "good first issue" in lower_labels:
+        impact = ImpactLevel.MEDIUM
+        pros.append("Scoped feature/good-first-issue task suitable for clean isolated PR")
+
+    if has_concrete_context:
+        confidence += 8
+        pros.append("Actionable reproduction context, code snippet, or file pointer present")
+    else:
+        cons.append("No stack trace or explicit repro snippet; agent must inspect AST/tests carefully")
+        confidence -= 10
+
+    if candidate.comments_count > 10:
+        risks.append(f"High discussion volume ({candidate.comments_count} comments) — verify latest consensus")
+        confidence -= 8
+
+    if guidelines and guidelines.requires_dco_signoff:
+        risks.append("Requires git Signed-off-by DCO trailer")
+
+    source = "deterministic_triage"
+    if llm_evaluator is not None:
+        llm_input = {
+            "repo": candidate.repo.full_name,
+            "license_spdx": candidate.repo.license_spdx,
+            "issue_number": candidate.number,
+            "title": candidate.title,
+            "body": candidate.body[:2500],
+            "labels": candidate.labels,
+            "comments": comments[:8],
+            "host_os": active_os,
+            "preliminary_pros": pros,
+            "preliminary_cons": cons,
+            "repo_health": health.model_dump() if health else None,
+        }
+        ai_verdict = llm_evaluator(llm_input)
+        if isinstance(ai_verdict, dict):
+            source = "hybrid_rules+llm"
+            pros = list(ai_verdict.get("pros") or pros)
+            cons = list(ai_verdict.get("cons") or cons)
+            risks = list(ai_verdict.get("risks") or risks)
+            raw_v = str(ai_verdict.get("verdict") or "proceed").lower()
+            verdict_enum = (
+                DecisionVerdict.SKIP
+                if raw_v == "skip"
+                else (
+                    DecisionVerdict.NEEDS_CLARIFICATION
+                    if raw_v == "needs_clarification"
+                    else DecisionVerdict.PROCEED
+                )
+            )
+            ai_conf = int(ai_verdict.get("confidence", confidence))
+            rationale = str(ai_verdict.get("rationale") or "Evaluated via hybrid triage.")
+            return DecisionBrief(
+                verdict=verdict_enum,
+                impact_level=impact,
+                confidence=max(0, min(100, ai_conf)),
+                reproducible_on_host=True,
+                already_claimed=claimed,
+                host_os=active_os,
+                repo_health=health,
+                pros=pros,
+                cons=cons,
+                risks=risks,
+                rationale=rationale,
+                evaluation_source=source,
+            )
+
+    confidence = max(25, min(98, confidence))
+    rationale = (
+        f"PROCEED (confidence {confidence}/100, impact={impact.value}): "
+        + (pros[0] if pros else "Clean isolated candidate")
+        + (f"; note risk: {cons[0]}" if cons else "")
+    )
+    return DecisionBrief(
+        verdict=DecisionVerdict.PROCEED,
+        impact_level=impact,
+        confidence=confidence,
+        reproducible_on_host=True,
+        already_claimed=False,
+        host_os=active_os,
+        repo_health=health,
+        pros=pros,
+        cons=cons,
+        risks=risks,
+        rationale=rationale,
+        evaluation_source=source,
+    )
+
+
+def format_decision_markdown(brief: DecisionBrief, repo_full_name: str, issue_number: int, title: str) -> str:
+    """Format a human-readable engineering decision brief for artifacts/<run_id>/decision.md."""
+    pros_md = "\n".join(f"- {p}" for p in brief.pros) or "- None identified"
+    cons_md = "\n".join(f"- {c}" for c in brief.cons) or "- None identified"
+    risks_md = "\n".join(f"- {r}" for r in brief.risks) or "- Minimal scope risk"
+    health_block = ""
+    if brief.repo_health is not None:
+        h = brief.repo_health
+        health_block = (
+            "\n## Maintainer & Repo Health\n"
+            f"- Receptivity Score: **{h.receptivity_score}/100**\n"
+            f"- External PRs Merged: `{h.external_merged_prs}/{h.recent_merged_prs}` ({h.external_merge_ratio:.0%})\n"
+            f"- Open PRs Queue: `{h.open_prs_count}` | Days Since Last Merge: `{h.days_since_last_merge}`\n"
+            f"- CLA Gate Detected: `{h.has_cla_gate}`\n"
+        )
+    return (
+        f"# Engineering Triage Brief — `{repo_full_name}#{issue_number}`\n\n"
+        f"**Issue:** {title}  \n"
+        f"**Verdict:** `{brief.verdict.value.upper()}` | **Impact:** `{brief.impact_level.value}` | "
+        f"**Confidence:** `{brief.confidence}/100` | **Host OS:** `{brief.host_os}`  \n"
+        f"**Rationale:** {brief.rationale}\n"
+        f"{health_block}\n"
+        f"## Pros\n{pros_md}\n\n"
+        f"## Cons\n{cons_md}\n\n"
+        f"## Risks & Mitigations\n{risks_md}\n"
+    )
+
+
+def _extract_triage_json(text: str) -> dict[str, Any] | None:
+    """Safely extract structured JSON verdict from an LLM/CLI triage response."""
+    stripped = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", stripped, flags=re.DOTALL)
+    cand = fence.group(1) if fence else stripped
+    try:
+        parsed = json.loads(cand)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        s = cand.find("{")
+        e = cand.rfind("}")
+        if s != -1 and e > s:
+            try:
+                parsed = json.loads(cand[s : e + 1])
+                return parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                return None
+    return None
+
+
+def build_ai_triage_evaluator(
+    *,
+    preferred_backend: str = "auto",
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    timeout_sec: int = 45,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    """
+    Build a read-only senior-engineer AI reviewer that weighs pros, cons, and merge likelihood
+    before creating a fork. Returns None if no CLI/API reviewer is available.
+    """
+    claude_bin = shutil.which("claude")
+    codex_bin = shutil.which("codex")
+    chosen = preferred_backend.lower()
+
+    def _call_reviewer(ctx: dict[str, Any]) -> dict[str, Any] | None:
+        prompt = (
+            "You are a Staff Software Engineer deciding whether an open-source GitHub issue is worth contributing to.\n"
+            "Think like a skeptical human maintainer: weigh REAL impact, reproduction clarity, hidden risks, whether "
+            "the repo welcomes external PRs, and whether this is meaningful vs spam.\n"
+            "Note: `0/0` merged PRs simply means a new repository; only treat missing external merges as a closed-shop "
+            "red flag when `recent_merged_prs >= 8` and `external_merged_prs == 0`. If `license_spdx` is present, clear "
+            "`CONTRIBUTING.md` welcomes PRs, and the issue has concrete repro/expected behavior, prefer `proceed`.\n"
+            "Respond ONLY with raw JSON matching:\n"
+            '{"verdict": "proceed|needs_clarification|skip", "confidence": 0-100, '
+            '"pros": ["..."], "cons": ["..."], "risks": ["..."], "rationale": "..."}\n\n'
+            f"Candidate Context:\n{json.dumps(ctx, indent=2)[:7000]}"
+        )
+        try:
+            if (chosen in ("auto", "llm_api")) and api_key:
+                url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+                resp = httpx.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": model or "gpt-4o-mini",
+                        "temperature": 0.1,
+                        "response_format": {"type": "json_object"},
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                    timeout=float(timeout_sec),
+                )
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                return _extract_triage_json(content)
+
+            if (chosen in ("auto", "claude")) and claude_bin:
+                res = subprocess.run(
+                    [claude_bin, "-p", "--output-format", "json"],
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                outer = _extract_triage_json(res.stdout)
+                if outer and isinstance(outer.get("result"), str):
+                    return _extract_triage_json(outer["result"])
+                return outer
+
+            if (chosen in ("auto", "codex")) and codex_bin:
+                res = subprocess.run(
+                    [codex_bin, "exec", "-s", "read-only", "-"],
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                return _extract_triage_json(res.stdout)
+        except (OSError, httpx.HTTPError, ValueError, KeyError, subprocess.SubprocessError):
+            return None
+        return None
+
+    if (chosen in ("auto", "llm_api") and api_key) or (chosen in ("auto", "claude") and claude_bin) or (chosen in ("auto", "codex") and codex_bin):
+        return _call_reviewer
+    return None
+

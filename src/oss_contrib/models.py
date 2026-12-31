@@ -32,12 +32,30 @@ class AIPolicyStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+class DecisionVerdict(str, Enum):
+    """Pre-fork human-like contribution judgment verdict."""
+
+    PROCEED = "proceed"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    SKIP = "skip"
+
+
+class ImpactLevel(str, Enum):
+    """Estimated engineering value of resolving a candidate issue."""
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    TRIVIAL_NOISE = "trivial_noise"
+
+
 class RunStatus(str, Enum):
     """Lifecycle status of an automated contribution run."""
 
     PENDING = "pending"
     RUNNING = "running"
     DISCOVERED = "discovered"
+    SKIPPED_TRIAGE = "skipped_triage"
     BLOCKED_POLICY = "blocked_policy"
     FORKED = "forked"
     SOLVED = "solved"
@@ -60,6 +78,9 @@ class DiscoverFilter(BaseModel):
     max_stars: int | None = Field(default=25000, ge=1)
     pushed_within_days: int = Field(default=60, ge=1)
     limit: int = Field(default=10, ge=1, le=50)
+    strict_welcoming: bool = True
+    max_open_prs: int = Field(default=300, ge=1)
+    exclude_repos: list[str] = Field(default_factory=list)
     explicit_repos: list[str] = Field(default_factory=list)
     explicit_issues: list[int] = Field(default_factory=list)
 
@@ -84,6 +105,37 @@ class RepoSummary(BaseModel):
     clone_url: str = ""
 
 
+class RepoHealthMetrics(BaseModel):
+    """Empirical maintainer responsiveness & external contribution acceptance signals."""
+
+    recent_merged_prs: int = 0
+    external_merged_prs: int = 0
+    external_merge_ratio: float = 0.0
+    open_prs_count: int = 0
+    closed_unmerged_prs: int = 0
+    days_since_last_merge: int | None = None
+    has_cla_gate: bool = False
+    receptivity_score: int = 50
+    signals: list[str] = Field(default_factory=list)
+
+
+class DecisionBrief(BaseModel):
+    """Pre-fork senior engineering verdict weighing pros, cons, reproducibility, and impact."""
+
+    verdict: DecisionVerdict
+    impact_level: ImpactLevel = ImpactLevel.MEDIUM
+    confidence: int = 75
+    reproducible_on_host: bool = True
+    already_claimed: bool = False
+    host_os: str = ""
+    repo_health: RepoHealthMetrics | None = None
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    evaluation_source: str = "deterministic_triage"
+
+
 class IssueCandidate(BaseModel):
     """Candidate GitHub issue scored for automated contribution suitability."""
 
@@ -101,6 +153,7 @@ class IssueCandidate(BaseModel):
     has_linked_pr: bool = False
     score: float = 0.0
     score_reasons: list[str] = Field(default_factory=list)
+    repo_health: RepoHealthMetrics | None = None
 
 
 class RepoGuidelines(BaseModel):
@@ -226,6 +279,7 @@ class ContributionRun(BaseModel):
     branch_name: str | None = None
     workspace_path: str | None = None
     guidelines: RepoGuidelines | None = None
+    decision: DecisionBrief | None = None
     repo_map_excerpt: str = ""
     diff_check: DiffCheckResult | None = None
     diff_patch: str = ""

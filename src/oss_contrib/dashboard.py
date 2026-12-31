@@ -122,6 +122,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <section class="card" id="detailCard" style="display:none;">
       <div class="tabs">
         <button class="secondary" data-action="tab" data-tab="report">Explanation</button>
+        <button class="secondary" data-action="tab" data-tab="decision">Decision Brief</button>
         <button class="secondary" data-action="tab" data-tab="diff">Git Diff Patch</button>
         <button class="secondary" data-action="tab" data-tab="quality">Quality &amp; Checks</button>
         <button class="secondary" data-action="tab" data-tab="events">Timeline</button>
@@ -154,7 +155,7 @@ _DASHBOARD_HTML = """<!doctype html>
       const runs = data.runs || [];
       const by = metrics.by_status || {};
       const opened = (by.pr_opened || 0) + (by.merged || 0);
-      const blocked = (by.blocked_policy || 0) + (by.failed_verification || 0);
+      const blocked = (by.blocked_policy || 0) + (by.failed_verification || 0) + (by.skipped_triage || 0);
 
       const metricsEl = document.getElementById('metrics');
       metricsEl.replaceChildren();
@@ -229,6 +230,8 @@ _DASHBOARD_HTML = """<!doctype html>
       const r = currentDetail;
       if (currentTab === 'report') {
         pre.textContent = (r.summary && r.summary.explanation_md) || r.error || JSON.stringify(r, null, 2);
+      } else if (currentTab === 'decision') {
+        pre.textContent = JSON.stringify(r.decision || {info: 'No triage decision recorded.'}, null, 2);
       } else if (currentTab === 'diff') {
         pre.textContent = r.diff_patch || '(no diff patch recorded)';
       } else if (currentTab === 'quality') {

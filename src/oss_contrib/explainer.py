@@ -7,6 +7,7 @@ import re
 from oss_contrib.models import (
     AIPolicyStatus,
     ContributionSummary,
+    DecisionBrief,
     DiffCheckResult,
     QualityReport,
     RepoGuidelines,
@@ -48,17 +49,75 @@ def _format_title(
     issue_labels: list[str] | None = None,
 ) -> str:
     cleaned = issue_title.strip()
-    if not conventional:
-        return cleaned[:72]
-    if re.match(
+    if not conventional or re.match(
         r"^(?:fix|feat|docs|test|refactor|chore|build|ci)(?:\([^)]+\))?:\s+",
         cleaned,
         re.IGNORECASE,
     ):
-        return cleaned[:72]
-    prefix = _infer_conventional_type(cleaned, files_changed, issue_labels=issue_labels)
-    lowered_start = cleaned[0].lower() + cleaned[1:] if cleaned else "resolve issue"
-    return f"{prefix}: {lowered_start}"[:72]
+        raw = cleaned
+    else:
+        prefix = _infer_conventional_type(cleaned, files_changed, issue_labels=issue_labels)
+        lowered_start = cleaned[0].lower() + cleaned[1:] if cleaned else "resolve issue"
+        raw = f"{prefix}: {lowered_start}"
+
+    if len(raw) <= 72:
+        return raw.strip()
+    cut = raw[:72].rsplit(" ", 1)[0].rstrip(":,- ")
+    trailing_fillers = {
+        "with",
+        "for",
+        "in",
+        "on",
+        "to",
+        "of",
+        "and",
+        "or",
+        "by",
+        "from",
+        "a",
+        "an",
+        "the",
+    }
+    parts = cut.split()
+    while len(parts) > 3 and parts[-1].lower() in trailing_fillers:
+        parts.pop()
+    trimmed = " ".join(parts).rstrip(":,- ")
+    return trimmed if len(trimmed) >= 20 else cut if len(cut) >= 20 else raw[:72].strip()
+
+
+def _sanitize_agent_summary(agent_summary: str, *, verif_passed: bool) -> str:
+    """Remove stale shell disclaimers that contradict passing engine verification."""
+    text = agent_summary.strip()
+    if not text:
+        return "Applied scoped fix for the target issue."
+    if not verif_passed:
+        return text
+    kept_lines: list[str] = []
+    contradictory = re.compile(
+        r"(?:"
+        r"(?:couldn't|could\s+not|unable\s+to|failed\s+to|did\s+not|cannot)\s+run\s+(?:the\s+)?(?:checks|tests|lint|pytest|ruff)"
+        r"|(?:aren't|are\s+not|is\s+not|isn't)\s+available\s+in\s+(?:the\s+|this\s+)?(?:shell|environment|sandbox)"
+        r"|(?:remain|remained|stays?)\s+unverified"
+        r"|(?:checks|tests)\s+(?:were\s+not|weren't|not)\s+run"
+        r")",
+        re.IGNORECASE,
+    )
+    for line in text.splitlines():
+        norm_line = line.replace("\u2019", "'").replace("\u2018", "'")
+        if not contradictory.search(norm_line):
+            kept_lines.append(line)
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        good_sentences = [
+            s
+            for s in sentences
+            if not contradictory.search(s.replace("\u2019", "'").replace("\u2018", "'"))
+        ]
+        rejoined = " ".join(s.strip() for s in good_sentences if s.strip())
+        if rejoined:
+            kept_lines.append(rejoined)
+    cleaned = "\n".join(kept_lines).strip()
+    return cleaned or "Applied scoped fix for the target issue."
 
 
 def _render_verification_block(verification: VerificationReport) -> str:
@@ -73,15 +132,25 @@ def _render_verification_block(verification: VerificationReport) -> str:
     return "\n".join(lines)
 
 
-def _smart_fill_template(template: str, *, verif_passed: bool, is_fix: bool) -> str:
-    """Clean HTML comments and tick matching verification/bugfix checkboxes in PR templates."""
+def _smart_fill_template(
+    template: str,
+    *,
+    verif_passed: bool,
+    commit_type: str = "fix",
+) -> str:
+    """Clean HTML comments and tick matching verification/type checkboxes in PR templates."""
     cleaned = re.sub(r"<!--.*?-->", "", template, flags=re.DOTALL)
     out_lines: list[str] = []
+    type_tokens = {
+        "fix": ("bug",),
+        "feat": ("feature", "enhancement"),
+        "docs": ("documentation", "docs"),
+    }.get(commit_type, ())
     for line in cleaned.splitlines():
         lower = line.lower()
         if re.match(r"^\s*-\s*\[\s\]", line) and (
             (verif_passed and any(tok in lower for tok in ("test", "lint", "check", "pass")))
-            or (is_fix and "bug" in lower)
+            or any(tok in lower for tok in type_tokens)
         ):
             line = re.sub(r"\[\s\]", "[x]", line, count=1)
         out_lines.append(line)
@@ -99,6 +168,7 @@ def build_contribution_summary(
     guidelines: RepoGuidelines | None,
     issue_labels: list[str] | None = None,
     quality: QualityReport | None = None,
+    decision: DecisionBrief | None = None,
     include_ai_disclosure: bool = True,
     ask_for_merge: bool = True,
 ) -> ContributionSummary:
@@ -137,9 +207,11 @@ def build_contribution_summary(
             "if any adjustments are needed before merging.\n"
         )
 
+    cleaned_summary = _sanitize_agent_summary(agent_summary, verif_passed=verification.passed)
+    summary_heading = "## Change Details" if (guidelines and guidelines.pr_template and "## summary" in guidelines.pr_template.lower()) else "## Summary"
     core_sections = (
-        f"## Summary\n"
-        f"{agent_summary.strip() or 'Applied scoped fix for the target issue.'}\n\n"
+        f"{summary_heading}\n"
+        f"{cleaned_summary}\n\n"
         f"{issue_ref}\n\n"
         f"## Changes Made\n"
         f"Modified {len(diff_check.files_changed)} file(s) "
@@ -152,13 +224,13 @@ def build_contribution_summary(
     ).strip()
 
     if guidelines and guidelines.pr_template:
-        is_fix = _infer_conventional_type(
+        commit_type = _infer_conventional_type(
             issue_title, diff_check.files_changed, issue_labels=issue_labels
-        ) == "fix"
+        )
         filled_tpl = _smart_fill_template(
             guidelines.pr_template,
             verif_passed=verification.passed,
-            is_fix=is_fix,
+            commit_type=commit_type,
         )
         pr_body = f"{filled_tpl}\n\n---\n\n{core_sections}"
     else:
@@ -170,6 +242,13 @@ def build_contribution_summary(
         if quality is not None
         else ""
     )
+    triage_block = ""
+    if decision is not None:
+        triage_block = (
+            f"\n## Pre-Fork Engineering Triage\n"
+            f"- **Verdict:** `{decision.verdict.value}` (confidence `{decision.confidence}/100`, impact `{decision.impact_level.value}`)\n"
+            f"- **Rationale:** {decision.rationale}\n"
+        )
     explanation_md = (
         f"# Contribution Report: {repo_full_name}\n\n"
         f"- **Issue:** {f'#{issue_number} — ' if issue_number is not None else ''}{issue_title}\n"
@@ -177,7 +256,8 @@ def build_contribution_summary(
         f"- **Diff Scope:** {len(diff_check.files_changed)} files "
         f"(+{diff_check.insertions} / -{diff_check.deletions})\n"
         f"- **Verification Passed:** `{verification.passed}`\n"
-        f"{quality_line}\n"
+        f"{quality_line}"
+        f"{triage_block}\n"
         f"{core_sections}\n"
     )
 

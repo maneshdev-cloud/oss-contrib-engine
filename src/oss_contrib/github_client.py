@@ -9,12 +9,14 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
 import httpx
 
-from oss_contrib.models import IssueCandidate, RepoSummary
+from oss_contrib.models import IssueCandidate, RepoHealthMetrics, RepoSummary
+from oss_contrib.triage import compute_receptivity_score
 
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
 _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -419,6 +421,123 @@ class GitHubClient:
             return []
         return [entry["name"] for entry in data if isinstance(entry, dict) and "name" in entry]
 
+    def get_repo_health(self, repo_full_name: str) -> RepoHealthMetrics:
+        """Fetch maintainer responsiveness, external PR acceptance rate, and backlog signals."""
+        clean = validate_repo_full_name(repo_full_name)
+        owner, name = clean.split("/", 1)
+        merged_nodes: list[dict[str, Any]] = []
+        open_prs_count = 0
+        closed_unmerged_prs = 0
+
+        if self.has_token:
+            query = """
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                openPrs: pullRequests(states: OPEN) { totalCount }
+                closedPrs: pullRequests(states: CLOSED) { totalCount }
+                mergedPrs: pullRequests(states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
+                  nodes {
+                    authorAssociation
+                    mergedAt
+                    commits(last: 1) {
+                      nodes {
+                        commit {
+                          statusCheckRollup {
+                            contexts(first: 10) {
+                              nodes {
+                                ... on CheckRun { name }
+                                ... on StatusContext { context }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """
+            try:
+                payload = self._request(
+                    "POST",
+                    "/graphql",
+                    json_body={"query": query, "variables": {"owner": owner, "name": name}},
+                )
+                repo_node = ((payload or {}).get("data") or {}).get("repository") or {}
+                if repo_node:
+                    open_prs_count = int((repo_node.get("openPrs") or {}).get("totalCount") or 0)
+                    closed_unmerged_prs = int((repo_node.get("closedPrs") or {}).get("totalCount") or 0)
+                    merged_nodes = list((repo_node.get("mergedPrs") or {}).get("nodes") or [])
+            except GitHubAPIError:
+                merged_nodes = []
+
+        if not merged_nodes:
+            # REST fallback for tokenless runs or simple mock servers
+            try:
+                closed_items = self._request(
+                    "GET",
+                    f"/repos/{clean}/pulls",
+                    params={"state": "closed", "sort": "updated", "direction": "desc", "per_page": 25},
+                )
+                open_items = self._request(
+                    "GET",
+                    f"/repos/{clean}/pulls",
+                    params={"state": "open", "per_page": 1},
+                )
+                open_prs_count = len(open_items) if isinstance(open_items, list) else 0
+                for pr in closed_items if isinstance(closed_items, list) else []:
+                    if pr.get("merged_at"):
+                        merged_nodes.append(
+                            {
+                                "authorAssociation": pr.get("author_association") or "NONE",
+                                "mergedAt": pr.get("merged_at"),
+                            }
+                        )
+                    else:
+                        closed_unmerged_prs += 1
+            except GitHubAPIError:
+                pass
+
+        external_assocs = {"FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR", "NONE"}
+        recent_merged = len(merged_nodes)
+        external_merged = sum(
+            1 for n in merged_nodes if str(n.get("authorAssociation") or "").upper() in external_assocs
+        )
+
+        days_since_merge: int | None = None
+        has_cla = False
+        now = datetime.now(UTC)
+        for n in merged_nodes:
+            merged_at = n.get("mergedAt")
+            if merged_at and days_since_merge is None:
+                try:
+                    dt = datetime.fromisoformat(str(merged_at))
+                    days_since_merge = max(0, (now - dt.astimezone(UTC)).days)
+                except ValueError:
+                    pass
+            commit_nodes = ((n.get("commits") or {}).get("nodes") or [])
+            for cn in commit_nodes:
+                contexts = ((((cn or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
+                for ctx in contexts:
+                    chk_name = str((ctx or {}).get("name") or (ctx or {}).get("context") or "").lower()
+                    if "cla" in chk_name or "easycla" in chk_name:
+                        has_cla = True
+
+        health = RepoHealthMetrics(
+            recent_merged_prs=recent_merged,
+            external_merged_prs=external_merged,
+            external_merge_ratio=round(external_merged / recent_merged, 3) if recent_merged else 0.0,
+            open_prs_count=open_prs_count,
+            closed_unmerged_prs=closed_unmerged_prs,
+            days_since_last_merge=days_since_merge,
+            has_cla_gate=has_cla,
+        )
+        score, signals = compute_receptivity_score(health)
+        health.receptivity_score = score
+        health.signals = signals
+        return health
+
     def ensure_fork(
         self,
         upstream_repo: str,
@@ -426,10 +545,16 @@ class GitHubClient:
         sync_branch: str | None = None,
         wait_seconds: float = 15.0,
     ) -> dict[str, Any]:
-        """Ensure the authenticated user owns a fork of upstream_repo and sync it."""
+        """Ensure the authenticated user owns a fork of upstream_repo (or return self repo directly)."""
         clean = validate_repo_full_name(upstream_repo)
         login = self.get_authenticated_user()
-        repo_name = clean.split("/")[-1]
+        upstream_owner, repo_name = clean.split("/", 1)
+
+        if upstream_owner.lower() == login.lower():
+            repo_meta = self._request("GET", f"/repos/{clean}")
+            repo_meta["same_owner"] = True
+            return repo_meta
+
         expected_fork = f"{login}/{repo_name}"
 
         existing = self._request("GET", f"/repos/{expected_fork}", allow_404=True)

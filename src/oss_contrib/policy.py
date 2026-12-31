@@ -91,7 +91,7 @@ _SAFE_COMMAND_RE = re.compile(
     r"pytest"
     r"|uv\s+run\s+(?:--no-sync\s+)?(?:pytest|ruff)"
     r"|python(?:3)?\s+-m\s+(?:pytest|unittest|ruff|mypy)"
-    r"|ruff(?:\s+(?:check|format))?"
+    r"|ruff\s+(?:check|format)"
     r"|mypy"
     r"|flake8"
     r"|black"

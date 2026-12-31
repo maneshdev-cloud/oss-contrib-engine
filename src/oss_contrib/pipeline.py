@@ -27,6 +27,7 @@ from oss_contrib.github_client import GitHubAPIError
 from oss_contrib.models import (
     AIPolicyStatus,
     ContributionRun,
+    DecisionVerdict,
     DiscoverFilter,
     IssueCandidate,
     RepoGuidelines,
@@ -39,7 +40,8 @@ from oss_contrib.quality_gate import evaluate_contribution_quality
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import select_sandbox
 from oss_contrib.store import RunStore
-from oss_contrib.verifier import run_verification
+from oss_contrib.triage import evaluate_issue_triage, format_decision_markdown
+from oss_contrib.verifier import run_scoped_only_verification, run_verification
 
 
 def _record_event(run: ContributionRun, stage: str, message: str) -> None:
@@ -187,6 +189,34 @@ class ContributionPipeline:
         self._emit("policy", f"Inspecting governance files for {repo_full_name}...")
         return fetch_guidelines_from_github(self.github, repo_full_name)
 
+    def triage_issue(
+        self,
+        repo_full_name: str,
+        issue_number: int,
+        *,
+        strict_welcoming: bool = True,
+        allow_trivial: bool = False,
+        llm_evaluator: Any = None,
+    ):
+        """Evaluate repository worthiness and issue pros/cons cleanly without forking."""
+        candidate = self.github.get_issue(repo_full_name, issue_number)
+        guidelines = fetch_guidelines_from_github(
+            self.github, repo_full_name, ref=candidate.repo.default_branch
+        )
+        comments = self.github.get_issue_comments(repo_full_name, issue_number)
+        health_fn = getattr(self.github, "get_repo_health", None)
+        health = candidate.repo_health or (health_fn(repo_full_name) if callable(health_fn) else None)
+        brief = evaluate_issue_triage(
+            candidate,
+            guidelines,
+            comments,
+            health=health,
+            allow_trivial=allow_trivial,
+            strict_welcoming=strict_welcoming,
+            llm_evaluator=llm_evaluator,
+        )
+        return candidate, guidelines, brief
+
     def discover(
         self, flt: DiscoverFilter, *, deduplicate: bool = True
     ) -> list[IssueCandidate]:
@@ -209,6 +239,8 @@ class ContributionPipeline:
         allow_unknown_ai_policy: bool = True,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
+        force_triage: bool = False,
+        llm_triage_evaluator: Any = None,
     ) -> list[ContributionRun]:
         """Auto-detect eligible repositories/issues and execute the full contribution pipeline."""
         candidates = self.discover(flt)
@@ -222,6 +254,9 @@ class ContributionPipeline:
                 allow_unknown_ai_policy=allow_unknown_ai_policy,
                 ask_for_merge=ask_for_merge,
                 extra_commands=extra_commands,
+                force_triage=force_triage,
+                strict_welcoming=flt.strict_welcoming and not bool(flt.explicit_repos),
+                llm_triage_evaluator=llm_triage_evaluator,
             )
             runs.append(run)
         return runs
@@ -238,6 +273,8 @@ class ContributionPipeline:
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
+        force_triage: bool = False,
+        llm_triage_evaluator: Any = None,
     ) -> ContributionRun:
         """Execute the full pipeline for an explicit owner/repo and issue number."""
         candidate = self.github.get_issue(repo_full_name, issue_number)
@@ -256,6 +293,9 @@ class ContributionPipeline:
             ask_for_merge=ask_for_merge,
             extra_commands=extra_commands,
             run_id=run_id,
+            force_triage=force_triage,
+            strict_welcoming=False,
+            llm_triage_evaluator=llm_triage_evaluator,
         )
 
     def run_candidate(
@@ -269,6 +309,9 @@ class ContributionPipeline:
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
+        force_triage: bool = False,
+        strict_welcoming: bool = False,
+        llm_triage_evaluator: Any = None,
     ) -> ContributionRun:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
@@ -309,6 +352,34 @@ class ContributionPipeline:
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
                 self._emit("policy", f"Blocked by policy: {run.error}")
+                self.store.save_run(run)
+                return run
+
+            # Stage 2.5: Human-like pre-fork triage (comments, OS feasibility, maintainer health, pros/cons)
+            t0 = time.monotonic()
+            self._emit("triage", f"Evaluating pros/cons & comment claims for {candidate.repo.full_name}#{candidate.number}...")
+            comments = self.github.get_issue_comments(candidate.repo.full_name, candidate.number)
+            health_fn = getattr(self.github, "get_repo_health", None)
+            repo_health = candidate.repo_health or (
+                health_fn(candidate.repo.full_name) if callable(health_fn) else None
+            )
+            brief = evaluate_issue_triage(
+                candidate,
+                remote_guidelines,
+                comments,
+                health=repo_health,
+                strict_welcoming=strict_welcoming,
+                llm_evaluator=llm_triage_evaluator,
+            )
+            run.decision = brief
+            run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
+            _record_event(run, "triage", brief.rationale)
+            self._emit("triage", brief.rationale)
+            if brief.verdict != DecisionVerdict.PROCEED and not force_triage:
+                run.status = RunStatus.SKIPPED_TRIAGE
+                run.error = brief.rationale
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
 
@@ -398,7 +469,6 @@ class ContributionPipeline:
             )
 
             # Stage 4b & 5: Solve + self-correct loop with diff guard & sandboxed verification
-            comments = self.github.get_issue_comments(candidate.repo.full_name, candidate.number)
             previous_error: str | None = None
             agent_summary = ""
             diff_check = None
@@ -477,11 +547,39 @@ class ContributionPipeline:
                     timeout_sec=self.settings.command_timeout_sec,
                     extra_commands=extra_commands,
                     sandbox_mode=self.settings.sandbox_mode,
+                    changed_files=diff_check.files_changed,
                     on_progress=self.on_progress,
                 )
-                if verification.passed:
-                    _record_event(run, "verify", f"Verification passed on attempt {attempt}")
-                    self._emit("verify", f"All verification checks passed on attempt {attempt}.")
+                baseline_failed = (
+                    {c.command for c in baseline.checks if not c.passed}
+                    if not baseline.passed
+                    else set()
+                )
+                current_failed = {c.command for c in verification.checks if not c.passed}
+                non_regression_ok = False
+                if not verification.passed and (not baseline.passed) and current_failed <= baseline_failed:
+                    scoped = run_scoped_only_verification(
+                        work_dir,
+                        diff_check.files_changed,
+                        timeout_sec=self.settings.command_timeout_sec,
+                        sandbox_mode=self.settings.sandbox_mode,
+                        on_progress=self.on_progress,
+                    )
+                    if scoped.passed:
+                        non_regression_ok = True
+                        _record_event(
+                            run,
+                            "verify",
+                            "Upstream baseline failed identically; patch introduced zero regressions and scoped checks passed.",
+                        )
+                        self._emit(
+                            "verify",
+                            "Scoped verification passed with zero new regressions over failing upstream baseline.",
+                        )
+
+                if verification.passed or non_regression_ok:
+                    _record_event(run, "verify", f"Verification gate passed on attempt {attempt}")
+                    self._emit("verify", f"Verification checks cleared on attempt {attempt}.")
                     break
 
                 failed_logs = "\n\n".join(
@@ -500,7 +598,15 @@ class ContributionPipeline:
             run.diff_patch = redact_secrets(diff_text[:25000])
             run.verification = verification
 
-            if not diff_check or not diff_check.passed or not verification or not verification.passed:
+            final_verif_ok = bool(
+                verification
+                and (
+                    verification.passed
+                    or non_regression_ok
+                )
+            )
+
+            if not diff_check or not diff_check.passed or not final_verif_ok:
                 run.status = RunStatus.FAILED_VERIFICATION
                 run.error = redact_secrets(previous_error or "Verification failed.")
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
@@ -545,6 +651,7 @@ class ContributionPipeline:
                 guidelines=guidelines,
                 issue_labels=candidate.labels,
                 quality=quality,
+                decision=run.decision,
                 include_ai_disclosure=self.settings.include_ai_disclosure,
                 ask_for_merge=ask_for_merge,
             )
@@ -600,6 +707,16 @@ class ContributionPipeline:
         out_dir = self.settings.artifacts_dir / run.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "run.json").write_text(run.model_dump_json(indent=2), encoding="utf-8")
+        if run.decision is not None:
+            (out_dir / "decision.md").write_text(
+                format_decision_markdown(
+                    run.decision,
+                    run.repo_full_name,
+                    run.issue_number or 0,
+                    run.issue_title,
+                ),
+                encoding="utf-8",
+            )
         if run.summary is not None:
             (out_dir / "report.md").write_text(run.summary.explanation_md, encoding="utf-8")
         if run.diff_patch:
@@ -622,12 +739,17 @@ class ContributionPipeline:
             if run.fork_full_name
             else self.github.get_authenticated_user()
         )
+        upstream_owner = run.repo_full_name.split("/")[0]
         base_branch = (
             run.guidelines.preferred_base_branch
             if run.guidelines and run.guidelines.preferred_base_branch
             else self.github.get_repository(run.repo_full_name).default_branch
         )
-        head_ref = f"{fork_owner}:{run.branch_name}"
+        head_ref = (
+            run.branch_name
+            if fork_owner.lower() == upstream_owner.lower()
+            else f"{fork_owner}:{run.branch_name}"
+        )
         pr = self.github.create_pull_request(
             upstream_repo=run.repo_full_name,
             title=run.summary.pr_title,
@@ -749,6 +871,7 @@ class ContributionPipeline:
         work_dir = Path(run.workspace_path)
         token = getattr(self.github, "token", None)
         ws = GitWorkspace(work_dir, token=token)
+        run.error = None
         try:
             ws.checkout_branch(run.branch_name)
             ws.base_sha = subprocess.run(
@@ -767,43 +890,90 @@ class ContributionPipeline:
                 for chk in snapshot["checks"]
                 if chk.get("conclusion") not in (None, "success", "skipped")
             )
-            prompt = (
-                f"Update your PR on branch `{run.branch_name}` for `{run.repo_full_name}` #{run.issue_number}.\n\n"
-                f"## Reviewer Comments\n{comments_txt or '(none)'}\n\n"
-                f"## Failing CI Checks\n{failing_checks or '(none)'}\n\n"
-                "Fix all requested changes cleanly and ensure tests pass."
-            )
-            task = AgentTask(
-                repo_full_name=run.repo_full_name,
-                issue_number=run.issue_number,
-                issue_title=run.issue_title,
-                repo_dir=work_dir,
-                prompt=prompt,
-                guidelines=run.guidelines,
-            )
-            backend.run(task, timeout_sec=self.settings.agent_timeout_sec)
-            stats = ws.diff_stats()
-            diff_check = evaluate_diff_safety(
-                files_changed=stats["files_changed"],
-                insertions=stats["insertions"],
-                deletions=stats["deletions"],
-                diff_text=stats["diff_text"],
-                max_files=self.settings.max_diff_files,
-                max_lines=self.settings.max_diff_lines,
-                forbidden_paths=run.guidelines.forbidden_paths if run.guidelines else None,
-            )
-            verification = run_verification(
-                work_dir,
-                run.guidelines,
-                timeout_sec=self.settings.command_timeout_sec,
-                sandbox_mode=self.settings.sandbox_mode,
-            )
+            cmd_hints = ""
+            if run.guidelines:
+                all_cmds = run.guidelines.lint_commands + run.guidelines.test_commands + run.guidelines.ci_commands
+                if all_cmds:
+                    cmd_hints = f"- Required checks: {', '.join(all_cmds)}\n"
+
+            previous_error: str | None = None
+            diff_check = None
+            diff_text = ""
+            verification = None
+            max_attempts = self.settings.max_fix_attempts + 1
+
+            for attempt in range(1, max_attempts + 1):
+                retry_note = (
+                    f"\n## Previous Attempt Failure (MUST FIX)\n{previous_error}\n"
+                    if previous_error
+                    else ""
+                )
+                prompt = (
+                    f"Update your PR on branch `{run.branch_name}` for `{run.repo_full_name}` #{run.issue_number}.\n\n"
+                    f"## Reviewer Comments\n{comments_txt or '(none)'}\n\n"
+                    f"## Failing CI Checks\n{failing_checks or '(none)'}\n\n"
+                    f"## Requirements\n{cmd_hints}"
+                    "Fix all requested changes cleanly, keep imports sorted/formatted cleanly, and ensure tests pass.\n"
+                    f"{retry_note}"
+                )
+                task = AgentTask(
+                    repo_full_name=run.repo_full_name,
+                    issue_number=run.issue_number,
+                    issue_title=run.issue_title,
+                    repo_dir=work_dir,
+                    prompt=prompt,
+                    guidelines=run.guidelines,
+                    previous_error=previous_error,
+                )
+                self._emit("respond", f"Running `{backend.name}` to address review feedback (attempt {attempt}/{max_attempts})...")
+                _invoke_backend(
+                    backend,
+                    task,
+                    timeout_sec=self.settings.agent_timeout_sec,
+                    on_progress=self.on_progress,
+                )
+                stats = ws.diff_stats()
+                diff_text = stats["diff_text"]
+                diff_check = evaluate_diff_safety(
+                    files_changed=stats["files_changed"],
+                    insertions=stats["insertions"],
+                    deletions=stats["deletions"],
+                    diff_text=diff_text,
+                    max_files=self.settings.max_diff_files,
+                    max_lines=self.settings.max_diff_lines,
+                    forbidden_paths=run.guidelines.forbidden_paths if run.guidelines else None,
+                )
+                if not diff_check.passed:
+                    previous_error = "Diff safety check failed:\n" + "\n".join(diff_check.violations)
+                    _record_event(run, "diff_guard", previous_error)
+                    ws.reset_working_tree()
+                    continue
+
+                verification = run_verification(
+                    work_dir,
+                    run.guidelines,
+                    timeout_sec=self.settings.command_timeout_sec,
+                    sandbox_mode=self.settings.sandbox_mode,
+                    changed_files=diff_check.files_changed,
+                    on_progress=self.on_progress,
+                )
+                if verification.passed:
+                    self._emit("verify", f"Follow-up verification passed on attempt {attempt}.")
+                    break
+
+                previous_error = "\n\n".join(
+                    f"Command `{c.command}` exited {c.exit_code}:\n{c.output_tail}"
+                    for c in verification.checks
+                    if not c.passed
+                )
+                self._emit("verify", f"Follow-up attempt {attempt} failed checks; feeding trace back to agent...")
+
             run.diff_check = diff_check
-            run.diff_patch = redact_secrets(stats["diff_text"][:25000])
+            run.diff_patch = redact_secrets(diff_text[:25000])
             run.verification = verification
-            if not diff_check.passed or not verification.passed:
+            if not diff_check or not diff_check.passed or not verification or not verification.passed:
                 ws.reset_working_tree()
-                run.error = "Follow-up fix failed verification or diff guard; rolled back cleanly."
+                run.error = redact_secrets(previous_error or "Follow-up fix failed verification or diff guard; rolled back cleanly.")
                 _record_event(run, "respond_failed", run.error)
                 self.store.save_run(run)
                 return run
@@ -822,6 +992,7 @@ class ContributionPipeline:
                     except GitHubAPIError as exc:
                         _record_event(run, "respond_comment_warning", str(exc))
             _record_event(run, "respond", "Pushed follow-up fixes to PR branch.")
+            self._write_artifacts(run)
             self.store.save_run(run)
             return run
         except (

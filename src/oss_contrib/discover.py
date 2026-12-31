@@ -1,4 +1,4 @@
-"""Repository and issue auto-detection, live progress emission, and suitability scoring."""
+"""Repository and issue auto-detection, maintainer receptivity vetting, and suitability scoring."""
 
 from __future__ import annotations
 
@@ -6,7 +6,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from oss_contrib.models import DiscoverFilter, IssueCandidate, RepoSummary
+from oss_contrib.models import DiscoverFilter, IssueCandidate, RepoHealthMetrics, RepoSummary
+from oss_contrib.triage import (
+    _TRIVIAL_NOISE_RE,
+    _VAGUE_WISHLIST_RE,
+    detect_host_incompatibility,
+    evaluate_repo_worthiness,
+)
 
 
 class DiscoveryGitHub(Protocol):
@@ -48,8 +54,12 @@ def build_repo_search_query(flt: DiscoverFilter) -> str:
     return " ".join(parts)
 
 
-def score_issue_candidate(issue: IssueCandidate) -> tuple[float, list[str]]:
-    """Score an open issue on actionability, clarity, and repo health."""
+def score_issue_candidate(
+    issue: IssueCandidate,
+    *,
+    health: RepoHealthMetrics | None = None,
+) -> tuple[float, list[str]]:
+    """Score an open issue on actionability, clarity, host feasibility, and maintainer receptivity."""
     score = 0.0
     reasons: list[str] = []
     lower_labels = {lbl.lower() for lbl in issue.labels}
@@ -86,6 +96,34 @@ def score_issue_candidate(issue: IssueCandidate) -> tuple[float, list[str]]:
         score -= 10.0
         reasons.append("High comment churn may indicate ambiguity")
 
+    os_mismatch = detect_host_incompatibility(f"{issue.title}\n{body}")
+    if os_mismatch:
+        score -= 50.0
+        reasons.append(os_mismatch)
+
+    if _TRIVIAL_NOISE_RE.search(issue.title) and "bug" not in lower_labels:
+        score -= 45.0
+        reasons.append("Trivial typo/cosmetic churn (low engineering impact)")
+
+    has_repro = any(tok in body_lower for tok in ("```", "traceback", "steps to reproduce", ".py", ".ts", "assert "))
+    if _VAGUE_WISHLIST_RE.search(f"{issue.title}\n{body}") and not has_repro:
+        score -= 40.0
+        reasons.append("Vague optimization/cleanup request lacking concrete scope")
+
+    if health is not None:
+        if health.external_merged_prs > 0:
+            bonus = round(min(25.0, health.external_merge_ratio * 25.0 + 5.0), 1)
+            score += bonus
+            reasons.append(
+                f"Active external merges ({health.external_merged_prs}/{health.recent_merged_prs} PRs)"
+            )
+        elif health.recent_merged_prs >= 8:
+            score -= 35.0
+            reasons.append("Closed-shop: 0 external PRs merged recently")
+        if health.open_prs_count > 200:
+            score -= 15.0
+            reasons.append(f"High open PR backlog ({health.open_prs_count})")
+
     return round(score, 2), reasons
 
 
@@ -96,12 +134,13 @@ def discover_candidates(
     skip_issues: set[tuple[str, int]] | None = None,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> list[IssueCandidate]:
-    """Auto-detect eligible repositories and rank actionable open issues."""
+    """Auto-detect eligible repositories, vet maintainer health, and rank actionable open issues."""
 
     def emit(msg: str) -> None:
         if on_progress is not None:
             on_progress("discover", msg)
 
+    excluded = {r.strip().lower() for r in flt.exclude_repos}
     repos: list[RepoSummary] = []
     if flt.explicit_repos:
         for full_name in flt.explicit_repos:
@@ -109,7 +148,7 @@ def discover_candidates(
             repos.append(github.get_repository(full_name))
     else:
         query = build_repo_search_query(flt)
-        search_limit = min(max(flt.limit * 2, 5), 20)
+        search_limit = min(max(flt.limit * 3, 8), 25)
         emit(f"Searching GitHub repositories ({query})...")
         repos = github.search_repositories(query, limit=search_limit)
         emit(f"Found {len(repos)} candidate repository(ies) from GitHub search.")
@@ -118,11 +157,30 @@ def discover_candidates(
     label_filter = flt.labels if flt.labels else None
     skipped = skip_issues or set()
     batch_checker = getattr(github, "batch_issues_have_open_prs", None)
+    health_checker = getattr(github, "get_repo_health", None)
     target_pool_size = max(flt.limit * 2, 3)
 
     for idx, repo in enumerate(repos, start=1):
         if repo.archived or repo.disabled or not repo.has_issues:
             continue
+        if repo.full_name.lower() in excluded:
+            continue
+
+        health: RepoHealthMetrics | None = None
+        if callable(health_checker) and not (flt.explicit_repos and flt.explicit_issues):
+            emit(f"Evaluating maintainer health for {repo.full_name}...")
+            health = health_checker(repo.full_name)
+            if flt.strict_welcoming and not flt.explicit_repos:
+                worthy, _, _, vet_cons = evaluate_repo_worthiness(
+                    repo,
+                    None,
+                    health,
+                    strict_welcoming=True,
+                    max_open_prs=flt.max_open_prs,
+                )
+                if not worthy:
+                    emit(f"Skipped {repo.full_name}: {'; '.join(vet_cons[:2])}")
+                    continue
 
         emit(f"Scanning repo {idx}/{len(repos)}: {repo.full_name} ({repo.stars}★)...")
         if flt.explicit_repos and flt.explicit_issues:
@@ -158,10 +216,11 @@ def discover_candidates(
             if linked_map.get(issue.number, False):
                 continue
 
-            score, reasons = score_issue_candidate(issue)
+            score, reasons = score_issue_candidate(issue, health=health)
             issue.has_linked_pr = False
             issue.score = score
             issue.score_reasons = reasons
+            issue.repo_health = health
             candidates.append(issue)
 
         if not flt.explicit_repos and len(candidates) >= target_pool_size:
