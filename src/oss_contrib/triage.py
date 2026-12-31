@@ -59,31 +59,44 @@ _VAGUE_WISHLIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SECURITY_ISSUE_RE = re.compile(
+    r"\b(?:vulnerability|cve-\d{4}-\d+|sql\s+injection|sqli|xss|ssrf|rce|remote\s+code\s+execution|privilege\s+escalation|auth(?:entication)?\s+bypass|secret\s+leak|credential\s+leak)\b",
+    re.IGNORECASE,
+)
+
 
 def compute_receptivity_score(health: RepoHealthMetrics) -> tuple[int, list[str]]:
-    """Compute a 0-100 maintainer receptivity score from observable PR telemetry."""
+    """Compute a 0-100 maintainer receptivity score with small-sample Laplace smoothing (`C10`)."""
     score = 50
     signals: list[str] = []
 
     if health.recent_merged_prs == 0:
-        signals.append("No recent merged PR history (new or low-PR repository)")
+        health.small_sample_warning = True
+        signals.append("No recent merged PR history (small sample / new repository)")
     else:
-        ratio = health.external_merged_prs / max(1, health.recent_merged_prs)
+        raw_ratio = health.external_merged_prs / max(1, health.recent_merged_prs)
+        # Laplace smoothing avoids ranking 1-of-1 merged (100%) above established external contributors
+        smoothed_ratio = (health.external_merged_prs + 1.0) / (health.recent_merged_prs + 4.0)
+        is_small_sample = health.recent_merged_prs < 5
+        health.small_sample_warning = is_small_sample
         if health.external_merged_prs >= 3:
-            score += 25
+            score += round(10 + 18 * smoothed_ratio)
             signals.append(
-                f"Maintainers actively merge external PRs ({health.external_merged_prs}/{health.recent_merged_prs}, {ratio:.0%})"
+                f"Maintainers actively merge external PRs ({health.external_merged_prs}/{health.recent_merged_prs}, raw {raw_ratio:.0%}, smoothed {smoothed_ratio:.0%})"
             )
         elif health.external_merged_prs >= 1:
-            score += 12
+            score += 8 if is_small_sample else 12
+            suffix = " [small-sample smoothed]" if is_small_sample else ""
             signals.append(
-                f"External PRs accepted ({health.external_merged_prs}/{health.recent_merged_prs} merged)"
+                f"External PRs accepted ({health.external_merged_prs}/{health.recent_merged_prs} merged{suffix})"
             )
         elif health.recent_merged_prs >= 8:
             score -= 35
             signals.append(
                 f"Closed-shop pattern: {health.recent_merged_prs} recent merges, 0 external contributors"
             )
+        if is_small_sample:
+            signals.append(f"Small sample size warning ({health.recent_merged_prs} recent merged PRs)")
 
     if health.days_since_last_merge is not None:
         if health.days_since_last_merge <= 14:
@@ -214,6 +227,7 @@ def evaluate_issue_triage(
     host_os: str | None = None,
     allow_trivial: bool = False,
     strict_welcoming: bool = False,
+    closed_pr_attempts: list[dict[str, Any]] | None = None,
     llm_evaluator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> DecisionBrief:
     """
@@ -226,11 +240,36 @@ def evaluate_issue_triage(
     full_text = f"{candidate.title}\n{candidate.body}\n{comment_text}"
     lower_labels = {lbl.lower() for lbl in candidate.labels}
 
+    if "security" in lower_labels or _SECURITY_ISSUE_RE.search(f"{candidate.title}\n{candidate.body}"):
+        security_note = (
+            "Suspected security vulnerability routed for private human handling — "
+            "never disclose or post automated public PRs."
+        )
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=ImpactLevel.HIGH,
+            confidence=95,
+            reproducible_on_host=True,
+            already_claimed=False,
+            is_security_sensitive=True,
+            host_os=active_os,
+            repo_health=health,
+            pros=[],
+            cons=[security_note],
+            risks=["Public PR or issue comment would leak unpatched vulnerability details."],
+            rationale=security_note,
+        )
+
     pros: list[str] = []
     cons: list[str] = []
     risks: list[str] = []
     confidence = 75
     impact = ImpactLevel.MEDIUM
+
+    if closed_pr_attempts:
+        failed_refs = ", ".join(f"#{p.get('number')}" for p in closed_pr_attempts[:3] if p.get("number"))
+        risks.append(f"Earlier unmerged PR attempt(s) found ({failed_refs}); inspect failure reasons carefully.")
+        confidence -= 5
 
     if health is not None:
         _, repo_score, repo_pros, repo_cons = evaluate_repo_worthiness(

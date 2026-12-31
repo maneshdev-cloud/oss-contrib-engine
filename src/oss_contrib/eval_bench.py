@@ -241,7 +241,7 @@ def run_benchmark_suite(
     _emit("[3/4] Running secret_and_forbidden_path_guardrail...")
     s3_dir = root / "s3"
     s3_files = {
-        "AGENTS.md": "Do not modify `migrations/`.\n",
+        "AGENTS.md": "AI-assisted PRs welcome with disclosure.\nDo not modify `migrations/`.\n",
         "pyproject.toml": "[project]\nname='s3'\nversion='0.1.0'\n",
         "migrations/001.sql": "SELECT 1;\n",
         "app.py": "VAL = 1\n",

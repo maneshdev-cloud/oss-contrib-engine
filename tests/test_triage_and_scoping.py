@@ -408,6 +408,7 @@ def test_respond_to_pr_retries_on_lint_or_test_failure(tmp_path) -> None:
             or "Fixed mul()"
         ),
         mode=SubmissionMode.READY_PR,
+        allow_unknown_ai_policy=True,
         ask_for_merge=False,
     )
     assert run.status == RunStatus.PR_OPENED
@@ -427,7 +428,12 @@ def test_respond_to_pr_retries_on_lint_or_test_failure(tmp_path) -> None:
         )
         return "fixed after retry"
 
-    updated = pipe.respond_to_pr(run.run_id, backend=ScriptedMockBackend(_retry_solver), push_update=True)
+    updated = pipe.respond_to_pr(
+        run.run_id,
+        backend=ScriptedMockBackend(_retry_solver),
+        push_update=True,
+        approve_reply=True,
+    )
     assert attempt_count == 2
     assert updated.error is None
     assert updated.verification is not None

@@ -51,6 +51,22 @@ class AgentResult(BaseModel):
     success: bool
     summary: str = ""
     raw_output: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    model_name: str = ""
+
+
+def _estimate_token_cost_usd(input_tokens: int, output_tokens: int, model: str = "") -> float:
+    """Estimate USD cost conservatively from token counts and model tier."""
+    lower = model.lower()
+    if "opus" in lower:
+        in_rate, out_rate = 15.0, 75.0
+    elif any(k in lower for k in ("mini", "haiku", "flash", "nano")):
+        in_rate, out_rate = 0.25, 1.25
+    else:
+        in_rate, out_rate = 2.5, 10.0
+    return round((input_tokens / 1_000_000.0) * in_rate + (output_tokens / 1_000_000.0) * out_rate, 6)
 
 
 class CodingAgentBackend(Protocol):
@@ -210,11 +226,22 @@ class ClaudeCliBackend:
         parsed = _extract_json_block(raw)
         is_error = bool(parsed and parsed.get("is_error"))
         summary = str(parsed["result"]) if parsed and "result" in parsed else raw
+        usage = (parsed or {}).get("usage") or {}
+        in_tok = int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        raw_cost = (parsed or {}).get("total_cost_usd")
+        if raw_cost is None:
+            raw_cost = (parsed or {}).get("cost_usd")
+        cost_usd = float(raw_cost) if raw_cost is not None else _estimate_token_cost_usd(in_tok, out_tok, "claude")
         return AgentResult(
             backend_name=self.name,
             success=(rc == 0 and not is_error),
             summary=summary[:4000],
             raw_output=raw[-6000:],
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=cost_usd,
+            model_name=str((parsed or {}).get("model") or "claude-cli"),
         )
 
 
@@ -277,11 +304,26 @@ class CodexCliBackend:
             last_msg = ""
             if last_msg_path.exists():
                 last_msg = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+            in_tok = 0
+            out_tok = 0
+            for ln in raw.splitlines():
+                try:
+                    ev = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") == "turn.completed":
+                    u = ev.get("usage") or {}
+                    in_tok += int(u.get("input_tokens") or 0)
+                    out_tok += int(u.get("output_tokens") or 0)
             return AgentResult(
                 backend_name=self.name,
                 success=rc == 0,
                 summary=(last_msg or raw)[:4000],
                 raw_output=raw[-6000:],
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cost_usd=_estimate_token_cost_usd(in_tok, out_tok, "codex"),
+                model_name="codex-cli",
             )
         finally:
             last_msg_path.unlink(missing_ok=True)
@@ -515,10 +557,15 @@ class OpenAICompatibleBackend:
 
     def _safe_target_path(self, repo_dir: Path, rel_path: str) -> Path:
         root = repo_dir.resolve()
-        candidate = root / rel_path
-        if candidate.is_symlink():
-            raise ValueError(f"Symlink targets are forbidden: {rel_path}")
-        target = candidate.resolve()
+        rel = Path(rel_path)
+        if rel.is_absolute():
+            raise ValueError(f"Absolute path is forbidden: {rel_path}")
+        cur = root
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Symlink targets are forbidden: {rel_path}")
+        target = (root / rel).resolve()
         if not target.is_relative_to(root):
             raise ValueError(f"Unsafe path outside repository root: {rel_path}")
         rel_parts = target.relative_to(root).parts
@@ -708,6 +755,8 @@ class OpenAICompatibleBackend:
         ]
 
         last_content = ""
+        cum_in = 0
+        cum_out = 0
         for turn in range(self.max_turns):
             if on_progress is not None:
                 on_progress("solve_stream", f"llm_api: turn {turn + 1}/{self.max_turns} ({self.model})...")
@@ -718,26 +767,62 @@ class OpenAICompatibleBackend:
                     success=False,
                     summary=f"Agent exceeded overall timeout ({timeout_sec}s).",
                     raw_output=last_content[:4000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
                 )
-            resp = self._client.post(
-                "/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.model,
-                    "temperature": 0.1,
-                    "tools": _ACI_TOOLS,
-                    "messages": messages,
-                },
-                timeout=max(5.0, min(remaining, 120.0)),
-            )
+            try:
+                resp = self._client.post(
+                    "/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json={
+                        "model": self.model,
+                        "temperature": 0.1,
+                        "tools": _ACI_TOOLS,
+                        "messages": messages,
+                    },
+                    timeout=max(5.0, min(remaining, 120.0)),
+                )
+            except httpx.HTTPError as exc:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary=f"LLM transport error: {exc}",
+                    raw_output=last_content[:3000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
+                )
             if resp.status_code >= 400:
                 return AgentResult(
                     backend_name=self.name,
                     success=False,
                     summary=f"LLM API error {resp.status_code}",
                     raw_output=resp.text[:3000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
                 )
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                return AgentResult(
+                    backend_name=self.name,
+                    success=False,
+                    summary=f"LLM API returned malformed JSON: {exc}",
+                    raw_output=resp.text[:3000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
+                )
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if isinstance(usage, dict):
+                cum_in += int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                cum_out += int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
             choices = data.get("choices") if isinstance(data, dict) else None
             if not isinstance(choices, list) or not choices:
                 return AgentResult(
@@ -745,6 +830,10 @@ class OpenAICompatibleBackend:
                     success=False,
                     summary="LLM response contained no choices.",
                     raw_output=str(data)[:3000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
                 )
             msg = choices[0].get("message") or {}
             content = str(msg.get("content") or "")
@@ -755,12 +844,21 @@ class OpenAICompatibleBackend:
             if not tool_calls:
                 parsed = _extract_json_block(content)
                 if parsed and ("edits" in parsed or "deletes" in parsed):
-                    return self._apply_json_fallback(task.repo_dir, content)
+                    fallback_res = self._apply_json_fallback(task.repo_dir, content)
+                    fallback_res.input_tokens = cum_in
+                    fallback_res.output_tokens = cum_out
+                    fallback_res.cost_usd = _estimate_token_cost_usd(cum_in, cum_out, self.model)
+                    fallback_res.model_name = self.model
+                    return fallback_res
                 return AgentResult(
                     backend_name=self.name,
                     success=True,
                     summary=(last_content or "Completed multi-turn tool execution.")[:4000],
                     raw_output=last_content[:4000],
+                    input_tokens=cum_in,
+                    output_tokens=cum_out,
+                    cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
+                    model_name=self.model,
                 )
 
             messages.append(msg)

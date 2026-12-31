@@ -60,6 +60,8 @@ def evaluate_contribution_quality(
     verification: VerificationReport,
     baseline_verification: VerificationReport | None = None,
     min_score: int = 55,
+    ast_violations: list[str] | None = None,
+    edit_plan_ok: bool = True,
 ) -> QualityReport:
     """Compute an objective 0-100 readiness score before staging or opening a PR."""
     checks: list[QualityCheckItem] = []
@@ -159,11 +161,17 @@ def evaluate_contribution_quality(
         )
     )
 
-    # 5. Governance / AI policy alignment (10 pts)
+    # 5. Governance / AI policy & integrity alignment (10 pts)
     policy_ok = True
     if guidelines and guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
         policy_ok = False
         warnings.append("Policy forbids automated AI contributions.")
+    if ast_violations:
+        policy_ok = False
+        warnings.extend(ast_violations)
+    if not edit_plan_ok:
+        policy_ok = False
+        warnings.append("Modified files exceeded approved edit plan scope.")
     policy_pts = 10 if policy_ok else 0
     checks.append(
         QualityCheckItem(
@@ -176,7 +184,14 @@ def evaluate_contribution_quality(
     )
 
     total_score = sum(c.points for c in checks)
-    passed = total_score >= min_score and diff_check.passed and hard_ok and policy_ok
+    passed = (
+        total_score >= min_score
+        and diff_check.passed
+        and hard_ok
+        and policy_ok
+        and not ast_violations
+        and edit_plan_ok
+    )
     return QualityReport(
         score=total_score,
         max_score=100,

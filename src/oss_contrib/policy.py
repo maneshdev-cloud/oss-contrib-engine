@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Protocol
 
+import httpx
+
 from oss_contrib.models import AIPolicyStatus, RepoGuidelines
 from oss_contrib.sandbox import split_safe_command
 
@@ -18,7 +20,10 @@ GOVERNANCE_PATHS = [
     "CLAUDE.md",
     ".github/copilot-instructions.md",
     "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    ".github/SECURITY.md",
     "ISSUE_TEMPLATE.md",
+    ".github/ISSUE_TEMPLATE.md",
 ]
 
 PR_TEMPLATE_PATHS = [
@@ -310,6 +315,7 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
         for path, content in policy_texts
         if content.strip()
     }
+    security_present = any("security.md" in p.lower() for p in found_files)
 
     return RepoGuidelines(
         repo_full_name=repo_full_name,
@@ -325,6 +331,8 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
         build_commands=build_cmds,
         ci_commands=ci_commands,
         pr_template=pr_template,
+        security_policy_present=security_present,
+        org_defaults_loaded=any(p.startswith("org/.github:") for p in found_files),
         found_files=found_files,
         raw_excerpts=excerpts,
     )
@@ -333,12 +341,26 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
 def fetch_guidelines_from_github(
     github: GuidelinesGitHub, repo_full_name: str, *, ref: str | None = None
 ) -> RepoGuidelines:
-    """Fetch governance, README contribute section, workflows, and PR template via GitHub API."""
+    """Fetch governance, org .github defaults, README contribute section, workflows, and templates."""
     texts: dict[str, str] = {}
+    owner = repo_full_name.split("/", 1)[0] if "/" in repo_full_name else ""
+    org_repo = f"{owner}/.github" if owner else ""
+
     for path in GOVERNANCE_PATHS + PR_TEMPLATE_PATHS:
         content = github.get_file_content(repo_full_name, path, ref=ref)
         if content is not None:
             texts[path] = content
+
+    if org_repo and org_repo.lower() != repo_full_name.lower():
+        for path in ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", ".github/SECURITY.md", "PULL_REQUEST_TEMPLATE.md", ".github/PULL_REQUEST_TEMPLATE.md"):
+            if path in texts:
+                continue
+            try:
+                org_content = github.get_file_content(org_repo, path)
+            except (httpx.HTTPError, RuntimeError, OSError, ValueError, KeyError):
+                org_content = None
+            if org_content is not None:
+                texts[f"org/.github:{path}"] = org_content
 
     readme = github.get_file_content(repo_full_name, "README.md", ref=ref)
     if readme and _extract_readme_contribute_section(readme):
@@ -353,6 +375,14 @@ def fetch_guidelines_from_github(
                 if content is not None:
                     texts[sub_path] = content
                     break
+
+    issue_tpl_entries = github.list_directory(repo_full_name, ".github/ISSUE_TEMPLATE", ref=ref)
+    for entry in issue_tpl_entries[:5]:
+        if entry.lower().endswith((".md", ".yml", ".yaml")):
+            sub_path = f".github/ISSUE_TEMPLATE/{entry}"
+            content = github.get_file_content(repo_full_name, sub_path, ref=ref)
+            if content is not None:
+                texts[sub_path] = content
 
     workflow_entries = github.list_directory(repo_full_name, ".github/workflows", ref=ref)
     for wf in workflow_entries[:5]:
@@ -386,6 +416,13 @@ def load_guidelines_from_directory(repo_full_name: str, repo_dir: Path) -> RepoG
                 rel = f".github/PULL_REQUEST_TEMPLATE/{child.name}"
                 texts[rel] = child.read_text(encoding="utf-8", errors="replace")
                 break
+
+    issue_tpl_dir = repo_dir / ".github" / "ISSUE_TEMPLATE"
+    if issue_tpl_dir.is_dir():
+        for child in sorted(issue_tpl_dir.iterdir())[:5]:
+            if child.is_file() and child.suffix.lower() in (".md", ".yml", ".yaml"):
+                rel = f".github/ISSUE_TEMPLATE/{child.name}"
+                texts[rel] = child.read_text(encoding="utf-8", errors="replace")
 
     wf_dir = repo_dir / ".github" / "workflows"
     if wf_dir.is_dir():

@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,10 @@ def _run_git(
     env: dict[str, str] | None = None,
     strip_output: bool = True,
 ) -> str:
-    cmd = ["git", *args]
+    empty_hooks = Path(tempfile.gettempdir()) / "oss_contrib_empty_hooks"
+    empty_hooks.mkdir(parents=True, exist_ok=True)
+    safe_flags = ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={empty_hooks}"]
+    cmd = ["git", *safe_flags, *args]
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -153,28 +157,64 @@ class GitWorkspace:
         ws.base_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
         return ws
 
-    def _ensure_git_identity(self) -> None:
-        name = subprocess.run(
-            ["git", "config", "user.name"],
-            cwd=str(self.work_dir),
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.strip()
-        email = subprocess.run(
+    def _ensure_git_identity(
+        self,
+        *,
+        author_name: str = "oss-contrib-bot",
+        author_email: str = "oss-contrib-bot@users.noreply.github.com",
+    ) -> None:
+        current_email = subprocess.run(
             ["git", "config", "user.email"],
             cwd=str(self.work_dir),
             capture_output=True,
             text=True,
             check=False,
         ).stdout.strip()
-        if not name:
-            _run_git(["config", "user.name", "oss-contrib-bot"], cwd=self.work_dir)
-        if not email:
-            _run_git(
-                ["config", "user.email", "oss-contrib-bot@users.noreply.github.com"],
-                cwd=self.work_dir,
-            )
+        if not current_email or not current_email.lower().endswith("@users.noreply.github.com"):
+            _run_git(["config", "user.name", author_name], cwd=self.work_dir)
+            _run_git(["config", "user.email", author_email], cwd=self.work_dir)
+
+    def current_head_sha(self) -> str:
+        """Return exact current HEAD commit SHA."""
+        return _run_git(["rev-parse", "HEAD"], cwd=self.work_dir)
+
+    def _parse_porcelain_status(self) -> tuple[list[str], list[str], list[str]]:
+        """Return (tracked_or_staged_paths, filtered_untracked_paths, stageable_paths)."""
+        status_raw = _run_git(
+            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+            cwd=self.work_dir,
+            strip_output=False,
+        )
+        tracked_or_staged: list[str] = []
+        untracked: list[str] = []
+        stageable: list[str] = []
+
+        tokens = [t for t in status_raw.split("\0") if t]
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            code = entry[:2]
+            rel_path = entry[3:]
+            if code[0] in ("R", "C") and idx + 1 < len(tokens):
+                orig_path = tokens[idx + 1]
+                tracked_or_staged.extend([orig_path, rel_path])
+                stageable.extend([rel_path, orig_path])
+                idx += 2
+            else:
+                if code == "??":
+                    if not _is_ignored_untracked(rel_path):
+                        untracked.append(rel_path)
+                        stageable.append(rel_path)
+                else:
+                    tracked_or_staged.append(rel_path)
+                    stageable.append(rel_path)
+                idx += 1
+        return tracked_or_staged, untracked, stageable
+
+    def is_working_tree_clean(self) -> bool:
+        """Return True when the git working tree has no non-ignored uncommitted/untracked changes."""
+        tracked_or_staged, untracked, _ = self._parse_porcelain_status()
+        return not tracked_or_staged and not untracked
 
     def current_branch(self) -> str:
         """Return currently checked-out branch name."""
@@ -196,31 +236,7 @@ class GitWorkspace:
     def diff_stats(self) -> dict[str, Any]:
         """Collect all changed, staged, agent-committed, and nested untracked files/diffs."""
         base_ref = self._effective_base_sha()
-        status_raw = _run_git(
-            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
-            cwd=self.work_dir,
-            strip_output=False,
-        )
-        untracked: list[str] = []
-        working_paths: list[str] = []
-
-        tokens = [t for t in status_raw.split("\0") if t]
-        idx = 0
-        while idx < len(tokens):
-            entry = tokens[idx]
-            code = entry[:2]
-            rel_path = entry[3:]
-            if code[0] in ("R", "C") and idx + 1 < len(tokens):
-                orig_path = tokens[idx + 1]
-                working_paths.extend([orig_path, rel_path])
-                idx += 2
-            else:
-                if code == "??":
-                    if not _is_ignored_untracked(rel_path):
-                        untracked.append(rel_path)
-                else:
-                    working_paths.append(rel_path)
-                idx += 1
+        working_paths, untracked, _ = self._parse_porcelain_status()
 
         committed_files_out = _run_git(
             ["-c", "core.quotepath=false", "diff", "--name-only", base_ref],
@@ -269,25 +285,7 @@ class GitWorkspace:
 
     def commit_all(self, message: str, *, signoff: bool = False) -> str:
         """Stage clean workspace changes (excluding local caches) and commit if dirty."""
-        status_raw = _run_git(
-            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
-            cwd=self.work_dir,
-            strip_output=False,
-        )
-        to_stage: list[str] = []
-        tokens = [t for t in status_raw.split("\0") if t]
-        idx = 0
-        while idx < len(tokens):
-            entry = tokens[idx]
-            code = entry[:2]
-            rel_path = entry[3:]
-            if code[0] in ("R", "C") and idx + 1 < len(tokens):
-                to_stage.extend([rel_path, tokens[idx + 1]])
-                idx += 2
-            else:
-                if code != "??" or not _is_ignored_untracked(rel_path):
-                    to_stage.append(rel_path)
-                idx += 1
+        _, _, to_stage = self._parse_porcelain_status()
 
         if to_stage:
             _run_git(["add", "--", *to_stage], cwd=self.work_dir)
@@ -303,8 +301,19 @@ class GitWorkspace:
         _run_git(["reset", "--hard", base_ref], cwd=self.work_dir)
         _run_git(["clean", "-fd"], cwd=self.work_dir)
 
-    def push_branch(self, branch_name: str, *, force_with_lease: bool = False) -> None:
-        """Push feature branch to the origin (fork) remote without exposing token in argv."""
+    def push_branch(
+        self,
+        branch_name: str,
+        *,
+        force_with_lease: bool = False,
+        protected_branches: set[str] | None = None,
+    ) -> None:
+        """Push feature branch to the origin (fork) remote without exposing token or touching default branches."""
+        disallowed = {b.lower() for b in (protected_branches or {"main", "master"})}
+        if branch_name.strip().lower() in disallowed or not branch_name.strip():
+            raise GitCommandError(
+                f"Refusing to push to protected/default branch `{branch_name}`."
+            )
         origin_url = _run_git(["remote", "get-url", "origin"], cwd=self.work_dir)
         args = ["push", "-u", "origin", branch_name]
         if force_with_lease:

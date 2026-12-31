@@ -390,7 +390,7 @@ def run(
     topic: Annotated[list[str] | None, typer.Option("--topic", "-t")] = None,
     label: Annotated[list[str] | None, typer.Option("--label")] = None,
     limit: Annotated[int, typer.Option("--limit")] = 1,
-    mode: Annotated[SubmissionMode, typer.Option("--mode")] = SubmissionMode.REVIEW_GATE,
+    mode: Annotated[SubmissionMode, typer.Option("--mode")] = SubmissionMode.DRY_RUN,
     backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
     command_template: Annotated[str | None, typer.Option("--command-template")] = None,
     override_ai_ban: Annotated[bool, typer.Option("--override-ai-ban")] = False,
@@ -521,7 +521,7 @@ def show(run_id: Annotated[str, typer.Argument()]) -> None:
 @app.command()
 def approve(
     run_id: Annotated[str, typer.Argument()],
-    draft: Annotated[bool, typer.Option("--draft/--ready")] = False,
+    draft: Annotated[bool, typer.Option("--draft/--ready")] = True,
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
 ) -> None:
     """Push a staged branch to your fork and open the upstream PR."""
@@ -639,6 +639,81 @@ def benchmark() -> None:
     console.print(table)
     if report.passed_scenarios < report.total_scenarios:
         raise typer.Exit(code=1)
+
+
+@app.command("kill-switch")
+def kill_switch(
+    enable: Annotated[bool, typer.Option("--on/--off")] = True,
+    reason: Annotated[str, typer.Option("--reason")] = "Operator triggered global kill switch",
+) -> None:
+    """Enable or disable the global emergency kill switch stopping all writes immediately."""
+    store = RunStore(EngineSettings().db_path)
+    store.set_global_kill(enable, reason=reason if enable else "")
+    state = "ACTIVE (ALL WRITES HALTED)" if enable else "OFF"
+    console.print(f"[bold]Global kill switch:[/bold] {state}")
+
+
+@app.command()
+def pause(
+    repo: Annotated[str, typer.Argument(help="Repository owner/name")],
+    reason: Annotated[str, typer.Option("--reason")] = "Paused by operator",
+) -> None:
+    """Pause automated runs and submissions for a single repository."""
+    store = RunStore(EngineSettings().db_path)
+    store.set_repo_paused(repo, True, reason=reason)
+    console.print(f"[yellow]Paused {repo}:[/yellow] {reason}")
+
+
+@app.command()
+def resume(repo: Annotated[str, typer.Argument(help="Repository owner/name")]) -> None:
+    """Resume automated activity for a paused repository."""
+    store = RunStore(EngineSettings().db_path)
+    store.set_repo_paused(repo, False)
+    console.print(f"[green]Resumed {repo}[/green]")
+
+
+@app.command()
+def reconcile(run_id: Annotated[str, typer.Argument()]) -> None:
+    """Reconcile an interrupted run against live GitHub PR state without creating duplicates."""
+    with _pipeline_session() as (_, _, pipe):
+        try:
+            run_obj = pipe.reconcile_run(run_id)
+        except (KeyError, GitHubAPIError) as exc:
+            console.print(f"[red]Reconcile failed:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+    console.print(
+        f"Run {run_obj.run_id} | status={run_obj.status.value} | PR={run_obj.pr_url or '-'}"
+    )
+
+
+@app.command("audit-log")
+def audit_log(
+    run_id: Annotated[str | None, typer.Option("--run-id")] = None,
+    limit: Annotated[int, typer.Option("--limit")] = 25,
+) -> None:
+    """Inspect immutable, secret-redacted external write audit log entries."""
+    store = RunStore(EngineSettings().db_path)
+    events = store.list_audit_events(run_id=run_id, limit=limit)
+    for ev in events:
+        console.print(
+            f"[{ev['ts']}] run={ev['run_id']} action={ev['action']} repo={ev['repo_full_name']} approval={ev['approval_status']}"
+        )
+
+
+@app.command("backup-db")
+def backup_db(dest: Annotated[Path, typer.Option("--dest")] = Path("./backups/oss-contrib-backup.sqlite")) -> None:
+    """Create a consistent SQLite backup (`L09`)."""
+    store = RunStore(EngineSettings().db_path)
+    saved = store.backup_database(dest)
+    console.print(f"[green]Backed up database to:[/green] {saved}")
+
+
+@app.command("restore-db")
+def restore_db(backup_path: Annotated[Path, typer.Argument(help="Backup SQLite file to restore")]) -> None:
+    """Restore the local RunStore SQLite database from backup after integrity verification (`L09`)."""
+    target = EngineSettings().db_path
+    restored = RunStore.restore_database(backup_path, target)
+    console.print(f"[green]Restored verified backup into:[/green] {restored}")
 
 
 @app.command()

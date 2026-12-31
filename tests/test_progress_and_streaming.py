@@ -36,7 +36,13 @@ def test_run_popen_with_timeout_streams_lines_to_on_line_callback(tmp_path):
 
 def test_discover_candidates_emits_progress_and_stops_early_when_quota_satisfied():
     searched_repos = [
-        RepoSummary(full_name=f"org/repo-{i}", owner="org", name=f"repo-{i}", has_issues=True)
+        RepoSummary(
+            full_name=f"org/repo-{i}",
+            owner="org",
+            name=f"repo-{i}",
+            license_spdx="MIT",
+            has_issues=True,
+        )
         for i in range(6)
     ]
     fetched_issue_repos: list[str] = []

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -19,7 +20,25 @@ from oss_contrib.models import IssueCandidate, RepoHealthMetrics, RepoSummary
 from oss_contrib.triage import compute_receptivity_score
 
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
+_IDEMPOTENT_METHODS = {"GET", "HEAD", "OPTIONS", "PUT"}
 _VALID_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_BOT_LOGINS = {
+    "dependabot",
+    "dependabot-preview",
+    "renovate",
+    "github-actions",
+    "pre-commit-ci",
+    "allcontributors",
+    "mergify",
+    "codecov",
+}
+
+
+def _is_bot_actor(login: str, user_type: str = "") -> bool:
+    norm = (login or "").strip().lower()
+    if user_type.strip().lower() == "bot" or norm.endswith("[bot]"):
+        return True
+    return norm.removesuffix("[bot]") in _BOT_LOGINS
 
 
 class GitHubAPIError(RuntimeError):
@@ -30,6 +49,22 @@ class GitHubAPIError(RuntimeError):
         self.message = message
         self.url = url
         super().__init__(f"GitHub API error {status_code} ({url}): {message}")
+
+
+class GitHubAuthError(GitHubAPIError):
+    """Raised on 401/token expiry or revocation."""
+
+
+class GitHubRateLimitError(GitHubAPIError):
+    """Raised when 403/429 rate-limit exhaustion persists."""
+
+
+class GitHubConflictError(GitHubAPIError):
+    """Raised on 409 merge/ref conflicts."""
+
+
+class GitHubValidationError(GitHubAPIError):
+    """Raised on 422 validation or duplicate PR errors."""
 
 
 def validate_repo_full_name(repo_full_name: str) -> str:
@@ -101,6 +136,9 @@ def _parse_repo_summary(item: dict[str, Any]) -> RepoSummary:
         license_spdx=spdx,
         archived=bool(item.get("archived", False)),
         disabled=bool(item.get("disabled", False)),
+        is_mirror=bool(item.get("mirror_url")),
+        is_template=bool(item.get("is_template", False)),
+        pulls_enabled=bool(item.get("has_pull_requests", True)),
         has_issues=bool(item.get("has_issues", True)),
         pushed_at=item.get("pushed_at") or "",
         html_url=item.get("html_url") or f"https://github.com/{full_name}",
@@ -117,10 +155,15 @@ class GitHubClient:
         http_client: httpx.Client | None = None,
         max_retries: int = 3,
         retry_backoff_sec: float = 0.5,
+        health_cache_ttl_sec: int = 21600,
     ) -> None:
         self._token = resolve_github_token(token)
         self._max_retries = max(0, max_retries)
         self._retry_backoff_sec = max(0.0, retry_backoff_sec)
+        self._health_cache_ttl_sec = max(0, health_cache_ttl_sec)
+        self._etag_cache: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[str, Any]] = {}
+        self._health_cache: dict[str, tuple[float, RepoHealthMetrics]] = {}
+        self._last_headers: dict[str, str] = {}
         self._default_headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -165,28 +208,47 @@ class GitHubClient:
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
     ) -> Any:
-        headers = None if self._owns_client else dict(self._default_headers)
+        is_get = method.upper() == "GET"
+        cache_key = (
+            path,
+            tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())),
+        )
+        headers = dict(self._default_headers)
+        if is_get and cache_key in self._etag_cache:
+            headers["If-None-Match"] = self._etag_cache[cache_key][0]
+        allow_retry = method.upper() in _IDEMPOTENT_METHODS
         resp: httpx.Response | None = None
         for attempt in range(self._max_retries + 1):
             resp = self._client.request(
                 method, path, params=params, json=json_body, headers=headers
             )
-            is_rate_limited = resp.status_code == 403 and (
-                "retry-after" in {k.lower() for k in resp.headers}
-                or "rate limit" in resp.text.lower()
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            self._last_headers = hdrs
+            is_rate_limited = resp.status_code == 429 or (
+                resp.status_code == 403
+                and ("retry-after" in hdrs or "rate limit" in resp.text.lower() or hdrs.get("x-ratelimit-remaining") == "0")
             )
-            if (resp.status_code in _RETRYABLE_STATUSES or is_rate_limited) and attempt < self._max_retries:
-                retry_after = resp.headers.get("Retry-After")
-                delay = (
-                    float(retry_after)
-                    if retry_after and retry_after.isdigit()
-                    else self._retry_backoff_sec * (2**attempt)
-                )
-                time.sleep(min(delay, 10.0))
+            if (
+                allow_retry
+                and (resp.status_code in _RETRYABLE_STATUSES or is_rate_limited)
+                and attempt < self._max_retries
+            ):
+                retry_after = hdrs.get("retry-after")
+                reset_epoch = hdrs.get("x-ratelimit-reset")
+                if retry_after and retry_after.isdigit():
+                    delay = float(retry_after)
+                elif is_rate_limited and reset_epoch and reset_epoch.isdigit():
+                    delay = max(0.5, float(int(reset_epoch) - int(time.time())))
+                else:
+                    delay = self._retry_backoff_sec * (2**attempt)
+                jitter = random.uniform(0.0, min(0.25, delay * 0.25))
+                time.sleep(min(delay + jitter, 30.0))
                 continue
             break
 
         assert resp is not None
+        if is_get and resp.status_code == 304 and cache_key in self._etag_cache:
+            return self._etag_cache[cache_key][1]
         if allow_404 and resp.status_code == 404:
             return None
         if resp.status_code >= 400:
@@ -195,13 +257,51 @@ class GitHubClient:
                 message = data.get("message") or resp.text
             except ValueError:
                 message = resp.text
-            raise GitHubAPIError(resp.status_code, message, str(resp.url))
+            url_str = str(resp.url)
+            if resp.status_code == 401:
+                raise GitHubAuthError(resp.status_code, message, url_str)
+            if resp.status_code == 409:
+                raise GitHubConflictError(resp.status_code, message, url_str)
+            if resp.status_code == 422:
+                raise GitHubValidationError(resp.status_code, message, url_str)
+            if resp.status_code == 429 or (resp.status_code == 403 and "rate limit" in str(message).lower()):
+                raise GitHubRateLimitError(resp.status_code, message, url_str)
+            raise GitHubAPIError(resp.status_code, message, url_str)
         if not resp.content:
             return {}
         try:
-            return resp.json()
+            parsed = resp.json()
         except ValueError as exc:
             raise GitHubAPIError(resp.status_code, f"Invalid JSON response: {exc}", str(resp.url)) from exc
+        etag = {k.lower(): v for k, v in resp.headers.items()}.get("etag")
+        if is_get and etag:
+            self._etag_cache[cache_key] = (etag, parsed)
+        return parsed
+
+    def _paginate_list(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        max_pages: int = 10,
+    ) -> list[Any]:
+        """Follow GitHub Link rel=next pagination headers cleanly across list endpoints (`B08`/`E02`)."""
+        collected: list[Any] = []
+        base_params = dict(params or {})
+        page = int(base_params.get("page", 1))
+        for _ in range(max_pages):
+            cur_params = dict(base_params)
+            if page > 1 or "page" in base_params:
+                cur_params["page"] = page
+            data = self._request("GET", path, params=cur_params)
+            if not isinstance(data, list) or not data:
+                break
+            collected.extend(data)
+            link_hdr = self._last_headers.get("link", "")
+            if 'rel="next"' not in link_hdr:
+                break
+            page += 1
+        return collected
 
     def get_authenticated_user(self) -> str:
         """Return the login handle of the authenticated GitHub account."""
@@ -293,21 +393,45 @@ class GitHubClient:
         )
 
     def get_issue_comments(self, repo_full_name: str, issue_number: int) -> list[dict[str, str]]:
-        """Return comments on an issue as author/body dicts."""
+        """Return full paginated comments thread on an issue (`E02`)."""
         clean = validate_repo_full_name(repo_full_name)
-        items = self._request(
-            "GET",
+        items = self._paginate_list(
             f"/repos/{clean}/issues/{issue_number}/comments",
             params={"per_page": 30},
+            max_pages=10,
         )
         return [
             {
+                "id": str(c.get("id") or ""),
                 "author": (c.get("user") or {}).get("login", "unknown"),
+                "author_association": str(c.get("author_association") or "NONE"),
                 "body": c.get("body") or "",
                 "created_at": c.get("created_at") or "",
             }
             for c in items
         ]
+
+    def get_closed_issue_prs(self, repo_full_name: str, issue_number: int) -> list[dict[str, Any]]:
+        """Fetch closed unmerged PRs referencing #issue_number so triage can learn why prior tries failed (`E05`)."""
+        clean = validate_repo_full_name(repo_full_name)
+        q = f"repo:{clean} is:pr is:closed is:unmerged #{issue_number}"
+        data = self._request("GET", "/search/issues", params={"q": q, "per_page": 10})
+        exact_pat = re.compile(
+            rf"(?:(?:#|gh-){issue_number}(?!\d)|/issues/{issue_number}(?!\d))",
+            re.IGNORECASE,
+        )
+        closed_prs: list[dict[str, Any]] = []
+        for item in data.get("items", []):
+            text = f"{item.get('title', '')}\n{item.get('body', '')}"
+            if exact_pat.search(text):
+                closed_prs.append(
+                    {
+                        "number": int(item.get("number") or 0),
+                        "title": item.get("title") or "",
+                        "html_url": item.get("html_url") or "",
+                    }
+                )
+        return closed_prs
 
     def issue_has_linked_pr(self, repo_full_name: str, issue_number: int) -> bool:
         """Check whether an open PR explicitly references #issue_number."""
@@ -422,8 +546,12 @@ class GitHubClient:
         return [entry["name"] for entry in data if isinstance(entry, dict) and "name" in entry]
 
     def get_repo_health(self, repo_full_name: str) -> RepoHealthMetrics:
-        """Fetch maintainer responsiveness, external PR acceptance rate, and backlog signals."""
+        """Fetch maintainer responsiveness, bot-filtered external PR rate, and TTL-cached metrics (`C04`-`C11`)."""
         clean = validate_repo_full_name(repo_full_name)
+        now_ts = time.time()
+        cached = self._health_cache.get(clean)
+        if cached and self._health_cache_ttl_sec > 0 and (now_ts - cached[0]) < self._health_cache_ttl_sec:
+            return cached[1]
         owner, name = clean.split("/", 1)
         merged_nodes: list[dict[str, Any]] = []
         open_prs_count = 0
@@ -438,6 +566,8 @@ class GitHubClient:
                 mergedPrs: pullRequests(states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
                   nodes {
                     authorAssociation
+                    author { login __typename }
+                    createdAt
                     mergedAt
                     commits(last: 1) {
                       nodes {
@@ -487,10 +617,16 @@ class GitHubClient:
                 )
                 open_prs_count = len(open_items) if isinstance(open_items, list) else 0
                 for pr in closed_items if isinstance(closed_items, list) else []:
+                    user_obj = pr.get("user") or {}
                     if pr.get("merged_at"):
                         merged_nodes.append(
                             {
                                 "authorAssociation": pr.get("author_association") or "NONE",
+                                "author": {
+                                    "login": user_obj.get("login") or "",
+                                    "__typename": user_obj.get("type") or "",
+                                },
+                                "createdAt": pr.get("created_at"),
                                 "mergedAt": pr.get("merged_at"),
                             }
                         )
@@ -500,20 +636,37 @@ class GitHubClient:
                 pass
 
         external_assocs = {"FIRST_TIME_CONTRIBUTOR", "CONTRIBUTOR", "NONE"}
-        recent_merged = len(merged_nodes)
+        non_bot_nodes = [
+            n
+            for n in merged_nodes
+            if not _is_bot_actor(
+                str(((n.get("author") or {}).get("login")) or ""),
+                str(((n.get("author") or {}).get("__typename")) or ""),
+            )
+        ]
+        recent_merged = len(non_bot_nodes)
         external_merged = sum(
-            1 for n in merged_nodes if str(n.get("authorAssociation") or "").upper() in external_assocs
+            1 for n in non_bot_nodes if str(n.get("authorAssociation") or "").upper() in external_assocs
         )
 
         days_since_merge: int | None = None
+        merge_hours: list[float] = []
         has_cla = False
         now = datetime.now(UTC)
-        for n in merged_nodes:
+        for n in non_bot_nodes:
             merged_at = n.get("mergedAt")
+            created_at = n.get("createdAt")
             if merged_at and days_since_merge is None:
                 try:
                     dt = datetime.fromisoformat(str(merged_at))
                     days_since_merge = max(0, (now - dt.astimezone(UTC)).days)
+                except ValueError:
+                    pass
+            if created_at and merged_at:
+                try:
+                    c_dt = datetime.fromisoformat(str(created_at))
+                    m_dt = datetime.fromisoformat(str(merged_at))
+                    merge_hours.append(max(0.0, (m_dt - c_dt).total_seconds() / 3600.0))
                 except ValueError:
                     pass
             commit_nodes = ((n.get("commits") or {}).get("nodes") or [])
@@ -524,6 +677,11 @@ class GitHubClient:
                     if "cla" in chk_name or "easycla" in chk_name:
                         has_cla = True
 
+        median_merge_h = None
+        if merge_hours:
+            merge_hours.sort()
+            median_merge_h = round(merge_hours[len(merge_hours) // 2], 1)
+
         health = RepoHealthMetrics(
             recent_merged_prs=recent_merged,
             external_merged_prs=external_merged,
@@ -532,10 +690,13 @@ class GitHubClient:
             closed_unmerged_prs=closed_unmerged_prs,
             days_since_last_merge=days_since_merge,
             has_cla_gate=has_cla,
+            median_merge_hours=median_merge_h,
+            ttl_sec=self._health_cache_ttl_sec,
         )
         score, signals = compute_receptivity_score(health)
         health.receptivity_score = score
         health.signals = signals
+        self._health_cache[clean] = (now_ts, health)
         return health
 
     def ensure_fork(
@@ -583,6 +744,25 @@ class GitHubClient:
             time.sleep(1.0)
         return fork_data
 
+    def find_open_pull_request(
+        self,
+        upstream_repo: str,
+        *,
+        head: str,
+        base: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Look up an existing open PR matching head (and optionally base) for idempotency."""
+        clean = validate_repo_full_name(upstream_repo)
+        owner = clean.split("/", 1)[0]
+        query_head = head if ":" in head else f"{owner}:{head}"
+        params: dict[str, Any] = {"state": "open", "head": query_head, "per_page": 10}
+        if base:
+            params["base"] = base
+        items = self._request("GET", f"/repos/{clean}/pulls", params=params)
+        if isinstance(items, list) and items:
+            return items[0]
+        return None
+
     def create_pull_request(
         self,
         *,
@@ -592,6 +772,7 @@ class GitHubClient:
         head: str,
         base: str,
         draft: bool = True,
+        maintainer_can_modify: bool = True,
     ) -> dict[str, Any]:
         """Open a pull request against upstream_repo."""
         clean = validate_repo_full_name(upstream_repo)
@@ -604,6 +785,7 @@ class GitHubClient:
                 "head": head,
                 "base": base,
                 "draft": draft,
+                "maintainer_can_modify": maintainer_can_modify,
             },
         )
 
@@ -615,24 +797,26 @@ class GitHubClient:
     def get_pull_request_comments(
         self, upstream_repo: str, pr_number: int
     ) -> list[dict[str, Any]]:
-        """Fetch issue-level and review comments on a PR."""
+        """Fetch paginated issue-level and review comments on a PR with author associations (`K01`/`K03`)."""
         clean = validate_repo_full_name(upstream_repo)
-        issue_comments = self._request(
-            "GET",
+        issue_comments = self._paginate_list(
             f"/repos/{clean}/issues/{pr_number}/comments",
             params={"per_page": 50},
+            max_pages=5,
         )
-        review_comments = self._request(
-            "GET",
+        review_comments = self._paginate_list(
             f"/repos/{clean}/pulls/{pr_number}/comments",
             params={"per_page": 50},
+            max_pages=5,
         )
         combined: list[dict[str, Any]] = []
         for item in issue_comments:
             combined.append(
                 {
+                    "id": f"ic_{item.get('id', '')}",
                     "kind": "issue_comment",
                     "author": (item.get("user") or {}).get("login", "unknown"),
+                    "author_association": str(item.get("author_association") or "NONE"),
                     "body": item.get("body") or "",
                     "created_at": item.get("created_at") or "",
                 }
@@ -640,10 +824,12 @@ class GitHubClient:
         for item in review_comments:
             combined.append(
                 {
+                    "id": f"rc_{item.get('id', '')}",
                     "kind": "review_comment",
                     "path": item.get("path") or "",
                     "line": item.get("line"),
                     "author": (item.get("user") or {}).get("login", "unknown"),
+                    "author_association": str(item.get("author_association") or "NONE"),
                     "body": item.get("body") or "",
                     "created_at": item.get("created_at") or "",
                 }

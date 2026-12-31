@@ -9,6 +9,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -261,14 +262,21 @@ class LocalSandbox:
             use_shell = False
 
         try:
-            rc, combined = run_popen_with_timeout(
-                args,
-                cwd=cwd,
-                env=env,
-                timeout_sec=timeout_sec,
-                shell=use_shell,
-                on_line=on_line,
-            )
+            with tempfile.TemporaryDirectory(prefix="oss_contrib_sandbox_") as isolated_dir:
+                env["HOME"] = isolated_dir
+                env["TMPDIR"] = isolated_dir
+                env["TEMP"] = isolated_dir
+                env["TMP"] = isolated_dir
+                if os.name == "nt":
+                    env["USERPROFILE"] = isolated_dir
+                rc, combined = run_popen_with_timeout(
+                    args,
+                    cwd=cwd,
+                    env=env,
+                    timeout_sec=timeout_sec,
+                    shell=use_shell,
+                    on_line=on_line,
+                )
         except OSError as exc:
             elapsed = round(time.monotonic() - started, 3)
             return SandboxCommandResult(
@@ -331,6 +339,15 @@ class DockerSandbox:
             "run",
             "--rm",
             "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=256m",
+            "--pids-limit",
+            "128",
+            "--user",
+            "65534:65534",
             "--memory=1g",
             "--cpus=2",
             "-v",
@@ -376,13 +393,16 @@ def select_sandbox(
     *,
     stack: str = "python",
     image: str | None = None,
+    require_container: bool = False,
 ) -> LocalSandbox | DockerSandbox:
-    """Select execution sandbox; fail closed if docker mode is explicitly required but unavailable."""
+    """Select execution sandbox; fail closed if docker or container isolation is required."""
     normalized = mode.strip().lower()
     chosen_image = image or _image_for_stack(stack)
-    if normalized == "docker":
+    if normalized == "docker" or require_container:
         if not DockerSandbox.is_available():
-            raise RuntimeError("Docker sandbox mode requested, but Docker daemon is unavailable.")
+            raise RuntimeError(
+                "Docker container sandbox is required, but Docker daemon is unavailable."
+            )
         return DockerSandbox(image=chosen_image)
     if normalized == "auto" and DockerSandbox.is_available():
         return DockerSandbox(image=chosen_image)

@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import platform
+import re
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from oss_contrib.models import RepoGuidelines, VerificationCheck, VerificationReport
+from oss_contrib.ast_guard import _is_test_path
+from oss_contrib.models import (
+    EnvironmentCompatibility,
+    RepoGuidelines,
+    VerificationCheck,
+    VerificationReport,
+)
 from oss_contrib.sandbox import select_sandbox
 
 
@@ -351,3 +362,204 @@ def run_scoped_only_verification(
         sandbox_mode=sandbox_mode,
         on_progress=on_progress,
     )
+
+
+_SERVICE_NAMES = (
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "redis",
+    "mongo",
+    "mongodb",
+    "elasticsearch",
+    "rabbitmq",
+    "kafka",
+    "memcached",
+)
+
+
+def check_repo_environment_compatibility(
+    repo_dir: Path,
+    *,
+    max_repo_mb: int = 250,
+) -> EnvironmentCompatibility:
+    """Detect submodules, Git LFS, oversized repos, external CI services, GPU needs, or unsupported OS (`F05`/`F06`)."""
+    issues: list[str] = []
+    has_submodules = False
+    has_lfs = False
+    requires_gpu = False
+    external_services: list[str] = []
+    unsupported_os: str | None = None
+
+    if (repo_dir / ".gitmodules").is_file():
+        has_submodules = True
+        issues.append("Repository uses git submodules (.gitmodules), which are not initialized in isolated runs.")
+
+    gitattrs = repo_dir / ".gitattributes"
+    if gitattrs.is_file():
+        attrs_text = gitattrs.read_text(encoding="utf-8", errors="replace").lower()
+        if "filter=lfs" in attrs_text:
+            has_lfs = True
+            issues.append("Repository tracks binary assets with Git LFS (filter=lfs).")
+
+    total_bytes = 0
+    for root, dirs, files in os.walk(repo_dir):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for fname in files:
+            try:
+                total_bytes += (Path(root) / fname).stat().st_size
+            except OSError:
+                continue
+        if total_bytes > max_repo_mb * 1024 * 1024:
+            issues.append(f"Working tree exceeds max_repo_mb limit ({max_repo_mb} MB).")
+            break
+
+    wf_dir = repo_dir / ".github" / "workflows"
+    host_os = platform.system().lower()
+    runs_on_targets: list[str] = []
+    if wf_dir.is_dir():
+        for wf_file in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+            text = wf_file.read_text(encoding="utf-8", errors="replace")
+            lower = text.lower()
+            if re.search(r"^\s*services\s*:", lower, flags=re.MULTILINE):
+                for svc in _SERVICE_NAMES:
+                    if re.search(rf"^\s+{svc}\s*:", lower, flags=re.MULTILINE) and svc not in external_services:
+                        external_services.append(svc)
+            for match in re.finditer(r"^\s*runs-on\s*:\s*([^\r\n#]+)", lower, flags=re.MULTILINE):
+                runs_on_targets.append(match.group(1).strip())
+            if re.search(r"\b(nvidia|cuda-toolkit|gpu-runner)\b", lower):
+                requires_gpu = True
+
+    if external_services:
+        issues.append(f"CI workflows require external service containers: {', '.join(external_services)}.")
+
+    if runs_on_targets and host_os != "darwin" and all("macos" in target for target in runs_on_targets):
+        unsupported_os = "macos"
+        issues.append("CI workflow runs exclusively on macOS runners (incompatible with current host).")
+
+    for test_py in list(repo_dir.glob("test_*.py")) + list(repo_dir.glob("tests/**/test_*.py")):
+        try:
+            body = test_py.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "torch.cuda" in body or "cupy" in body:
+            requires_gpu = True
+            issues.append(f"Tests reference GPU/CUDA dependency ({test_py.name}).")
+            break
+
+    if requires_gpu and not any("gpu" in msg.lower() for msg in issues):
+        issues.append("CI workflow indicates GPU/CUDA runner requirement.")
+
+    return EnvironmentCompatibility(
+        compatible=len(issues) == 0,
+        issues=issues,
+        has_submodules=has_submodules,
+        has_lfs=has_lfs,
+        requires_gpu=requires_gpu,
+        requires_external_services=external_services,
+        unsupported_os=unsupported_os,
+    )
+
+
+def detect_baseline_flakiness(
+    repo_dir: Path,
+    baseline: VerificationReport,
+    *,
+    guidelines: RepoGuidelines | None = None,
+    timeout_sec: int = 180,
+    sandbox_mode: str = "local",
+    on_progress: Callable[[str, str], None] | None = None,
+) -> VerificationReport:
+    """Re-run test commands once to identify non-deterministic/flaky baseline checks (`F07`)."""
+    del guidelines
+    test_cmds = [(c.kind, c.command) for c in baseline.checks if c.kind == "test"]
+    if not test_cmds:
+        return baseline
+    rerun = _exec_commands(
+        repo_dir,
+        baseline.detected_stack,
+        test_cmds,
+        timeout_sec=timeout_sec,
+        sandbox_mode=sandbox_mode,
+        on_progress=on_progress,
+    )
+    orig_by_cmd = {c.command: c.passed for c in baseline.checks if c.kind == "test"}
+    flaky: list[str] = list(baseline.flaky_commands)
+    for chk in rerun.checks:
+        if (
+            chk.command in orig_by_cmd
+            and chk.passed != orig_by_cmd[chk.command]
+            and chk.command not in flaky
+        ):
+            flaky.append(chk.command)
+    baseline.flaky_commands = flaky
+    return baseline
+
+
+def verify_new_tests_reproduce_bug(
+    repo_dir: Path,
+    base_sha: str,
+    changed_files: list[str],
+    *,
+    timeout_sec: int = 120,
+    sandbox_mode: str = "local",
+) -> tuple[bool | None, str]:
+    """Verify modified/added Python tests FAIL on base_sha before applying the fix (`I01`)."""
+    test_files = [f.replace("\\", "/") for f in changed_files if f.endswith(".py") and _is_test_path(f)]
+    if not test_files or not base_sha:
+        return None, "No Python test file modified or added in patch."
+
+    with (
+        tempfile.TemporaryDirectory(prefix="oss_repro_wt_") as wt_root,
+        tempfile.TemporaryDirectory(prefix="oss_repro_hooks_") as empty_hooks,
+    ):
+        wt_dir = Path(wt_root) / "base_wt"
+        git_base = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={empty_hooks}",
+        ]
+        add_res = subprocess.run(
+            [*git_base, "worktree", "add", "--detach", str(wt_dir), base_sha],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add_res.returncode != 0:
+            return None, f"Unable to create base worktree for reproduction check: {add_res.stderr.strip()[:200]}"
+        try:
+            for rel in test_files:
+                src = repo_dir / rel
+                dst = wt_dir / rel
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                elif dst.is_file():
+                    dst.unlink()
+            sandbox = select_sandbox(sandbox_mode, stack=_detect_stack(wt_dir))
+            portable = sandbox.kind == "docker-isolated"
+            quoted_tests = " ".join(shlex.quote(f) if " " in f else f for f in test_files)
+            pytest_prefix = _local_pytest_command(wt_dir if (wt_dir / ".venv").exists() else repo_dir, portable=portable)
+            res = sandbox.run(f"{pytest_prefix} {quoted_tests}", cwd=wt_dir, timeout_sec=timeout_sec)
+            if res.exit_code != 0:
+                return (
+                    True,
+                    f"New/updated test(s) reproduced failure on {base_sha[:8]} before fix (exit {res.exit_code}).",
+                )
+            return (
+                False,
+                f"New/updated test(s) ALREADY PASSED on {base_sha[:8]} without the fix.",
+            )
+        finally:
+            subprocess.run(
+                [*git_base, "worktree", "remove", "--force", str(wt_dir)],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )

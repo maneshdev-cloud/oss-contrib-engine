@@ -83,6 +83,8 @@ class DiscoverFilter(BaseModel):
     exclude_repos: list[str] = Field(default_factory=list)
     explicit_repos: list[str] = Field(default_factory=list)
     explicit_issues: list[int] = Field(default_factory=list)
+    require_license: bool = True
+    avoid_beginner_issues: bool = False
 
 
 class RepoSummary(BaseModel):
@@ -99,6 +101,10 @@ class RepoSummary(BaseModel):
     license_spdx: str | None = None
     archived: bool = False
     disabled: bool = False
+    is_mirror: bool = False
+    is_template: bool = False
+    pulls_enabled: bool = True
+    pr_collaboration_restricted: bool = False
     has_issues: bool = True
     pushed_at: str = ""
     html_url: str = ""
@@ -116,6 +122,13 @@ class RepoHealthMetrics(BaseModel):
     days_since_last_merge: int | None = None
     has_cla_gate: bool = False
     receptivity_score: int = 50
+    small_sample_warning: bool = False
+    median_first_response_hours: float | None = None
+    median_merge_hours: float | None = None
+    active_reviewers_count: int = 0
+    scorecard_score: float | None = None
+    fetched_at: str = Field(default_factory=utc_now_iso)
+    ttl_sec: int = 21600
     signals: list[str] = Field(default_factory=list)
 
 
@@ -127,6 +140,7 @@ class DecisionBrief(BaseModel):
     confidence: int = 75
     reproducible_on_host: bool = True
     already_claimed: bool = False
+    is_security_sensitive: bool = False
     host_os: str = ""
     repo_health: RepoHealthMetrics | None = None
     pros: list[str] = Field(default_factory=list)
@@ -153,6 +167,8 @@ class IssueCandidate(BaseModel):
     has_linked_pr: bool = False
     score: float = 0.0
     score_reasons: list[str] = Field(default_factory=list)
+    score_breakdown: dict[str, float] = Field(default_factory=dict)
+    beginner_reserved: bool = False
     repo_health: RepoHealthMetrics | None = None
 
 
@@ -174,6 +190,8 @@ class RepoGuidelines(BaseModel):
     build_commands: list[str] = Field(default_factory=list)
     ci_commands: list[str] = Field(default_factory=list)
     pr_template: str | None = None
+    security_policy_present: bool = False
+    org_defaults_loaded: bool = False
     found_files: list[str] = Field(default_factory=list)
     raw_excerpts: dict[str, str] = Field(default_factory=dict)
 
@@ -204,6 +222,8 @@ class DiffCheckResult(BaseModel):
     insertions: int = 0
     deletions: int = 0
     violations: list[str] = Field(default_factory=list)
+    requires_human_approval: bool = False
+    high_risk_files: list[str] = Field(default_factory=list)
 
 
 class VerificationCheck(BaseModel):
@@ -223,6 +243,30 @@ class VerificationReport(BaseModel):
     passed: bool
     checks: list[VerificationCheck] = Field(default_factory=list)
     detected_stack: str = "unknown"
+    flaky_commands: list[str] = Field(default_factory=list)
+    reproduction_verified: bool | None = None
+    reproduction_note: str = ""
+
+
+class EditPlan(BaseModel):
+    """Explicit written plan produced before editing code (`H03`/`H04`)."""
+
+    root_cause: str
+    planned_files: list[str] = Field(default_factory=list)
+    test_approach: str = ""
+    source: str = "heuristic"
+
+
+class EnvironmentCompatibility(BaseModel):
+    """Checks for submodules, Git LFS, repo size, external services, GPU, and OS (`F05`/`F06`)."""
+
+    compatible: bool = True
+    issues: list[str] = Field(default_factory=list)
+    has_submodules: bool = False
+    has_lfs: bool = False
+    requires_gpu: bool = False
+    requires_external_services: list[str] = Field(default_factory=list)
+    unsupported_os: str | None = None
 
 
 class QualityCheckItem(BaseModel):
@@ -246,12 +290,20 @@ class QualityReport(BaseModel):
 
 
 class TelemetryStats(BaseModel):
-    """Measured runtime and execution telemetry for a contribution run."""
+    """Measured runtime, token/cost usage, and provenance telemetry (`H09`/`L04`)."""
 
     stage_durations_sec: dict[str, float] = Field(default_factory=dict)
     total_duration_sec: float = 0.0
     solve_attempts: int = 0
     sandbox_kind: str = "local-scrubbed"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    model_name: str = ""
+    prompt_version: str = "v2"
+    prompt_hash: str = ""
+    tool_versions: dict[str, str] = Field(default_factory=dict)
 
 
 class ContributionSummary(BaseModel):
@@ -278,19 +330,27 @@ class ContributionRun(BaseModel):
     fork_full_name: str | None = None
     branch_name: str | None = None
     workspace_path: str | None = None
+    staged_commit_sha: str | None = None
+    staged_summary_hash: str | None = None
     guidelines: RepoGuidelines | None = None
     decision: DecisionBrief | None = None
+    edit_plan: EditPlan | None = None
     repo_map_excerpt: str = ""
     diff_check: DiffCheckResult | None = None
     diff_patch: str = ""
     baseline_verification: VerificationReport | None = None
     verification: VerificationReport | None = None
     quality: QualityReport | None = None
+    review_verdict: str | None = None
+    review_notes: list[str] = Field(default_factory=list)
     telemetry: TelemetryStats = Field(default_factory=TelemetryStats)
     summary: ContributionSummary | None = None
     pr_url: str | None = None
     pr_number: int | None = None
     pr_state: str | None = None
+    processed_comment_ids: list[str] = Field(default_factory=list)
+    pending_pr_reply: str | None = None
+    follow_up_count: int = 0
     error: str | None = None
     events: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)

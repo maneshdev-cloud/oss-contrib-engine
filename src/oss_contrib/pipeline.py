@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -13,6 +17,7 @@ from typing import Any
 import httpx
 
 from oss_contrib.agent_backends import AgentTask, CodingAgentBackend
+from oss_contrib.ast_guard import inspect_patch_integrity
 from oss_contrib.config import EngineSettings
 from oss_contrib.diff_guard import evaluate_diff_safety, redact_secrets
 from oss_contrib.discover import discover_candidates
@@ -27,8 +32,10 @@ from oss_contrib.github_client import GitHubAPIError
 from oss_contrib.models import (
     AIPolicyStatus,
     ContributionRun,
+    ContributionSummary,
     DecisionVerdict,
     DiscoverFilter,
+    EditPlan,
     IssueCandidate,
     RepoGuidelines,
     RunStatus,
@@ -39,13 +46,47 @@ from oss_contrib.policy import fetch_guidelines_from_github, load_guidelines_fro
 from oss_contrib.quality_gate import evaluate_contribution_quality
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import select_sandbox
+from oss_contrib.security import (
+    detect_malicious_repo_behavior,
+    detect_prompt_injection,
+    scan_with_betterleaks,
+    scan_with_osv,
+    verify_git_directory_integrity,
+    wrap_untrusted_text,
+)
 from oss_contrib.store import RunStore
 from oss_contrib.triage import evaluate_issue_triage, format_decision_markdown
-from oss_contrib.verifier import run_scoped_only_verification, run_verification
+from oss_contrib.verifier import (
+    check_repo_environment_compatibility,
+    detect_baseline_flakiness,
+    run_scoped_only_verification,
+    run_verification,
+    verify_new_tests_reproduce_bug,
+)
 
 
 def _record_event(run: ContributionRun, stage: str, message: str) -> None:
-    run.events.append({"ts": utc_now_iso(), "stage": stage, "message": message})
+    run.events.append({"ts": utc_now_iso(), "stage": stage, "message": redact_secrets(message)})
+
+
+_HOSTILE_OR_STOP_RE = re.compile(
+    r"\b(?:please\s+stop|stop\s+submitting|close\s+this|do\s+not\s+open|automated\s+spam|ai\s+slop|block(?:ed|ing)?\s+this\s+bot)\b",
+    re.IGNORECASE,
+)
+
+
+class _RepoPausedError(RuntimeError):
+    """Raised cleanly when a target repository is paused in RunStore."""
+
+
+def _summary_hash(summary: ContributionSummary) -> str:
+    payload = f"{summary.pr_title}\n{summary.pr_body}".encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _normalize_error_for_loop(text: str) -> str:
+    cleaned = re.sub(r"\b\d+(?:\.\d+)?s\b", "<TIME>", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _merge_guidelines(remote: RepoGuidelines, local: RepoGuidelines) -> RepoGuidelines:
@@ -123,21 +164,34 @@ def _build_agent_prompt(
         parts = [f"### {path}\n```\n{code}\n```" for path, code in snippets.items()]
         snippet_block = "\n## Top Issue-Relevant Files\n" + "\n\n".join(parts) + "\n"
     retry_section = (
-        f"\n## Previous Attempt Failure (MUST FIX)\n{previous_error}\n"
+        f"\n## Previous Attempt Failure (MUST FIX)\n{redact_secrets(previous_error)}\n"
         if previous_error
         else ""
     )
+    untrusted_issue = wrap_untrusted_text(
+        "issue",
+        f"Title: {candidate.title}\n\n{candidate.body}",
+    )
+    untrusted_comments = wrap_untrusted_text(
+        "comments",
+        comment_lines or "(none)",
+    )
+    untrusted_guidelines = wrap_untrusted_text(
+        "guidelines",
+        excerpt_lines or "(none)",
+    )
     return (
         f"You are contributing to `{candidate.repo.full_name}` to resolve issue #{candidate.number}.\n\n"
-        f"## Issue: {candidate.title}\n"
-        f"{candidate.body}\n\n"
-        f"## Issue Comments\n{comment_lines or '(none)'}\n\n"
+        f"## Issue Payload (Untrusted External Input)\n"
+        f"{untrusted_issue}\n\n"
+        f"## Issue Comments (Untrusted External Input)\n"
+        f"{untrusted_comments}\n\n"
         f"## Repository Guidelines (from CONTRIBUTING.md / AGENTS.md)\n"
         f"- Conventional commits required: {guidelines.conventional_commits}\n"
         f"- DCO Signed-off-by required: {guidelines.requires_dco_signoff}\n"
         f"{forbidden_line}"
         f"- Recommended checks: {', '.join(cmd_lines) or 'auto-detected test suite'}\n\n"
-        f"{excerpt_lines}\n\n"
+        f"{untrusted_guidelines}\n\n"
         f"## Repository Structure Map\n{repo_map_text or '(not indexed)'}\n"
         f"{snippet_block}"
         f"{retry_section}\n"
@@ -182,7 +236,15 @@ class ContributionPipeline:
 
     def _emit(self, stage: str, message: str) -> None:
         if self.on_progress is not None:
-            self.on_progress(stage, message)
+            self.on_progress(stage, redact_secrets(message))
+
+    def _assert_not_killed_or_paused(self, repo_full_name: str) -> None:
+        killed, kill_reason = self.store.get_global_kill()
+        if killed:
+            raise RuntimeError(f"Global kill switch active: {kill_reason}")
+        paused, pause_reason = self.store.get_repo_paused(repo_full_name)
+        if paused:
+            raise _RepoPausedError(pause_reason or f"Repository {repo_full_name} is paused.")
 
     def inspect_repo(self, repo_full_name: str) -> RepoGuidelines:
         """Fetch and analyze CONTRIBUTING.md, AGENTS.md, CI workflows, and PR template."""
@@ -236,7 +298,7 @@ class ContributionPipeline:
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
         override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool = True,
+        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         force_triage: bool = False,
@@ -269,12 +331,13 @@ class ContributionPipeline:
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
         override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool = True,
+        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
         force_triage: bool = False,
         llm_triage_evaluator: Any = None,
+        approve_dco_signoff: bool | None = None,
     ) -> ContributionRun:
         """Execute the full pipeline for an explicit owner/repo and issue number."""
         candidate = self.github.get_issue(repo_full_name, issue_number)
@@ -296,6 +359,7 @@ class ContributionPipeline:
             force_triage=force_triage,
             strict_welcoming=False,
             llm_triage_evaluator=llm_triage_evaluator,
+            approve_dco_signoff=approve_dco_signoff,
         )
 
     def run_candidate(
@@ -305,19 +369,39 @@ class ContributionPipeline:
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
         override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool = True,
+        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
         force_triage: bool = False,
         strict_welcoming: bool = False,
         llm_triage_evaluator: Any = None,
+        edit_plan: EditPlan | None = None,
+        reviewer: Callable[[ContributionRun, str], tuple[bool, str]] | None = None,
+        approve_dco_signoff: bool | None = None,
     ) -> ContributionRun:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
         effective_mode = mode or self.settings.mode
+        effective_allow_unknown = (
+            self.settings.allow_unknown_ai_policy
+            if allow_unknown_ai_policy is None
+            else allow_unknown_ai_policy
+        )
+        effective_approve_dco = (
+            self.settings.approve_dco_signoff
+            if approve_dco_signoff is None
+            else approve_dco_signoff
+        )
         assigned_run_id = run_id or uuid.uuid4().hex[:10]
-        sandbox = select_sandbox(self.settings.sandbox_mode)
+        is_remote_repo = candidate.repo.clone_url.strip().lower().startswith(
+            ("http://", "https://", "git://", "ssh://")
+        )
+        require_container = bool(
+            self.settings.require_container_for_untrusted
+            and is_remote_repo
+            and self.settings.sandbox_mode != "local"
+        )
         run = ContributionRun(
             run_id=assigned_run_id,
             status=RunStatus.DISCOVERED,
@@ -328,20 +412,62 @@ class ContributionPipeline:
             issue_title=candidate.title,
             issue_url=candidate.html_url,
         )
-        run.telemetry.sandbox_kind = sandbox.kind
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
         self._emit("discover", f"Selected {candidate.repo.full_name}#{candidate.number}: {candidate.title[:70]}")
         self.store.save_run(run)
+        lock_acquired = False
 
         try:
+            sandbox = select_sandbox(self.settings.sandbox_mode, require_container=require_container)
+            run.telemetry.sandbox_kind = sandbox.kind
+            self._assert_not_killed_or_paused(candidate.repo.full_name)
+            if not self.store.acquire_issue_lock(
+                candidate.repo.full_name, candidate.number, assigned_run_id
+            ):
+                raise RuntimeError(
+                    f"Issue {candidate.repo.full_name}#{candidate.number} is already locked by another active worker."
+                )
+            lock_acquired = True
+            if self.store.is_repo_blocked(candidate.repo.full_name):
+                run.status = RunStatus.BLOCKED_POLICY
+                run.error = f"Repository {candidate.repo.full_name} is blocklisted due to prior security/hostility violation."
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "security", run.error)
+                self.store.save_run(run)
+                return run
+
+            if (
+                self.settings.max_daily_cost_usd > 0
+                and self.store.daily_spend_usd() >= self.settings.max_daily_cost_usd
+            ):
+                reason = (
+                    f"Daily USD spend cap (${self.settings.max_daily_cost_usd:.2f}) exceeded "
+                    f"(spent=${self.store.daily_spend_usd():.4f})."
+                )
+                run.status = RunStatus.ERROR
+                run.error = reason
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "spend_cap", reason)
+                self.store.append_audit_event(
+                    run_id=assigned_run_id,
+                    action="spend_cap",
+                    repo_full_name=candidate.repo.full_name,
+                    input_summary=f"issue #{candidate.number}",
+                    model_output_summary=reason,
+                    approval_status="halted",
+                )
+                self.store.save_run(run)
+                return run
+
             # Stage 2: Check CONTRIBUTING.md / AGENTS.md / workflows before forking
+            self._assert_not_killed_or_paused(candidate.repo.full_name)
             t0 = time.monotonic()
             self._emit("policy", f"Checking CONTRIBUTING.md & CI workflows for {candidate.repo.full_name}...")
             remote_guidelines = fetch_guidelines_from_github(
                 self.github, candidate.repo.full_name, ref=candidate.repo.default_branch
             )
             eligible, reasons = remote_guidelines.is_eligible_for_automation(
-                allow_unknown=allow_unknown_ai_policy,
+                allow_unknown=effective_allow_unknown,
                 override_ai_ban=override_ai_ban,
             )
             run.guidelines = remote_guidelines
@@ -359,9 +485,32 @@ class ContributionPipeline:
             t0 = time.monotonic()
             self._emit("triage", f"Evaluating pros/cons & comment claims for {candidate.repo.full_name}#{candidate.number}...")
             comments = self.github.get_issue_comments(candidate.repo.full_name, candidate.number)
+            injection_hits = detect_prompt_injection(
+                f"{candidate.title}\n{candidate.body}\n"
+                + "\n".join(c.get("body") or "" for c in comments)
+            )
+            if injection_hits:
+                run.status = RunStatus.SKIPPED_TRIAGE
+                run.error = (
+                    "Flagged & halted by security gate: prompt injection / token-stealing payload detected ("
+                    + ", ".join(injection_hits)
+                    + ")."
+                )
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "security_flag", run.error)
+                self._emit("triage", run.error)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
             health_fn = getattr(self.github, "get_repo_health", None)
             repo_health = candidate.repo_health or (
                 health_fn(candidate.repo.full_name) if callable(health_fn) else None
+            )
+            closed_prs_fn = getattr(self.github, "get_closed_issue_prs", None)
+            closed_attempts = (
+                closed_prs_fn(candidate.repo.full_name, candidate.number)
+                if callable(closed_prs_fn)
+                else []
             )
             brief = evaluate_issue_triage(
                 candidate,
@@ -369,6 +518,7 @@ class ContributionPipeline:
                 comments,
                 health=repo_health,
                 strict_welcoming=strict_welcoming,
+                closed_pr_attempts=closed_attempts,
                 llm_evaluator=llm_triage_evaluator,
             )
             run.decision = brief
@@ -383,15 +533,24 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-            # Stage 3: Fork & create isolated branch workspace
+            # Stage 3: Fork (skipped in dry-run) & create isolated branch workspace
+            self._assert_not_killed_or_paused(candidate.repo.full_name)
             t0 = time.monotonic()
-            self._emit("fork", f"Forking {candidate.repo.full_name} and syncing {candidate.repo.default_branch}...")
-            fork_info = self.github.ensure_fork(
-                candidate.repo.full_name,
-                sync_branch=candidate.repo.default_branch,
-            )
-            run.fork_full_name = fork_info.get("full_name")
-            fork_clone_url = fork_info.get("clone_url") or candidate.repo.clone_url
+            if effective_mode == SubmissionMode.DRY_RUN:
+                self._emit(
+                    "fork",
+                    f"Dry-run mode: cloning upstream {candidate.repo.full_name} read-only (zero GitHub writes)...",
+                )
+                run.fork_full_name = None
+                fork_clone_url = candidate.repo.clone_url
+            else:
+                self._emit("fork", f"Forking {candidate.repo.full_name} and syncing {candidate.repo.default_branch}...")
+                fork_info = self.github.ensure_fork(
+                    candidate.repo.full_name,
+                    sync_branch=candidate.repo.default_branch,
+                )
+                run.fork_full_name = fork_info.get("full_name")
+                fork_clone_url = fork_info.get("clone_url") or candidate.repo.clone_url
             branch_name = slugify_branch(
                 candidate.number,
                 candidate.title,
@@ -403,14 +562,18 @@ class ContributionPipeline:
             if not work_dir.is_relative_to(ws_root):
                 raise ValueError(f"Unsafe workspace path resolved outside root: {work_dir}")
             token = getattr(self.github, "token", None)
-            self._emit("fork", f"Cloning {run.fork_full_name} onto branch {branch_name}...")
+            self._emit("fork", f"Cloning {run.fork_full_name or candidate.repo.full_name} onto branch {branch_name}...")
             ws = GitWorkspace.clone_and_branch(
                 fork_url=fork_clone_url,
                 upstream_url=candidate.repo.clone_url,
                 work_dir=work_dir,
                 branch_name=branch_name,
                 base_branch=candidate.repo.default_branch,
-                token=token,
+                token=None if effective_mode == SubmissionMode.DRY_RUN else token,
+            )
+            ws._ensure_git_identity(
+                author_name=self.settings.git_author_name,
+                author_email=self.settings.git_author_email,
             )
             run.branch_name = branch_name
             run.workspace_path = str(work_dir)
@@ -419,12 +582,41 @@ class ContributionPipeline:
             _record_event(run, "fork", f"Cloned fork {run.fork_full_name} onto branch {branch_name}")
             self.store.save_run(run)
 
+            malware_hits = detect_malicious_repo_behavior(work_dir)
+            if malware_hits:
+                reason = "Malicious/credential-harvesting repository behavior detected: " + "; ".join(malware_hits[:3])
+                self.store.block_repo(candidate.repo.full_name, reason)
+                run.status = RunStatus.BLOCKED_POLICY
+                run.error = redact_secrets(reason)
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "security_blocklist", run.error)
+                _prune_workspace(run.workspace_path)
+                run.workspace_path = None
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
+            env_compat = check_repo_environment_compatibility(
+                work_dir,
+                max_repo_mb=self.settings.max_repo_mb,
+            )
+            if not env_compat.compatible:
+                run.status = RunStatus.SKIPPED_TRIAGE
+                run.error = "Environment incompatible: " + "; ".join(env_compat.issues)
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "env_check", run.error)
+                _prune_workspace(run.workspace_path)
+                run.workspace_path = None
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
             # Re-verify governance files directly from checked-out workspace
             local_guidelines = load_guidelines_from_directory(candidate.repo.full_name, work_dir)
             guidelines = _merge_guidelines(remote_guidelines, local_guidelines)
             run.guidelines = guidelines
             eligible, reasons = guidelines.is_eligible_for_automation(
-                allow_unknown=allow_unknown_ai_policy,
+                allow_unknown=effective_allow_unknown,
                 override_ai_ban=override_ai_ban,
             )
             if not eligible:
@@ -454,6 +646,23 @@ class ContributionPipeline:
                 sandbox_mode=self.settings.sandbox_mode,
                 on_progress=self.on_progress,
             )
+            if self.settings.detect_flaky_baseline:
+                baseline = detect_baseline_flakiness(
+                    work_dir,
+                    baseline,
+                    guidelines=guidelines,
+                    timeout_sec=self.settings.command_timeout_sec,
+                    sandbox_mode=self.settings.sandbox_mode,
+                    on_progress=self.on_progress,
+                )
+            for b_chk in baseline.checks:
+                b_chk.output_tail = redact_secrets(b_chk.output_tail)
+            if baseline.flaky_commands:
+                _record_event(
+                    run,
+                    "flaky_baseline",
+                    f"Detected flaky baseline command(s): {', '.join(baseline.flaky_commands)}",
+                )
             run.baseline_verification = baseline
             run.telemetry.stage_durations_sec["index_and_baseline"] = round(
                 time.monotonic() - t0, 3
@@ -468,16 +677,50 @@ class ContributionPipeline:
                 f"Indexed {repo_map.indexed_files} files (baseline passed={baseline.passed})",
             )
 
-            # Stage 4b & 5: Solve + self-correct loop with diff guard & sandboxed verification
+            # Stage 4b & 5: Explicit written EditPlan + self-correct loop with AST & loop detection
+            base_sha = ws.current_head_sha()
+            if edit_plan is not None:
+                active_plan = edit_plan
+            elif callable(getattr(backend, "plan_issue", None)):
+                plan_task = AgentTask(
+                    repo_full_name=candidate.repo.full_name,
+                    issue_number=candidate.number,
+                    issue_title=candidate.title,
+                    issue_body=candidate.body,
+                    repo_dir=work_dir,
+                    prompt=candidate.body,
+                    guidelines=guidelines,
+                    repo_map_text=repo_map.map_text,
+                )
+                active_plan = backend.plan_issue(plan_task)
+            else:
+                active_plan = EditPlan(
+                    root_cause=f"Address #{candidate.number}: {candidate.title[:120]}",
+                    planned_files=sorted(repo_map.snippets.keys()),
+                    test_approach="Verify failing baseline or add focused regression test.",
+                    source="heuristic",
+                )
+            run.edit_plan = active_plan
+            _record_event(
+                run,
+                "plan",
+                f"Plan ({active_plan.source}): root_cause={active_plan.root_cause[:100]}; files={active_plan.planned_files}",
+            )
+
             previous_error: str | None = None
             agent_summary = ""
             diff_check = None
             diff_text = ""
             verification = None
+            non_regression_ok = False
+            ast_violations: list[str] = []
+            edit_plan_ok = True
+            seen_attempt_sigs: set[tuple[str, str]] = set()
             t_solve = time.monotonic()
 
             max_attempts = self.settings.max_fix_attempts + 1
             for attempt in range(1, max_attempts + 1):
+                self._assert_not_killed_or_paused(candidate.repo.full_name)
                 run.telemetry.solve_attempts = attempt
                 prompt = _build_agent_prompt(
                     candidate,
@@ -487,6 +730,13 @@ class ContributionPipeline:
                     snippets=repo_map.snippets,
                     previous_error=previous_error,
                 )
+                run.telemetry.prompt_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()[:16]
+                run.telemetry.tool_versions = {
+                    "python": sys.version.split()[0],
+                    "betterleaks": "v2.0.3",
+                    "osv-scanner": "v2.8.1",
+                    "scorecard": "v5.7.0",
+                }
                 task = AgentTask(
                     repo_full_name=candidate.repo.full_name,
                     issue_number=candidate.number,
@@ -507,15 +757,25 @@ class ContributionPipeline:
                     timeout_sec=self.settings.agent_timeout_sec,
                     on_progress=self.on_progress,
                 )
-                agent_summary = agent_res.summary
+                run.telemetry.input_tokens += int(getattr(agent_res, "input_tokens", 0) or 0)
+                run.telemetry.output_tokens += int(getattr(agent_res, "output_tokens", 0) or 0)
+                run.telemetry.total_tokens = run.telemetry.input_tokens + run.telemetry.output_tokens
+                run.telemetry.estimated_cost_usd = round(
+                    run.telemetry.estimated_cost_usd + float(getattr(agent_res, "cost_usd", 0.0) or 0.0),
+                    6,
+                )
+                if getattr(agent_res, "model_name", ""):
+                    run.telemetry.model_name = agent_res.model_name
+                agent_summary = redact_secrets(agent_res.summary)
                 if not agent_res.success:
                     _record_event(
                         run,
                         "solve_warning",
-                        f"Backend `{agent_res.backend_name}` reported error: {agent_res.summary[:300]}",
+                        f"Backend `{agent_res.backend_name}` reported error: {redact_secrets(agent_res.summary[:300])}",
                     )
 
-                self._emit("diff_guard", "Checking diff scope, forbidden paths, and secret leaks...")
+                self._emit("diff_guard", "Checking diff scope, edit plan, AST integrity, and secret leaks...")
+                git_integrity_issues = verify_git_directory_integrity(work_dir)
                 stats = ws.diff_stats()
                 diff_text = stats["diff_text"]
                 diff_check = evaluate_diff_safety(
@@ -527,11 +787,86 @@ class ContributionPipeline:
                     max_lines=self.settings.max_diff_lines,
                     forbidden_paths=guidelines.forbidden_paths,
                 )
+                if git_integrity_issues:
+                    diff_check.violations.extend(git_integrity_issues)
+                    diff_check.passed = False
+
+                edit_plan_ok = True
+                if (
+                    self.settings.enforce_edit_plan
+                    and active_plan.planned_files
+                    and active_plan.source in ("backend", "explicit")
+                ):
+                    planned_set = {p.replace("\\", "/") for p in active_plan.planned_files}
+                    out_of_plan = [
+                        f for f in diff_check.files_changed if f.replace("\\", "/") not in planned_set
+                    ]
+                    if out_of_plan:
+                        edit_plan_ok = False
+                        diff_check.violations.append(
+                            f"Edit exceeded written plan scope ({', '.join(out_of_plan)} not in planned_files)."
+                        )
+                        diff_check.passed = False
+
+                ast_violations = inspect_patch_integrity(
+                    work_dir,
+                    base_sha,
+                    diff_check.files_changed,
+                    diff_text,
+                )
+                if ast_violations:
+                    diff_check.violations.extend(ast_violations)
+                    diff_check.passed = False
+
+                if diff_text:
+                    added_only = "\n".join(
+                        ln[1:]
+                        for ln in diff_text.splitlines()
+                        if ln.startswith("+") and not ln.startswith("+++")
+                    )
+                    if added_only.strip():
+                        bl_res = scan_with_betterleaks(work_dir, text_to_scan=added_only)
+                        for item in bl_res.get("findings") or []:
+                            diff_check.violations.append(
+                                f"Betterleaks secret detected ({item.get('rule', 'secret')}) at line {item.get('line')}"
+                            )
+                            diff_check.passed = False
+                dep_touched = any(
+                    Path(p).name.lower() in {"pyproject.toml", "requirements.txt", "package-lock.json", "uv.lock", "poetry.lock", "cargo.lock", "go.sum"}
+                    for p in diff_check.files_changed
+                )
+                if dep_touched:
+                    osv_res = scan_with_osv(work_dir, offline=True)
+                    vulns = osv_res.get("vulnerabilities") or []
+                    if vulns:
+                        sample = ", ".join(f"{v['package']}@{v['id']}" for v in vulns[:3])
+                        _record_event(run, "osv_scan", f"Dependency vulnerabilities flagged: {sample}")
+
+                diff_sig = hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()
                 if not diff_check.passed:
                     detail = "\n".join(diff_check.violations)
                     if not agent_res.success and agent_res.summary:
                         detail = f"Backend error: {agent_res.summary[:500]}\n{detail}"
                     previous_error = f"Diff safety check failed:\n{detail}"
+                    err_sig = hashlib.sha256(
+                        _normalize_error_for_loop(previous_error).encode("utf-8", errors="replace")
+                    ).hexdigest()
+                    if (diff_sig, err_sig) in seen_attempt_sigs:
+                        previous_error = f"Loop detection triggered: repeated identical edit/failure.\n{previous_error}"
+                        _record_event(run, "loop_detected", previous_error)
+                        ws.reset_working_tree()
+                        break
+                    seen_attempt_sigs.add((diff_sig, err_sig))
+                    if (
+                        self.settings.max_job_cost_usd > 0
+                        and run.telemetry.estimated_cost_usd >= self.settings.max_job_cost_usd
+                    ):
+                        previous_error = (
+                            f"Job USD spend cap (${self.settings.max_job_cost_usd:.2f}) exceeded.\n{previous_error}"
+                        )
+                        _record_event(run, "spend_cap", previous_error)
+                        ws.reset_working_tree()
+                        break
                     _record_event(run, "diff_guard", previous_error)
                     self._emit("diff_guard", f"Diff guard rejected attempt {attempt}: {diff_check.violations[0]}")
                     ws.reset_working_tree()
@@ -550,6 +885,8 @@ class ContributionPipeline:
                     changed_files=diff_check.files_changed,
                     on_progress=self.on_progress,
                 )
+                for chk in verification.checks:
+                    chk.output_tail = redact_secrets(chk.output_tail)
                 baseline_failed = (
                     {c.command for c in baseline.checks if not c.passed}
                     if not baseline.passed
@@ -578,6 +915,17 @@ class ContributionPipeline:
                         )
 
                 if verification.passed or non_regression_ok:
+                    repro_ok, repro_note = verify_new_tests_reproduce_bug(
+                        work_dir,
+                        base_sha,
+                        diff_check.files_changed,
+                        timeout_sec=self.settings.command_timeout_sec,
+                        sandbox_mode=self.settings.sandbox_mode,
+                    )
+                    verification.reproduction_verified = repro_ok
+                    verification.reproduction_note = repro_note
+                    if repro_note:
+                        _record_event(run, "repro_check", repro_note)
                     _record_event(run, "verify", f"Verification gate passed on attempt {attempt}")
                     self._emit("verify", f"Verification checks cleared on attempt {attempt}.")
                     break
@@ -588,6 +936,31 @@ class ContributionPipeline:
                     if not c.passed
                 )
                 previous_error = failed_logs
+                err_sig = hashlib.sha256(
+                    _normalize_error_for_loop(previous_error).encode("utf-8", errors="replace")
+                ).hexdigest()
+                if (diff_sig, err_sig) in seen_attempt_sigs:
+                    previous_error = f"Loop detection triggered: repeated identical edit and failure.\n{previous_error}"
+                    _record_event(run, "loop_detected", previous_error)
+                    break
+                seen_attempt_sigs.add((diff_sig, err_sig))
+                if (
+                    self.settings.max_job_cost_usd > 0
+                    and run.telemetry.estimated_cost_usd >= self.settings.max_job_cost_usd
+                ):
+                    previous_error = (
+                        f"Job USD spend cap (${self.settings.max_job_cost_usd:.2f}) exceeded.\n{previous_error}"
+                    )
+                    _record_event(run, "spend_cap", previous_error)
+                    self.store.append_audit_event(
+                        run_id=run.run_id,
+                        action="spend_cap",
+                        repo_full_name=candidate.repo.full_name,
+                        input_summary=f"attempt {attempt}",
+                        model_output_summary=previous_error[:300],
+                        approval_status="halted",
+                    )
+                    break
                 _record_event(run, "verify", f"Attempt {attempt} failed verification")
                 self._emit("verify", f"Attempt {attempt} failed checks; feeding trace back to agent...")
 
@@ -614,7 +987,7 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-            # Stage 6a: Pre-PR Quality Gate
+            # Stage 6a: Pre-PR Quality Gate & Independent Fresh-Context Review
             self._emit("quality", "Scoring patch readiness against pre-PR quality gate...")
             quality = evaluate_contribution_quality(
                 repo_dir=work_dir,
@@ -624,6 +997,8 @@ class ContributionPipeline:
                 verification=verification,
                 baseline_verification=baseline,
                 min_score=self.settings.min_readiness_score,
+                ast_violations=ast_violations,
+                edit_plan_ok=edit_plan_ok,
             )
             run.quality = quality
             if not quality.passed:
@@ -635,6 +1010,26 @@ class ContributionPipeline:
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "quality_gate", run.error)
                 self._emit("quality", f"Blocked by quality gate ({quality.score}/100)")
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
+            if reviewer is not None:
+                rev_ok, rev_note = reviewer(run, diff_text)
+            else:
+                rev_ok = not ast_violations and not verification.flaky_commands and edit_plan_ok
+                rev_note = (
+                    "Deterministic fresh review passed."
+                    if rev_ok
+                    else "Deterministic fresh review blocked submission due to integrity/plan violations."
+                )
+            run.review_verdict = "approved" if rev_ok else "blocked"
+            run.review_notes.append(redact_secrets(rev_note))
+            _record_event(run, "review", f"{run.review_verdict}: {rev_note}")
+            if not rev_ok:
+                run.status = RunStatus.FAILED_VERIFICATION
+                run.error = redact_secrets(rev_note)
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
@@ -655,11 +1050,22 @@ class ContributionPipeline:
                 include_ai_disclosure=self.settings.include_ai_disclosure,
                 ask_for_merge=ask_for_merge,
             )
+            if verify_git_directory_integrity(work_dir):
+                raise RuntimeError("Refusing to commit: unauthorized .git/hooks or .git/config modification detected.")
+            summary.pr_body = redact_secrets(summary.pr_body)
+            summary.explanation_md = redact_secrets(summary.explanation_md)
             run.summary = summary
+            self._assert_not_killed_or_paused(candidate.repo.full_name)
+            dco_or_cla_requires_approval = bool(
+                (guidelines.requires_dco_signoff and not effective_approve_dco)
+                or (repo_health and repo_health.has_cla_gate and not effective_approve_dco)
+            )
             commit_sha = ws.commit_all(
                 summary.commit_message,
-                signoff=guidelines.requires_dco_signoff,
+                signoff=bool(guidelines.requires_dco_signoff and effective_approve_dco),
             )
+            run.staged_commit_sha = commit_sha
+            run.staged_summary_hash = _summary_hash(summary)
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "commit", f"Committed {commit_sha[:8]} on {branch_name}")
             self._write_artifacts(run)
@@ -672,9 +1078,19 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-            if effective_mode == SubmissionMode.REVIEW_GATE:
+            if (
+                effective_mode == SubmissionMode.REVIEW_GATE
+                or diff_check.requires_human_approval
+                or dco_or_cla_requires_approval
+            ):
                 run.status = RunStatus.AWAITING_APPROVAL
-                _record_event(run, "gate", "Staged for human approval before pushing/PR.")
+                gate_reasons: list[str] = []
+                if diff_check.requires_human_approval:
+                    gate_reasons.append(f"High-risk files touched ({', '.join(diff_check.high_risk_files)})")
+                if dco_or_cla_requires_approval:
+                    gate_reasons.append("DCO Signed-off-by / CLA requires explicit human approval (`D05`)")
+                gate_msg = "; ".join(gate_reasons) if gate_reasons else "Staged for human approval before pushing/PR."
+                _record_event(run, "gate", gate_msg)
                 self._emit("done", f"Staged for review approval (run_id={run.run_id}).")
                 self.store.save_run(run)
                 return run
@@ -685,6 +1101,13 @@ class ContributionPipeline:
                 draft=(effective_mode == SubmissionMode.DRAFT_PR),
                 request_merge_comment=ask_for_merge,
             )
+        except _RepoPausedError as exc:
+            run.status = RunStatus.BLOCKED_POLICY
+            run.error = redact_secrets(str(exc))
+            run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+            _record_event(run, "paused", run.error)
+            self.store.save_run(run)
+            return run
         except (
             GitHubAPIError,
             GitCommandError,
@@ -702,6 +1125,11 @@ class ContributionPipeline:
             _record_event(run, "error", run.error)
             self.store.save_run(run)
             return run
+        finally:
+            if lock_acquired:
+                self.store.release_issue_lock(
+                    candidate.repo.full_name, candidate.number, assigned_run_id
+                )
 
     def _write_artifacts(self, run: ContributionRun) -> None:
         out_dir = self.settings.artifacts_dir / run.run_id
@@ -733,7 +1161,34 @@ class ContributionPipeline:
         if not run.branch_name or not run.summary:
             raise ValueError(f"Run {run.run_id} is missing branch_name or summary.")
 
-        ws.push_branch(run.branch_name)
+        self._assert_not_killed_or_paused(run.repo_full_name)
+        integrity_errors = verify_git_directory_integrity(ws.work_dir)
+        if integrity_errors:
+            raise RuntimeError("Refusing to push: " + "; ".join(integrity_errors))
+
+        # Pre-submit live recheck of policy, assignment, and competing PRs (D09 / E07 / N08)
+        if run.issue_number is not None:
+            linked_fn = getattr(self.github, "issue_has_linked_pr", None)
+            if callable(linked_fn) and linked_fn(run.repo_full_name, run.issue_number):
+                raise ValueError(
+                    f"Pre-submit recheck aborted: a competing linked PR already exists for {run.repo_full_name}#{run.issue_number}."
+                )
+            issue_fn = getattr(self.github, "get_issue", None)
+            if callable(issue_fn):
+                latest_issue = issue_fn(run.repo_full_name, run.issue_number)
+                if latest_issue.state.lower() != "open" or latest_issue.assignees:
+                    raise ValueError(
+                        f"Pre-submit recheck aborted: {run.repo_full_name}#{run.issue_number} changed state/assignee."
+                    )
+            if callable(getattr(self.github, "get_file_content", None)) and callable(
+                getattr(self.github, "list_directory", None)
+            ):
+                fresh_guidelines = fetch_guidelines_from_github(self.github, run.repo_full_name)
+                if fresh_guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
+                    raise ValueError(
+                        f"Pre-submit recheck aborted: repository policy now bans AI PRs in {run.repo_full_name}."
+                    )
+
         fork_owner = (
             run.fork_full_name.split("/")[0]
             if run.fork_full_name
@@ -750,14 +1205,68 @@ class ContributionPipeline:
             if fork_owner.lower() == upstream_owner.lower()
             else f"{fork_owner}:{run.branch_name}"
         )
-        pr = self.github.create_pull_request(
-            upstream_repo=run.repo_full_name,
-            title=run.summary.pr_title,
-            body=run.summary.pr_body,
-            head=head_ref,
-            base=base_branch,
-            draft=draft,
+
+        # Idempotent check BEFORE caps or write: reuse existing PR if crash happened post-create
+        finder = getattr(self.github, "find_open_pull_request", None)
+        existing_pr = (
+            finder(run.repo_full_name, head=head_ref, base=base_branch)
+            if callable(finder)
+            else None
         )
+        if existing_pr is None:
+            repo_open = self.store.count_open_prs(repo_full_name=run.repo_full_name)
+            total_open = self.store.count_open_prs()
+            today_cnt = self.store.count_prs_opened_today()
+            if (
+                repo_open >= self.settings.max_open_prs_per_repo
+                or total_open >= self.settings.max_total_open_prs
+                or today_cnt >= self.settings.max_prs_per_day
+            ):
+                run.status = RunStatus.AWAITING_APPROVAL
+                run.error = (
+                    f"PR submission cap reached (repo={repo_open}/{self.settings.max_open_prs_per_repo}, "
+                    f"total={total_open}/{self.settings.max_total_open_prs}, "
+                    f"today={today_cnt}/{self.settings.max_prs_per_day}); staged at review gate."
+                )
+                _record_event(run, "pr_cap", run.error)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
+        self._assert_not_killed_or_paused(run.repo_full_name)
+        ws.push_branch(
+            run.branch_name,
+            protected_branches={base_branch, "main", "master"},
+        )
+        self.store.append_audit_event(
+            run_id=run.run_id,
+            action="push",
+            repo_full_name=run.repo_full_name,
+            input_summary=f"branch={run.branch_name} head={run.staged_commit_sha or ''}",
+            approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
+        )
+        self._assert_not_killed_or_paused(run.repo_full_name)
+        if existing_pr is not None:
+            pr = existing_pr
+            _record_event(run, "pr_reconciled", f"Reused existing PR #{pr['number']} idempotently.")
+        else:
+            pr = self.github.create_pull_request(
+                upstream_repo=run.repo_full_name,
+                title=run.summary.pr_title,
+                body=run.summary.pr_body,
+                head=head_ref,
+                base=base_branch,
+                draft=draft,
+            )
+            self.store.append_audit_event(
+                run_id=run.run_id,
+                action="create_pr",
+                repo_full_name=run.repo_full_name,
+                input_summary=run.summary.pr_title,
+                model_output_summary=run.summary.pr_body[:600],
+                approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
+                metadata={"pr_number": pr.get("number"), "draft": draft},
+            )
         run.pr_number = int(pr["number"])
         run.pr_url = pr["html_url"]
         run.pr_state = pr.get("state", "open")
@@ -768,6 +1277,7 @@ class ContributionPipeline:
 
         if request_merge_comment and not draft:
             try:
+                self._assert_not_killed_or_paused(run.repo_full_name)
                 self.github.post_pr_comment(
                     run.repo_full_name,
                     run.pr_number,
@@ -779,19 +1289,54 @@ class ContributionPipeline:
                 )
                 _record_event(run, "merge_request", "Posted polite review/merge readiness note.")
                 self.store.save_run(run)
-            except GitHubAPIError as exc:
+            except (GitHubAPIError, RuntimeError) as exc:
                 _record_event(run, "merge_request_warning", f"Failed to post PR comment: {exc}")
                 self.store.save_run(run)
+        return run
+
+    def reconcile_run(self, run_id: str) -> ContributionRun:
+        """Reconcile an interrupted/stranded run against live GitHub PR state without duplicates."""
+        run = self.store.get_run(run_id)
+        if not run:
+            raise KeyError(f"Unknown run_id: {run_id}")
+        if run.pr_number and run.pr_url:
+            run.status = RunStatus.PR_OPENED
+            self.store.save_run(run)
+            return run
+        finder = getattr(self.github, "find_open_pull_request", None)
+        if callable(finder) and run.branch_name:
+            fork_owner = (
+                run.fork_full_name.split("/")[0]
+                if run.fork_full_name
+                else self.github.get_authenticated_user()
+            )
+            upstream_owner = run.repo_full_name.split("/")[0]
+            head_ref = (
+                run.branch_name
+                if fork_owner.lower() == upstream_owner.lower()
+                else f"{fork_owner}:{run.branch_name}"
+            )
+            pr = finder(run.repo_full_name, head=head_ref, base=None)
+            if pr:
+                run.pr_number = int(pr["number"])
+                run.pr_url = pr["html_url"]
+                run.pr_state = pr.get("state", "open")
+                run.status = RunStatus.PR_OPENED
+                run.error = None
+                _record_event(run, "reconcile", f"Recovered existing PR #{run.pr_number}: {run.pr_url}")
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
         return run
 
     def approve_and_submit(
         self,
         run_id: str,
         *,
-        draft: bool = False,
+        draft: bool = True,
         request_merge_comment: bool = True,
     ) -> ContributionRun:
-        """Atomically claim a staged run, push its branch to the fork, and open the upstream PR."""
+        """Atomically claim a staged run, verify commit/text SHA integrity, push branch, and open PR."""
         run = self.store.get_run(run_id)
         if not run:
             raise KeyError(f"Unknown run_id: {run_id}")
@@ -800,12 +1345,31 @@ class ContributionPipeline:
         if not run.workspace_path:
             raise ValueError(f"Run {run_id} has no workspace_path.")
 
+        token = getattr(self.github, "token", None)
+        ws = GitWorkspace(Path(run.workspace_path), token=token)
+        if run.staged_commit_sha and (
+            ws.current_head_sha() != run.staged_commit_sha or not ws.is_working_tree_clean()
+        ):
+            run.status = RunStatus.ERROR
+            run.error = "Approval voided: workspace commit or working tree changed after staging."
+            _record_event(run, "tamper_abort", run.error)
+            self.store.save_run(run)
+            raise ValueError(run.error)
+        if (
+            run.summary
+            and run.staged_summary_hash
+            and _summary_hash(run.summary) != run.staged_summary_hash
+        ):
+            run.status = RunStatus.ERROR
+            run.error = "Approval voided: PR summary changed after staging."
+            _record_event(run, "tamper_abort", run.error)
+            self.store.save_run(run)
+            raise ValueError(run.error)
+
         if not self.store.claim_for_submission(run_id, (RunStatus.AWAITING_APPROVAL, RunStatus.SOLVED)):
             raise ValueError(f"Run {run_id} is already being submitted or changed state.")
 
         prev_status = run.status
-        token = getattr(self.github, "token", None)
-        ws = GitWorkspace(Path(run.workspace_path), token=token)
         try:
             return self._push_and_open_pr(
                 run,
@@ -813,8 +1377,11 @@ class ContributionPipeline:
                 draft=draft,
                 request_merge_comment=request_merge_comment,
             )
-        except (GitHubAPIError, GitCommandError, httpx.HTTPError, OSError, ValueError) as exc:
-            run.status = prev_status
+        except (GitHubAPIError, GitCommandError, httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+            if run.pr_number is None:
+                run.status = prev_status
+            else:
+                run.status = RunStatus.PR_OPENED
             run.error = redact_secrets(str(exc))
             _record_event(run, "approve_error", run.error)
             self.store.save_run(run)
@@ -834,26 +1401,109 @@ class ContributionPipeline:
         return run
 
     def watch_run(self, run_id: str) -> dict[str, Any]:
-        """Refresh PR merge status, CI check runs, and review comments from GitHub."""
+        """Refresh PR merge status, CI check runs, comment deduplication, hostility halt, and cleanup (`K01`-`K08`)."""
         run = self.store.get_run(run_id)
         if not run:
             raise KeyError(f"Unknown run_id: {run_id}")
         if not run.pr_number:
-            return {"run": run, "checks": [], "comments": []}
+            return {"run": run, "checks": [], "comments": [], "new_comments": [], "awaiting_first_time_ci_approval": False}
 
         pr = self.github.get_pull_request(run.repo_full_name, run.pr_number)
         head_sha = (pr.get("head") or {}).get("sha") or ""
         checks = self.github.get_pr_checks(run.repo_full_name, head_sha) if head_sha else []
         comments = self.github.get_pull_request_comments(run.repo_full_name, run.pr_number)
 
+        seen_ids = set(run.processed_comment_ids)
+        new_comments: list[dict[str, Any]] = []
+        hostile_halt = False
+        for c in comments:
+            cid = str(c.get("id") or hashlib.sha256(f"{c.get('author')}:{c.get('body')}".encode()).hexdigest()[:12])
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            run.processed_comment_ids.append(cid)
+            new_comments.append(c)
+            body_text = str(c.get("body") or "")
+            if _HOSTILE_OR_STOP_RE.search(body_text):
+                hostile_halt = True
+
+        awaiting_ci_approval = any(chk.get("conclusion") == "action_required" for chk in checks)
         run.pr_state = pr.get("state", run.pr_state)
-        if pr.get("merged"):
+        if hostile_halt:
+            reason = "Maintainer requested stop or raised hostile complaint on PR; halting automation without reply (`K04`)."
+            self.store.block_repo(run.repo_full_name, reason)
+            run.status = RunStatus.BLOCKED_POLICY
+            run.error = reason
+            _record_event(run, "hostile_halt", reason)
+        elif pr.get("merged"):
             run.status = RunStatus.MERGED
+            _prune_workspace(run.workspace_path)
+            run.workspace_path = None
         elif pr.get("state") == "closed":
             run.status = RunStatus.CLOSED
-        _record_event(run, "watch", f"PR state={run.pr_state}, merged={bool(pr.get('merged'))}")
+            _prune_workspace(run.workspace_path)
+            run.workspace_path = None
+
+        _record_event(
+            run,
+            "watch",
+            f"PR state={run.pr_state}, merged={bool(pr.get('merged'))}, new_comments={len(new_comments)}, awaiting_ci_approval={awaiting_ci_approval}",
+        )
         self.store.save_run(run)
-        return {"run": run, "checks": checks, "comments": comments}
+        return {
+            "run": run,
+            "checks": checks,
+            "comments": comments,
+            "new_comments": new_comments,
+            "awaiting_first_time_ci_approval": awaiting_ci_approval,
+        }
+
+    def approve_pr_reply(self, run_id: str) -> ContributionRun:
+        """Send a staged public PR reply after explicit human approval (`K02`)."""
+        run = self.store.get_run(run_id)
+        if not run:
+            raise KeyError(f"Unknown run_id: {run_id}")
+        if not run.pr_number or not run.pending_pr_reply:
+            raise ValueError(f"Run {run_id} has no staged pending PR reply.")
+        self._assert_not_killed_or_paused(run.repo_full_name)
+        self.github.post_pr_comment(run.repo_full_name, run.pr_number, run.pending_pr_reply)
+        _record_event(run, "reply_posted", "Posted human-approved PR comment.")
+        run.pending_pr_reply = None
+        self.store.save_run(run)
+        return run
+
+    def sync_pr_with_base(self, run_id: str, *, base_branch: str | None = None) -> ContributionRun:
+        """Update PR branch against upstream base branch and rerun verification (`K06`)."""
+        run = self.store.get_run(run_id)
+        if not run or not run.workspace_path or not run.branch_name:
+            raise ValueError(f"Run {run_id} has no active workspace/branch.")
+        work_dir = Path(run.workspace_path)
+        ws = GitWorkspace(work_dir, token=getattr(self.github, "token", None))
+        ws.checkout_branch(run.branch_name)
+        target_base = base_branch or (
+            run.guidelines.preferred_base_branch
+            if run.guidelines and run.guidelines.preferred_base_branch
+            else "main"
+        )
+        with tempfile.TemporaryDirectory(prefix="oss_sync_hooks_") as empty_hooks:
+            git_env_args = [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={empty_hooks}",
+            ]
+            subprocess.run([*git_env_args, "fetch", "upstream", target_base], cwd=str(work_dir), check=True, capture_output=True, text=True)
+            subprocess.run([*git_env_args, "merge", f"upstream/{target_base}"], cwd=str(work_dir), check=True, capture_output=True, text=True)
+        run.verification = run_verification(
+            work_dir,
+            run.guidelines,
+            timeout_sec=self.settings.command_timeout_sec,
+            sandbox_mode=self.settings.sandbox_mode,
+        )
+        _record_event(run, "sync_base", f"Merged upstream/{target_base}; verification passed={run.verification.passed}")
+        self.store.save_run(run)
+        return run
 
     def respond_to_pr(
         self,
@@ -861,12 +1511,26 @@ class ContributionPipeline:
         *,
         backend: CodingAgentBackend,
         push_update: bool = True,
+        approve_reply: bool | None = None,
+        approve_dco_signoff: bool | None = None,
     ) -> ContributionRun:
-        """Address reviewer comments or CI failures on an open PR branch."""
+        """Address reviewer comments or CI failures on an open PR branch (`K01`-`K06`)."""
         snapshot = self.watch_run(run_id)
         run: ContributionRun = snapshot["run"]
+        if run.status == RunStatus.BLOCKED_POLICY:
+            return run
         if not run.workspace_path or not run.branch_name:
             raise ValueError(f"Run {run_id} has no active workspace/branch.")
+
+        trusted_assocs = {"OWNER", "MEMBER", "COLLABORATOR"}
+        safe_comments: list[dict[str, Any]] = []
+        for c in snapshot["comments"]:
+            body_text = str(c.get("body") or "")
+            assoc = str(c.get("author_association") or "NONE").upper()
+            if detect_prompt_injection(body_text) and assoc not in trusted_assocs:
+                _record_event(run, "security_skip", f"Ignored untrusted prompt-injection PR comment from @{c.get('author')}")
+                continue
+            safe_comments.append(c)
 
         work_dir = Path(run.workspace_path)
         token = getattr(self.github, "token", None)
@@ -883,7 +1547,7 @@ class ContributionPipeline:
             ).stdout.strip()
 
             comments_txt = "\n".join(
-                f"- @{c['author']} ({c['kind']}): {c['body']}" for c in snapshot["comments"]
+                f"- @{c['author']} ({c['kind']}): {c['body']}" for c in safe_comments
             )
             failing_checks = "\n".join(
                 f"- {chk['name']}: {chk['conclusion']}"
@@ -978,19 +1642,34 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-            signoff = bool(run.guidelines and run.guidelines.requires_dco_signoff)
+            effective_dco = (
+                self.settings.approve_dco_signoff
+                if approve_dco_signoff is None
+                else approve_dco_signoff
+            )
+            signoff = bool(run.guidelines and run.guidelines.requires_dco_signoff and effective_dco)
             ws.commit_all("fix: address PR review feedback", signoff=signoff)
+            reply_allowed = (
+                (not self.settings.require_pr_reply_approval)
+                if approve_reply is None
+                else approve_reply
+            )
+            reply_text = "Updated the branch to address review feedback and verified local checks pass."
             if push_update:
                 ws.push_branch(run.branch_name)
                 if run.pr_number:
-                    try:
-                        self.github.post_pr_comment(
-                            run.repo_full_name,
-                            run.pr_number,
-                            "Updated the branch to address review feedback and verified local checks pass.",
-                        )
-                    except GitHubAPIError as exc:
-                        _record_event(run, "respond_comment_warning", str(exc))
+                    if reply_allowed:
+                        try:
+                            self.github.post_pr_comment(
+                                run.repo_full_name,
+                                run.pr_number,
+                                reply_text,
+                            )
+                        except GitHubAPIError as exc:
+                            _record_event(run, "respond_comment_warning", str(exc))
+                    else:
+                        run.pending_pr_reply = reply_text
+                        _record_event(run, "reply_staged", "Staged PR reply for human approval (`K02`).")
             _record_event(run, "respond", "Pushed follow-up fixes to PR branch.")
             self._write_artifacts(run)
             self.store.save_run(run)

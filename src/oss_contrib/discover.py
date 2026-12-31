@@ -59,71 +59,98 @@ def score_issue_candidate(
     *,
     health: RepoHealthMetrics | None = None,
 ) -> tuple[float, list[str]]:
-    """Score an open issue on actionability, clarity, host feasibility, and maintainer receptivity."""
+    """Score an open issue with explicit explainable component weights (`C09`/`C10`/`E08`)."""
     score = 0.0
     reasons: list[str] = []
+    breakdown: dict[str, float] = {}
     lower_labels = {lbl.lower() for lbl in issue.labels}
     body = issue.body or ""
     body_lower = body.lower()
 
+    beginner_labels = {"good first issue", "first-timers-only", "up-for-grabs", "beginner"}
+    is_beginner = bool(lower_labels & beginner_labels)
+    issue.beginner_reserved = is_beginner
+
+    label_pts = 0.0
     if "good first issue" in lower_labels:
-        score += 30.0
-        reasons.append("Labeled good first issue")
+        label_pts += 25.0
+        reasons.append("Labeled good first issue (beginner-friendly — verify not human-learner reserved)")
     if "help wanted" in lower_labels:
-        score += 20.0
+        label_pts += 20.0
         reasons.append("Labeled help wanted")
     if "bug" in lower_labels or "documentation" in lower_labels:
-        score += 10.0
+        label_pts += 12.0
         reasons.append("Clear bug/docs scope")
+    if label_pts:
+        breakdown["labels"] = label_pts
+        score += label_pts
 
+    ctx_pts = 0.0
     if "```" in body or "traceback" in body_lower or "steps to reproduce" in body_lower:
-        score += 25.0
+        ctx_pts = 25.0
         reasons.append("Includes reproduction steps or code/error context")
     elif len(body.strip()) >= 80:
-        score += 10.0
+        ctx_pts = 10.0
         reasons.append("Has descriptive issue body")
     elif len(body.strip()) < 25:
-        score -= 20.0
+        ctx_pts = -20.0
         reasons.append("Issue description is very short")
+    if ctx_pts:
+        breakdown["context"] = ctx_pts
+        score += ctx_pts
 
     if issue.repo.license_spdx and issue.repo.license_spdx != "NOASSERTION":
+        breakdown["license"] = 10.0
         score += 10.0
         reasons.append(f"OSI/SPDX license present ({issue.repo.license_spdx})")
 
     if issue.comments_count <= 3:
+        breakdown["comment_volume"] = 5.0
         score += 5.0
     elif issue.comments_count > 12:
+        breakdown["comment_volume"] = -10.0
         score -= 10.0
         reasons.append("High comment churn may indicate ambiguity")
 
     os_mismatch = detect_host_incompatibility(f"{issue.title}\n{body}")
     if os_mismatch:
+        breakdown["host_os"] = -50.0
         score -= 50.0
         reasons.append(os_mismatch)
 
     if _TRIVIAL_NOISE_RE.search(issue.title) and "bug" not in lower_labels:
+        breakdown["noise"] = -45.0
         score -= 45.0
         reasons.append("Trivial typo/cosmetic churn (low engineering impact)")
 
     has_repro = any(tok in body_lower for tok in ("```", "traceback", "steps to reproduce", ".py", ".ts", "assert "))
     if _VAGUE_WISHLIST_RE.search(f"{issue.title}\n{body}") and not has_repro:
+        breakdown["vague_scope"] = -40.0
         score -= 40.0
         reasons.append("Vague optimization/cleanup request lacking concrete scope")
 
     if health is not None:
+        health_pts = 0.0
         if health.external_merged_prs > 0:
-            bonus = round(min(25.0, health.external_merge_ratio * 25.0 + 5.0), 1)
-            score += bonus
+            # Laplace smoothing prevents 1-of-1 small samples from outscoring proven external pipelines
+            smoothed = (health.external_merged_prs + 1.0) / (health.recent_merged_prs + 4.0)
+            health_pts = round(min(25.0, smoothed * 25.0 + 3.0), 1)
             reasons.append(
                 f"Active external merges ({health.external_merged_prs}/{health.recent_merged_prs} PRs)"
             )
         elif health.recent_merged_prs >= 8:
-            score -= 35.0
+            health_pts = -35.0
             reasons.append("Closed-shop: 0 external PRs merged recently")
         if health.open_prs_count > 200:
-            score -= 15.0
+            health_pts -= 15.0
             reasons.append(f"High open PR backlog ({health.open_prs_count})")
+        if health.small_sample_warning:
+            reasons.append("Small PR sample size flagged in score calculation")
+        if health_pts:
+            breakdown["repo_health"] = round(health_pts, 2)
+            score += health_pts
 
+    issue.score_breakdown = breakdown
     return round(score, 2), reasons
 
 
@@ -161,7 +188,17 @@ def discover_candidates(
     target_pool_size = max(flt.limit * 2, 3)
 
     for idx, repo in enumerate(repos, start=1):
-        if repo.archived or repo.disabled or not repo.has_issues:
+        if (
+            repo.archived
+            or repo.disabled
+            or repo.is_mirror
+            or repo.is_template
+            or not repo.has_issues
+            or not repo.pulls_enabled
+            or repo.pr_collaboration_restricted
+        ):
+            continue
+        if flt.require_license and not flt.explicit_repos and not repo.license_spdx:
             continue
         if repo.full_name.lower() in excluded:
             continue
@@ -214,6 +251,11 @@ def discover_candidates(
 
         for issue in pre_filtered:
             if linked_map.get(issue.number, False):
+                continue
+            lower_lbls = {lbl.lower() for lbl in issue.labels}
+            if flt.avoid_beginner_issues and not flt.explicit_issues and (
+                lower_lbls & {"good first issue", "first-timers-only", "up-for-grabs"}
+            ):
                 continue
 
             score, reasons = score_issue_candidate(issue, health=health)

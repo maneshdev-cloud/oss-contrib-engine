@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from oss_contrib.models import SubmissionMode
+
+_ALLOWED_SANDBOX_MODES = {"auto", "local", "docker"}
 
 
 class EngineSettings(BaseSettings):
@@ -27,21 +29,48 @@ class EngineSettings(BaseSettings):
     llm_model: str | None = None
     dashboard_token: SecretStr | None = None
 
-    mode: SubmissionMode = SubmissionMode.REVIEW_GATE
+    mode: SubmissionMode = SubmissionMode.DRY_RUN
     workspace_dir: Path = Path("./workspaces")
     artifacts_dir: Path = Path("./artifacts")
     db_path: Path = Path("./.oss-contrib.db")
 
-    max_diff_files: int = 12
-    max_diff_lines: int = 600
-    max_fix_attempts: int = 2
-    max_agent_tool_turns: int = 10
-    command_timeout_sec: int = 300
-    agent_timeout_sec: int = 300
-    min_readiness_score: int = 55
+    max_diff_files: int = Field(default=12, ge=1, le=100)
+    max_diff_lines: int = Field(default=600, ge=1, le=10000)
+    max_fix_attempts: int = Field(default=2, ge=0, le=10)
+    max_agent_tool_turns: int = Field(default=10, ge=1, le=50)
+    command_timeout_sec: int = Field(default=300, ge=5, le=3600)
+    agent_timeout_sec: int = Field(default=300, ge=5, le=3600)
+    min_readiness_score: int = Field(default=55, ge=0, le=100)
     sandbox_mode: str = "auto"  # auto | local | docker
-    github_retries: int = 3
+    require_container_for_untrusted: bool = True
+    enforce_edit_plan: bool = True
+    detect_flaky_baseline: bool = True
+    max_repo_mb: int = Field(default=250, ge=1, le=5000)
+    allow_unknown_ai_policy: bool = False
+    approve_dco_signoff: bool = False
+    require_pr_reply_approval: bool = True
+    repo_health_cache_ttl_sec: int = Field(default=21600, ge=0, le=604800)
+    github_retries: int = Field(default=3, ge=0, le=10)
     include_ai_disclosure: bool = True
+
+    max_open_prs_per_repo: int = Field(default=1, ge=1, le=20)
+    max_total_open_prs: int = Field(default=1, ge=1, le=100)
+    max_prs_per_day: int = Field(default=1, ge=1, le=100)
+    max_job_cost_usd: float = Field(default=1.0, ge=0.0, le=100.0)
+    max_daily_cost_usd: float = Field(default=10.0, ge=0.0, le=1000.0)
+    retention_days: int = Field(default=90, ge=1, le=3650)
+    git_author_name: str = "oss-contrib-bot"
+    git_author_email: str = "oss-contrib-bot@users.noreply.github.com"
+
+    @field_validator("sandbox_mode")
+    @classmethod
+    def _validate_sandbox_mode(cls, val: str) -> str:
+        norm = val.strip().lower()
+        if norm not in _ALLOWED_SANDBOX_MODES:
+            raise ValueError(
+                f"Invalid sandbox_mode {val!r}; expected one of {sorted(_ALLOWED_SANDBOX_MODES)}"
+            )
+        return norm
 
     def get_github_token(self) -> str | None:
         return self.github_token.get_secret_value() if self.github_token else None

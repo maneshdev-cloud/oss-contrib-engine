@@ -23,6 +23,7 @@ from oss_contrib.models import (
     DiscoverFilter,
     RunStatus,
     SubmissionMode,
+    utc_now_iso,
 )
 from oss_contrib.pipeline import ContributionPipeline
 from oss_contrib.store import RunStore
@@ -86,8 +87,8 @@ _DASHBOARD_HTML = """<!doctype html>
         <input id="issue" type="number" placeholder="Issue #" style="width: 100px;" />
         <input id="language" value="python" placeholder="Language" style="width: 110px;" />
         <select id="mode">
-          <option value="review-gate" selected>review-gate (safe stage)</option>
-          <option value="dry-run">dry-run (local only)</option>
+          <option value="dry-run" selected>dry-run (safe default, zero writes)</option>
+          <option value="review-gate">review-gate (stage for approval)</option>
           <option value="draft-pr">draft-pr</option>
           <option value="ready-pr">ready-pr</option>
         </select>
@@ -367,7 +368,7 @@ class RejectRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
-    draft: bool = False
+    draft: bool = True
     request_merge_comment: bool = True
 
 
@@ -383,10 +384,21 @@ class RunRequest(BaseModel):
     issue_number: int | None = None
     language: str = "python"
     labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
-    mode: SubmissionMode = SubmissionMode.REVIEW_GATE
+    mode: SubmissionMode = SubmissionMode.DRY_RUN
     backend: str = "auto"
     limit: int = 1
     async_run: bool = False
+
+
+class KillSwitchRequest(BaseModel):
+    enabled: bool = True
+    reason: str = "Dashboard kill switch"
+
+
+class PauseRepoRequest(BaseModel):
+    repo_full_name: str
+    paused: bool = True
+    reason: str = "Paused in dashboard"
 
 
 def create_dashboard_app(
@@ -464,9 +476,32 @@ def create_dashboard_app(
             "backends": detect_available_backends(cfg),
         }
 
+    @app.post("/api/control/kill-switch")
+    def set_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
+        run_store.set_global_kill(req.enabled, reason=req.reason)
+        active, reason = run_store.get_global_kill()
+        return {"global_kill": active, "reason": reason}
+
+    @app.post("/api/control/pause")
+    def pause_repo(req: PauseRepoRequest) -> dict[str, Any]:
+        run_store.set_repo_paused(req.repo_full_name, req.paused, reason=req.reason)
+        paused, reason = run_store.get_repo_paused(req.repo_full_name)
+        return {"repo": req.repo_full_name, "paused": paused, "reason": reason}
+
     @app.get("/api/metrics")
     def metrics() -> dict[str, Any]:
         return run_store.metrics_summary()
+
+    @app.get("/api/audit")
+    def audit_log(run_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+        return {"events": run_store.list_audit_events(run_id=run_id, limit=min(max(1, limit), 500))}
+
+    @app.post("/api/backup")
+    def create_backup() -> dict[str, str]:
+        ts_name = utc_now_iso().replace(":", "").replace("-", "")
+        dest = (settings.db_path.parent / "backups" / f"oss_contrib_{ts_name}.sqlite").resolve()
+        run_store.backup_database(dest)
+        return {"backup_path": str(dest)}
 
     @app.get("/api/runs")
     def list_runs() -> dict[str, Any]:

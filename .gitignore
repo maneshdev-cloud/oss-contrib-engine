@@ -9,6 +9,9 @@ build/
 .env
 workspaces/
 artifacts/
+.tools/
+.bench_tmp/
+backups/
 *.db
 *.sqlite
 *.sqlite3
