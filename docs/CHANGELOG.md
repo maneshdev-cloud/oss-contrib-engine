@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-01 — Steps 1–2: Separate replay solver timeout from wall-clock cap, print stage breakdown, add parallel replay & anti-leakage fast test
+- **What changed:**
+  - Updated `run_replay_benchmark` (`src/oss_contrib/eval_bench.py`) so `max_job_wall_sec = max(per_instance_timeout_sec * 3, 900)`, `agent_timeout_sec` matches `per_instance_timeout_sec`, `max_workers` supports up to 2 parallel replay workers with locked mirror prep, and `failure_category` maps unresolved runs into the 9-category failure taxonomy.
+  - Added `_format_stage_durations` and updated `oss-contrib replay` (`src/oss_contrib/cli.py`) with `--workers` and a `Stage Times` column (`clone`, `base`, `plan`, `solve`, `ver`, `grade`).
+  - Added `tests/test_replay_fast.py` (`fast` marker) verifying solver/wall-clock timeout separation, stage breakdown rendering, and absence of gold patch, hidden `test_patch`, tags, or packed refs in the solver workspace.
+- **Why:**
+  - Prevent `max_job_wall_sec` from aborting multi-stage replay before `solve` begins, surface per-stage bottleneck timings, and prove zero benchmark leakage.
+- **How tested:**
+  - Observed TDD RED on `tests/test_replay_fast.py`, then ran `ruff check src tests` and default fast `pytest` (`-m fast`).
+
 ## 2027-01-01 — Phase 0.1 (harness & fast/slow test split): `swebench` CLI, `replay` harness, `plumbing-tests` rename, `benchmarks/validated/`, and pytest markers
 - **What changed:**
   - Wired `load_swebench_instances` and `run_swebench_subset` into `oss-contrib swebench --subset N --backend auto` (`src/oss_contrib/swebench_runner.py`, `src/oss_contrib/cli.py`), adding multi-language (`python`, `javascript`, `go`) Docker grading and headline metrics (`resolve_rate`, `false_confidence_rate`, `median_time_sec`, `median_cost_usd`).

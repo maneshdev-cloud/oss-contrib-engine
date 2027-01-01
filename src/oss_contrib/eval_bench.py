@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -100,7 +102,58 @@ class ReplayInstanceResult(BaseModel):
     cost_is_estimated: bool = True
     grading_mode: str = "docker_pytest"
     run_status: str = ""
+    failure_category: str = ""
     failure_reason: str = ""
+
+
+def _format_stage_durations(stages: dict[str, float]) -> str:
+    """Format per-stage wall times cleanly for CLI Replay Summary output."""
+    ordered = [
+        ("clone", "clone"),
+        ("baseline", "base"),
+        ("plan", "plan"),
+        ("solve", "solve"),
+        ("verify", "ver"),
+        ("hidden_grade", "grade"),
+    ]
+    parts = [f"{label}={stages[key]:.1f}s" for key, label in ordered if key in stages]
+    return " ".join(parts) if parts else "-"
+
+
+def _classify_replay_failure(
+    run_status: RunStatus,
+    fail_reason: str,
+    *,
+    patch_applied: bool,
+    resolved: bool,
+) -> str:
+    """Map an unresolved replay outcome onto the fixed 9-category failure taxonomy."""
+    if resolved:
+        return ""
+    low = (fail_reason or "").lower()
+    if run_status == RunStatus.BLOCKED_POLICY or "policy" in low:
+        return "policy"
+    if "claim" in low or "assignee" in low:
+        return "claimed"
+    if run_status == RunStatus.SKIPPED_TRIAGE or "reproduc" in low:
+        return "cannot_reproduce"
+    if "wall-clock" in low or "timed out" in low or "timeout" in low:
+        return "timeout"
+    if (
+        run_status == RunStatus.PAUSED_CREDITS
+        or "spend cap" in low
+        or "max calls" in low
+        or "budget" in low
+        or "quota" in low
+    ):
+        return "budget"
+    if "reviewer" in low or "quality" in low:
+        return "review_reject"
+    if any(tok in low for tok in ("missing_dependency", "prepare_failed", "clone", "docker", "flaky")):
+        return "flaky_env"
+    if not patch_applied or "no_patch" in low or "localization" in low:
+        return "localization_miss"
+    return "wrong_fix"
 
 
 class ReplaySuiteReport(BaseModel):
@@ -515,6 +568,7 @@ def run_replay_benchmark(
     max_bench_cost_usd: float = 5.0,
     per_instance_timeout_sec: int = 240,
     max_attempts: int = 2,
+    max_workers: int = 1,
     sandbox_mode: str = "docker",
     require_container: bool = True,
     on_progress: Callable[[str, str], None] | None = None,
@@ -529,33 +583,28 @@ def run_replay_benchmark(
     res_dir = (results_dir or _default_replay_results_dir()).resolve()
     res_dir.mkdir(parents=True, exist_ok=True)
 
-    results: list[ReplayInstanceResult] = []
-    evaluated = 0
-    resolved_cnt = 0
-    patch_applied_cnt = 0
-    engine_ready_cnt = 0
-    false_conf_cnt = 0
-    total_cost = 0.0
-    total_in = 0
-    total_out = 0
-    total_cached = 0
+    pool_workers = max(1, min(2, int(max_workers)))
+    mirror_lock = threading.Lock()
+    state_lock = threading.Lock()
+    results_by_idx: dict[int, ReplayInstanceResult] = {}
+    running_cost = 0.0
 
-    for idx, spec in enumerate(instances, start=1):
+    def _run_one(idx: int, spec: ReplayInstanceSpec) -> ReplayInstanceResult:
+        nonlocal running_cost
         if on_progress is not None:
             on_progress("replay", f"[{idx}/{len(instances)}] Replaying {spec.instance_id}...")
 
-        if max_bench_cost_usd > 0 and total_cost >= max_bench_cost_usd:
-            results.append(
-                ReplayInstanceResult(
-                    instance_id=spec.instance_id,
-                    repo=spec.repo,
-                    language=spec.language,
-                    failure_reason="spend_cap_exceeded",
-                )
+        with state_lock:
+            over_budget = max_bench_cost_usd > 0 and running_cost >= max_bench_cost_usd
+        if over_budget:
+            return ReplayInstanceResult(
+                instance_id=spec.instance_id,
+                repo=spec.repo,
+                language=spec.language,
+                failure_category="budget",
+                failure_reason="spend_cap_exceeded",
             )
-            continue
 
-        evaluated += 1
         t0 = time.monotonic()
         inst_root = root / "instances" / spec.instance_id
         if inst_root.exists():
@@ -565,12 +614,13 @@ def run_replay_benchmark(
         clone_src = spec.repo_clone_url or f"https://github.com/{spec.repo}.git"
 
         try:
-            prepare_leakfree_swebench_workspace(
-                source_clone_url=clone_src,
-                base_commit=spec.base_commit,
-                target_dir=seed_dir,
-                mirror_cache_dir=mirror_dir,
-            )
+            with mirror_lock:
+                prepare_leakfree_swebench_workspace(
+                    source_clone_url=clone_src,
+                    base_commit=spec.base_commit,
+                    target_dir=seed_dir,
+                    mirror_cache_dir=mirror_dir,
+                )
             leaks = verify_workspace_leakfree(
                 seed_dir,
                 gold_patch=spec.gold_patch,
@@ -587,16 +637,15 @@ def run_replay_benchmark(
             ).stdout.strip()
             _git(inst_root, "clone", "--bare", str(seed_dir), str(bare_dir))
         except (subprocess.SubprocessError, OSError, RuntimeError) as exc:
-            results.append(
-                ReplayInstanceResult(
-                    instance_id=spec.instance_id,
-                    repo=spec.repo,
-                    language=spec.language,
-                    wall_time_sec=round(time.monotonic() - t0, 3),
-                    failure_reason=f"prepare_failed: {exc}",
-                )
+            reason = f"prepare_failed: {exc}"
+            return ReplayInstanceResult(
+                instance_id=spec.instance_id,
+                repo=spec.repo,
+                language=spec.language,
+                wall_time_sec=round(time.monotonic() - t0, 3),
+                failure_category="flaky_env",
+                failure_reason=reason,
             )
-            continue
 
         owner, _, name = spec.repo.partition("/")
         repo = RepoSummary(
@@ -623,8 +672,9 @@ def run_replay_benchmark(
             require_container_for_untrusted=require_container,
             detect_flaky_baseline=False,
             max_fix_attempts=max_attempts,
-            max_job_wall_sec=per_instance_timeout_sec,
-            command_timeout_sec=min(per_instance_timeout_sec, 120),
+            agent_timeout_sec=max(30, min(per_instance_timeout_sec, 3600)),
+            max_job_wall_sec=max(per_instance_timeout_sec * 3, 900),
+            command_timeout_sec=min(per_instance_timeout_sec, 180),
         )
         pipe = ContributionPipeline(github=gh, settings=cfg, store=RunStore(cfg.db_path))
         extra_cmds = [("test", spec.test_command)] if spec.test_command else None
@@ -645,10 +695,8 @@ def run_replay_benchmark(
         out_tok = int(run.telemetry.output_tokens or 0)
         cached_tok = int(run.telemetry.cache_read_tokens or 0)
         est_cost = float(run.telemetry.estimated_cost_usd or 0.0)
-        total_in += in_tok
-        total_out += out_tok
-        total_cached += cached_tok
-        total_cost = round(total_cost + est_cost, 6)
+        with state_lock:
+            running_cost = round(running_cost + est_cost, 6)
 
         patch_applied = False
         resolved = False
@@ -673,9 +721,6 @@ def run_replay_benchmark(
             )
             if ap.returncode == 0:
                 patch_applied = True
-                patch_applied_cnt += 1
-                if engine_ready:
-                    engine_ready_cnt += 1
                 t_g0 = time.monotonic()
                 ok, gmode, gerr = _grade_instance_locally(
                     grade_ws,
@@ -697,40 +742,59 @@ def run_replay_benchmark(
                     fail_reason = gerr or fail_reason or "hidden_tests_failed"
             else:
                 fail_reason = "patch_apply_failed"
-                if engine_ready:
-                    engine_ready_cnt += 1
         else:
             if not fail_reason:
                 fail_reason = f"no_patch_{run.status.value}"
 
         is_false_conf = bool(engine_ready and not resolved)
-        if is_false_conf:
-            false_conf_cnt += 1
-        if resolved:
-            resolved_cnt += 1
-
-        results.append(
-            ReplayInstanceResult(
-                instance_id=spec.instance_id,
-                repo=spec.repo,
-                language=spec.language,
-                resolved=resolved,
-                patch_applied=patch_applied,
-                engine_ready=engine_ready,
-                false_confidence=is_false_conf,
-                attempts=int(run.telemetry.solve_attempts or 0),
-                wall_time_sec=round(time.monotonic() - t0, 3),
-                stage_durations_sec=dict(run.telemetry.stage_durations_sec),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                cache_read_tokens=cached_tok,
-                estimated_cost_usd=est_cost,
-                cost_is_estimated=bool(run.telemetry.cost_is_estimated),
-                grading_mode=grading_mode,
-                run_status=run.status.value,
-                failure_reason="" if resolved else fail_reason,
-            )
+        category = _classify_replay_failure(
+            run.status,
+            fail_reason,
+            patch_applied=patch_applied,
+            resolved=resolved,
         )
+        return ReplayInstanceResult(
+            instance_id=spec.instance_id,
+            repo=spec.repo,
+            language=spec.language,
+            resolved=resolved,
+            patch_applied=patch_applied,
+            engine_ready=engine_ready,
+            false_confidence=is_false_conf,
+            attempts=int(run.telemetry.solve_attempts or 0),
+            wall_time_sec=round(time.monotonic() - t0, 3),
+            stage_durations_sec=dict(run.telemetry.stage_durations_sec),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=cached_tok,
+            estimated_cost_usd=est_cost,
+            cost_is_estimated=bool(run.telemetry.cost_is_estimated),
+            grading_mode=grading_mode,
+            run_status=run.status.value,
+            failure_category=category,
+            failure_reason="" if resolved else fail_reason,
+        )
+
+    if pool_workers == 1:
+        for idx, spec in enumerate(instances, start=1):
+            results_by_idx[idx] = _run_one(idx, spec)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers) as pool:
+            futs = {pool.submit(_run_one, idx, spec): idx for idx, spec in enumerate(instances, start=1)}
+            for fut in concurrent.futures.as_completed(futs):
+                idx = futs[fut]
+                results_by_idx[idx] = fut.result()
+
+    results = [results_by_idx[i] for i in sorted(results_by_idx)]
+    evaluated = sum(1 for r in results if r.failure_reason != "spend_cap_exceeded")
+    resolved_cnt = sum(1 for r in results if r.resolved)
+    patch_applied_cnt = sum(1 for r in results if r.patch_applied)
+    engine_ready_cnt = sum(1 for r in results if r.engine_ready)
+    false_conf_cnt = sum(1 for r in results if r.false_confidence)
+    total_in = sum(r.input_tokens for r in results)
+    total_out = sum(r.output_tokens for r in results)
+    total_cached = sum(r.cache_read_tokens for r in results)
+    total_cost = round(sum(r.estimated_cost_usd for r in results), 6)
 
     resolve_rate = round(resolved_cnt / max(1, evaluated), 4)
     false_conf_rate = round(false_conf_cnt / max(1, engine_ready_cnt), 4) if engine_ready_cnt else 0.0

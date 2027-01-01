@@ -28,6 +28,7 @@ from oss_contrib.agent_backends import (
 from oss_contrib.config import EngineSettings
 from oss_contrib.dashboard import AutopilotStartRequest, create_dashboard_app
 from oss_contrib.eval_bench import (
+    _format_stage_durations,
     load_replay_manifest,
     run_plumbing_tests,
     run_replay_benchmark,
@@ -717,6 +718,7 @@ def replay_command(
     max_cost_usd: Annotated[float, typer.Option("--max-cost-usd")] = 5.0,
     timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 240,
     max_attempts: Annotated[int, typer.Option("--max-attempts")] = 2,
+    workers: Annotated[int, typer.Option("--workers", min=1, max=2)] = 1,
     local_sandbox: Annotated[bool, typer.Option("--local-sandbox", help="Offline unit-test override only")] = False,
 ) -> None:
     """Replay closed merged GitHub issues up to patch stage and grade against hidden tests."""
@@ -732,6 +734,7 @@ def replay_command(
             max_bench_cost_usd=max_cost_usd,
             per_instance_timeout_sec=timeout_sec,
             max_attempts=max_attempts,
+            max_workers=workers,
             sandbox_mode="local" if local_sandbox else "docker",
             require_container=not local_sandbox,
             on_progress=progress.update,
@@ -751,6 +754,7 @@ def replay_command(
     table.add_column("Patch")
     table.add_column("Attempts")
     table.add_column("Wall Time")
+    table.add_column("Stage Times", overflow="fold", min_width=18)
     table.add_column("Est. Cost")
     table.add_column("Failure Reason")
     for r in report.results:
@@ -761,8 +765,9 @@ def replay_command(
             "yes" if r.patch_applied else "no",
             str(r.attempts),
             f"{r.wall_time_sec:.2f}s",
+            _format_stage_durations(r.stage_durations_sec),
             f"${r.estimated_cost_usd:.4f}",
-            r.failure_reason[:60] or "-",
+            (f"[{r.failure_category}] " if r.failure_category else "") + (r.failure_reason[:45] or "-"),
         )
     console.print(table)
     if report.results_path:
