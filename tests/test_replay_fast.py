@@ -608,3 +608,49 @@ def test_draft_pr_only_forces_draft_pull_request(tmp_path):
         out_run = pipe._push_and_open_pr(run_obj, ws=ws, draft=False, request_merge_comment=True)
     assert out_run.status == RunStatus.PR_OPENED
     assert captured["draft"] is True
+
+
+def test_diff_stats_fast_with_large_untracked_dir_and_autocrlf_flags(tmp_path):
+    import time
+    from unittest.mock import patch
+
+    from oss_contrib import git_ops
+    from oss_contrib.git_ops import GitWorkspace
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "test@example.com")
+    _git(repo_dir, "config", "user.name", "Test")
+    (repo_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo_dir, "add", "app.py")
+    _git(repo_dir, "commit", "-m", "init")
+
+    # Create large workspace-internal untracked directories
+    venv_dir = repo_dir / ".venv" / "Lib" / "site-packages"
+    venv_dir.mkdir(parents=True)
+    for i in range(150):
+        (venv_dir / f"mod_{i}.py").write_text("a = 1\n" * 50, encoding="utf-8")
+    nm_dir = repo_dir / "node_modules" / "pkg"
+    nm_dir.mkdir(parents=True)
+    (nm_dir / "bundle.js").write_bytes(b"0" * (2 * 1024 * 1024))
+
+    (repo_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+    ws = GitWorkspace(repo_dir)
+
+    seen_cmds = []
+    orig_popen = git_ops.subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        seen_cmds.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    t0 = time.monotonic()
+    with patch.object(git_ops.subprocess, "Popen", side_effect=_spy_popen):
+        stats = ws.diff_stats()
+    dt = time.monotonic() - t0
+
+    assert dt < 5.0
+    assert stats["files_changed"] == ["app.py"]
+    assert stats["insertions"] == 1
+    assert any("core.autocrlf=false" in " ".join(c) and "core.fsmonitor=false" in " ".join(c) for c in seen_cmds)

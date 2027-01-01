@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import shlex
@@ -102,7 +103,14 @@ def _run_git(
 ) -> str:
     empty_hooks = Path(tempfile.gettempdir()) / "oss_contrib_empty_hooks"
     empty_hooks.mkdir(parents=True, exist_ok=True)
-    safe_flags = ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={empty_hooks}"]
+    safe_flags = [
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        f"core.hooksPath={empty_hooks}",
+    ]
     verb = _infer_git_verb(args)
     if verb in ("clone", "fetch", "pull"):
         safe_flags.extend(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=35"])
@@ -116,6 +124,7 @@ def _run_git(
         emit_live("git", stage, f"git {safe_arg_text}", level="cmd")
 
     rid = current_run_id()
+    t0 = time.monotonic()
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -151,6 +160,12 @@ def _run_git(
             time.sleep(0.15)
     finally:
         GLOBAL_CANCELLATION.unregister_process(proc)
+
+    elapsed = time.monotonic() - t0
+    if elapsed > 10.0:
+        warn_msg = f"Slow git {verb or 'command'} took {elapsed:.2f}s (>10s)"
+        logging.getLogger(__name__).warning(warn_msg)
+        emit_live("git", verb or "git", warn_msg, level="warn")
 
     if cancelled:
         raise GitCommandError(f"git {verb or 'command'} cancelled by operator.")
@@ -286,8 +301,23 @@ class GitWorkspace:
 
     def _parse_porcelain_status(self) -> tuple[list[str], list[str], list[str]]:
         """Return (tracked_or_staged_paths, filtered_untracked_paths, stageable_paths)."""
+        exclude_specs = [
+            f":(exclude){p.rstrip('/')}" for p in _IGNORED_UNTRACKED_PREFIXES
+        ] + [
+            f":(exclude)**/{p.rstrip('/')}" for p in _IGNORED_UNTRACKED_PREFIXES
+        ]
         status_raw = _run_git(
-            ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+            [
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain=v1",
+                "-uall",
+                "-z",
+                "--",
+                ".",
+                *exclude_specs,
+            ],
             cwd=self.work_dir,
             strip_output=False,
         )
@@ -350,19 +380,32 @@ class GitWorkspace:
             timeout_sec=180,
         )
         committed_files = [ln.strip() for ln in committed_files_out.splitlines() if ln.strip()]
+        diff_paths = sorted(set(working_paths + committed_files))
 
-        numstat = _run_git(["diff", "--numstat", base_ref], cwd=self.work_dir, timeout_sec=180)
         insertions = 0
         deletions = 0
-        for row in numstat.splitlines():
-            parts = row.split("\t")
-            if len(parts) >= 3:
-                if parts[0].isdigit():
-                    insertions += int(parts[0])
-                if parts[1].isdigit():
-                    deletions += int(parts[1])
+        diff_parts: list[str] = []
+        if diff_paths:
+            numstat = _run_git(
+                ["diff", "--numstat", base_ref, "--", *diff_paths],
+                cwd=self.work_dir,
+                timeout_sec=180,
+            )
+            for row in numstat.splitlines():
+                parts = row.split("\t")
+                if len(parts) >= 3:
+                    if parts[0].isdigit():
+                        insertions += int(parts[0])
+                    if parts[1].isdigit():
+                        deletions += int(parts[1])
 
-        diff_parts = [_run_git(["diff", base_ref], cwd=self.work_dir, timeout_sec=180)]
+            diff_parts.append(
+                _run_git(
+                    ["diff", "--binary", base_ref, "--", *diff_paths],
+                    cwd=self.work_dir,
+                    timeout_sec=180,
+                )
+            )
         root_resolved = self.work_dir.resolve()
         for rel_path in untracked:
             file_path = self.work_dir / rel_path
