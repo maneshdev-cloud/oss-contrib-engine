@@ -62,6 +62,7 @@ class RunStatus(str, Enum):
     FORKED = "forked"
     SOLVED = "solved"
     FAILED_VERIFICATION = "failed_verification"
+    NEEDS_ENV_FIX = "needs_env_fix"
     PAUSED_CREDITS = "paused_credits"
     AWAITING_APPROVAL = "awaiting_approval"
     PR_OPENED = "pr_opened"
@@ -401,6 +402,7 @@ class ContributionRun(BaseModel):
     pending_pr_reply: str | None = None
     follow_up_count: int = 0
     error: str | None = None
+    failure_category: str = ""
     events: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

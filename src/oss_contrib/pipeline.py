@@ -370,6 +370,91 @@ def _invoke_backend(
         return backend.run(task, timeout_sec=timeout_sec)
 
 
+def _extract_best_effort_patch(work_dir: Path) -> str:
+    """Best-effort patch fallback when diff_stats fails after solve."""
+    if not work_dir.is_dir():
+        return ""
+    try:
+        st = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain=v1",
+                "-uall",
+                "-z",
+                "--",
+                ".",
+                ":(exclude).venv",
+                ":(exclude).pytest_cache",
+                ":(exclude).ruff_cache",
+                ":(exclude).mypy_cache",
+                ":(exclude)node_modules",
+                ":(exclude)__pycache__",
+                ":(exclude)**/__pycache__",
+            ],
+            cwd=str(work_dir),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        if st.returncode != 0:
+            return ""
+        changed: list[str] = []
+        untracked: list[str] = []
+        for entry in st.stdout.split("\0"):
+            if len(entry) < 4:
+                continue
+            code = entry[:2]
+            rel = entry[3:]
+            if code == "??":
+                untracked.append(rel)
+            else:
+                changed.append(rel)
+        parts: list[str] = []
+        if changed:
+            df = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "diff",
+                    "--binary",
+                    "HEAD",
+                    "--",
+                    *changed,
+                ],
+                cwd=str(work_dir),
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if df.returncode == 0 and df.stdout.strip():
+                parts.append(df.stdout.strip())
+        for rel in untracked:
+            fp = work_dir / rel
+            if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 262144:
+                txt = fp.read_text(encoding="utf-8", errors="replace")
+                added = "\n".join(f"+{ln}" for ln in txt.splitlines())
+                parts.append(f"--- /dev/null\n+++ b/{rel}\n{added}")
+        return "\n".join(parts)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 class ContributionPipeline:
     """Orchestrates discovery, policy checking, forking, solving, verification, and PRs."""
 
@@ -1726,11 +1811,24 @@ class ContributionPipeline:
         ) as exc:
             run.status = RunStatus.ERROR
             run.error = redact_secrets(str(exc))
+            low_err = run.error.lower()
+            if isinstance(exc, GitCommandError) or "timed out" in low_err:
+                run.failure_category = "flaky_env"
+            elif "budget" in low_err or "quota" in low_err:
+                run.failure_category = "budget"
+            else:
+                run.failure_category = f"error:{run.checkpoint_stage or 'unknown'}"
             run.pending_summary = f"Pending: Retry/resume ({run.error[:90]})"
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+            if not run.diff_patch and run.workspace_path:
+                run.diff_patch = _extract_best_effort_patch(Path(run.workspace_path))
             _record_event(run, "error", run.error)
             _record_milestone(run, run.checkpoint_stage or "error", "Run interrupted", run.error, outcome="failed")
             self._emit("error", run.error)
+            try:
+                self._write_artifacts(run)
+            except OSError:
+                pass
             self.store.save_run(run)
             return run
         finally:

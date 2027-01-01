@@ -654,3 +654,81 @@ def test_diff_stats_fast_with_large_untracked_dir_and_autocrlf_flags(tmp_path):
     assert stats["files_changed"] == ["app.py"]
     assert stats["insertions"] == 1
     assert any("core.autocrlf=false" in " ".join(c) and "core.fsmonitor=false" in " ".join(c) for c in seen_cmds)
+
+
+def test_artifacts_and_fallback_patch_survive_post_solve_crash(tmp_path):
+    from unittest.mock import patch
+
+    from oss_contrib.agent_backends import ScriptedMockBackend
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.git_ops import GitCommandError, GitWorkspace
+    from oss_contrib.models import IssueCandidate, RepoSummary, RunStatus, SubmissionMode
+    from oss_contrib.pipeline import ContributionPipeline
+    from oss_contrib.store import RunStore
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-b", "main")
+    _git(seed, "config", "user.email", "test@example.com")
+    _git(seed, "config", "user.name", "Test")
+    (seed / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+    _git(seed, "add", "app.py")
+    _git(seed, "commit", "-m", "init")
+
+    class _LocalGH:
+        def get_authenticated_user(self):
+            return "dev"
+
+        def get_repository(self, repo):
+            return RepoSummary(
+                full_name=repo,
+                owner="o",
+                name="r",
+                license_spdx="MIT",
+                default_branch="main",
+                clone_url=str(seed),
+            )
+
+        def list_open_pull_requests(self, repo):
+            return []
+
+    cfg = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+        sandbox_mode="local",
+        require_container_for_untrusted=False,
+    )
+    pipe = ContributionPipeline(github=_LocalGH(), settings=cfg, store=RunStore(cfg.db_path))
+    cand = IssueCandidate(
+        repo=RepoSummary(
+            full_name="o/r",
+            owner="o",
+            name="r",
+            license_spdx="MIT",
+            default_branch="main",
+            clone_url=str(seed),
+        ),
+        number=1,
+        title="Fix val",
+        body="Return 2",
+    )
+    backend = ScriptedMockBackend(
+        lambda repo_dir: ((repo_dir / "app.py").write_text("def val():\n    return 2\n", encoding="utf-8") and "ok") or "ok"
+    )
+
+    with patch.object(GitWorkspace, "diff_stats", side_effect=GitCommandError("simulated diff crash")):
+        run = pipe.run_candidate(
+            cand,
+            backend=backend,
+            mode=SubmissionMode.DRY_RUN,
+            skip_policy_and_triage=True,
+        )
+
+    assert run.status == RunStatus.ERROR
+    assert run.failure_category != ""
+    art_dir = cfg.artifacts_dir / run.run_id
+    assert (art_dir / "run.json").is_file()
+    assert (art_dir / "changes.patch").is_file()
+    patch_text = (art_dir / "changes.patch").read_text(encoding="utf-8")
+    assert "return 2" in patch_text
