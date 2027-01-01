@@ -1533,6 +1533,7 @@ class ContributionPipeline:
                     sandbox_mode=self.settings.sandbox_mode,
                     require_container=require_container,
                     changed_files=diff_check.files_changed,
+                    base_sha=base_sha,
                     on_progress=self._emit,
                 )
                 for chk in verification.checks:
@@ -1646,8 +1647,14 @@ class ContributionPipeline:
                 return run
 
             if not diff_check or not diff_check.passed or not final_verif_ok:
-                run.status = RunStatus.FAILED_VERIFICATION
-                run.error = redact_secrets(previous_error or "Verification failed.")
+                if verification and verification.env_error and (not diff_check or diff_check.passed):
+                    run.status = RunStatus.NEEDS_ENV_FIX
+                    run.failure_category = "env_error"
+                    run.error = redact_secrets(previous_error or "Verification environment error.")
+                else:
+                    run.status = RunStatus.FAILED_VERIFICATION
+                    run.failure_category = "wrong_fix"
+                    run.error = redact_secrets(previous_error or "Verification failed.")
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 self._write_artifacts(run)
                 self.store.save_run(run)

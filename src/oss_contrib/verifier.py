@@ -1,4 +1,11 @@
-"""Verification command auto-discovery, subpackage scoping, and sandboxed execution."""
+"""Verification command auto-discovery, subpackage scoping, and sandboxed execution.
+
+Gating Hierarchy (Task 1.3d):
+  Tier 1 (gating):        Tests (targeted subproject/file tests, then full suite).
+  Tier 2 (gating, lower): New lint/type violations on changed files relative to base_sha.
+  Tier 3 (advisory only): Pre-existing lint/type violations at base_sha, unavailable
+                          doc-extracted tools (`skipped_unavailable`), formatting/doc checks.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +19,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -45,16 +54,40 @@ def _detect_stack(repo_dir: Path) -> str:
     return "unknown"
 
 
+def _has_src_layout(repo_dir: Path) -> bool:
+    """Return True if repository uses a `src/<pkg>` Python layout."""
+    src_dir = repo_dir / "src"
+    if not src_dir.is_dir():
+        return False
+    return any(
+        child.is_dir() and ((child / "__init__.py").is_file() or any(child.glob("*.py")))
+        for child in src_dir.iterdir()
+    )
+
+
+def _inject_src_pythonpath(cmd: str, repo_dir: Path) -> str:
+    """Ensure `pytest` commands in `src/`-layout repos include `-o pythonpath=src`."""
+    if not _has_src_layout(repo_dir):
+        return cmd
+    lower = cmd.lower()
+    if "pytest" not in lower or "pythonpath=" in lower:
+        return cmd
+    return f"{cmd} -o pythonpath=src"
+
+
 def _local_pytest_command(repo_dir: Path, *, portable: bool = False) -> str:
     if portable:
-        return "python -m pytest -q"
-    for candidate in (
-        repo_dir / ".venv" / "Scripts" / "pytest.exe",
-        repo_dir / ".venv" / "bin" / "pytest",
-    ):
-        if candidate.is_file():
-            return f'"{candidate}" -q'
-    return f'"{sys.executable}" -m pytest -q'
+        base = "python -m pytest -q"
+    else:
+        base = f'"{sys.executable}" -m pytest -q'
+        for candidate in (
+            repo_dir / ".venv" / "Scripts" / "pytest.exe",
+            repo_dir / ".venv" / "bin" / "pytest",
+        ):
+            if candidate.is_file():
+                base = f'"{candidate}" -q'
+                break
+    return _inject_src_pythonpath(base, repo_dir)
 
 
 def find_scoped_subprojects(repo_dir: Path, changed_files: list[str]) -> list[Path]:
@@ -226,6 +259,129 @@ def _resolve_execution_command(cmd: str, repo_dir: Path, *, portable: bool) -> s
     return cmd
 
 
+_DOC_ADVISORY_TOOLS = ("black", "tox", "isort", "flake8", "pylint", "pre-commit")
+
+
+def _is_tool_unavailable(exit_code: int, output: str) -> bool:
+    low = output.lower()
+    return exit_code == 127 or any(
+        tok in low
+        for tok in (
+            "command not found",
+            "is not recognized as an internal or external command",
+            "no such file or directory",
+            "could not find",
+            "not found in path",
+        )
+    )
+
+
+def _is_environment_error(exit_code: int, output: str) -> bool:
+    low = output.lower()
+    if exit_code == 127:
+        return True
+    return any(
+        tok in low
+        for tok in (
+            "modulenotfounderror:",
+            "no module named ",
+            "importerror: cannot import name",
+            "command not found",
+            "is not recognized as an internal or external command",
+        )
+    )
+
+
+def _scope_lint_command_to_changed_files(cmd: str, repo_dir: Path, changed_files: list[str] | None) -> str | None:
+    """Rewrite generic repo-wide ruff/flake8 commands to target only changed .py files."""
+    if changed_files is None:
+        return cmd
+    py_files = [f for f in changed_files if f.endswith(".py") and (repo_dir / f).is_file()]
+    low = cmd.lower().strip()
+    if any(tok in low for tok in ("ruff check", "flake8")):
+        if not py_files:
+            return None
+        quoted = " ".join(shlex.quote(f) if " " in f else f for f in py_files[:20])
+        if "ruff check" in low:
+            prefix = cmd.split("ruff check", 1)[0]
+            return f"{prefix}ruff check {quoted}".strip()
+        prefix = cmd.split("flake8", 1)[0]
+        return f"{prefix}flake8 {quoted}".strip()
+    return cmd
+
+
+_LINT_LINE_RE = re.compile(r"^([^\s:][^:]*):(\d+):(?:\d+:)?\s*([A-Z]\w*\d+.*)$")
+_RUFF_CODE_RE = re.compile(r"^([A-Z]{1,4}\d{2,4}(?:\s+\[\*\])?\s+.+)$")
+_RUFF_LOC_RE = re.compile(r"^-->\s+([^\s:][^:]*):(\d+):(\d+)$")
+
+
+def _extract_lint_signatures(output: str) -> Counter[tuple[str, str]]:
+    """Extract normalized (file, code_and_msg) lint violation counts."""
+    counts: Counter[tuple[str, str]] = Counter()
+    pending_code: str | None = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        m = _LINT_LINE_RE.match(stripped)
+        if m:
+            fpath = m.group(1).replace("\\", "/").lstrip("./")
+            msg = m.group(3).strip()
+            counts[(fpath, msg)] += 1
+            pending_code = None
+            continue
+        m_code = _RUFF_CODE_RE.match(stripped)
+        if m_code:
+            pending_code = m_code.group(1).strip()
+            continue
+        m_loc = _RUFF_LOC_RE.match(stripped)
+        if m_loc and pending_code:
+            fpath = m_loc.group(1).replace("\\", "/").lstrip("./")
+            counts[(fpath, pending_code)] += 1
+            pending_code = None
+    return counts
+
+
+def _base_lint_signatures(
+    repo_dir: Path,
+    base_sha: str,
+    changed_files: list[str],
+    exec_cmd: str,
+    *,
+    sandbox: Any,
+    timeout_sec: int,
+) -> Counter[tuple[str, str]] | None:
+    """Run the same lint command on base_sha versions of changed .py files to filter pre-existing noise."""
+    py_files = [f for f in changed_files if f.endswith(".py")]
+    if not py_files or not (repo_dir / ".git").exists():
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="oss_base_lint_") as tmp:
+            tmp_dir = Path(tmp)
+            copied: list[str] = []
+            for rel in py_files[:20]:
+                res = subprocess.run(
+                    ["git", "-c", "core.fsmonitor=false", "show", f"{base_sha}:{rel}"],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=15,
+                )
+                if res.returncode == 0:
+                    dest = tmp_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(res.stdout, encoding="utf-8")
+                    copied.append(rel)
+            if not copied:
+                return Counter()
+            base_cmd = _scope_lint_command_to_changed_files(exec_cmd, tmp_dir, copied) or exec_cmd
+            base_res = sandbox.run(base_cmd, cwd=tmp_dir, timeout_sec=min(timeout_sec, 60))
+            return _extract_lint_signatures(base_res.output_tail)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _exec_commands(
     repo_dir: Path,
     stack: str,
@@ -234,12 +390,17 @@ def _exec_commands(
     timeout_sec: int,
     sandbox_mode: str,
     require_container: bool = False,
-    on_progress: Callable[[str, str], None] | None,
+    changed_files: list[str] | None = None,
+    base_sha: str | None = None,
+    guideline_commands: set[str] | None = None,
+    on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     sandbox = select_sandbox(sandbox_mode, stack=stack, require_container=require_container)
     portable = sandbox.kind == "docker-isolated"
     checks: list[VerificationCheck] = []
     all_passed = True
+    any_env_error = False
+    doc_cmds = guideline_commands or set()
 
     for idx, item in enumerate(commands, start=1):
         if len(item) == 3:
@@ -247,7 +408,28 @@ def _exec_commands(
         else:
             kind, cmd = item
             target_cwd = repo_dir
-        exec_cmd = _resolve_execution_command(cmd, repo_dir, portable=portable)
+
+        scoped_cmd = _scope_lint_command_to_changed_files(cmd, target_cwd, changed_files) if kind == "lint" else cmd
+        if scoped_cmd is None:
+            checks.append(
+                VerificationCheck(
+                    command=cmd,
+                    kind=kind,
+                    exit_code=0,
+                    duration_sec=0.0,
+                    passed=True,
+                    status="advisory",
+                    advisory=True,
+                    output_tail="Skipped lint: no changed Python files.",
+                )
+            )
+            continue
+
+        exec_cmd = _resolve_execution_command(scoped_cmd, repo_dir, portable=portable)
+        if kind == "test":
+            exec_cmd = _inject_src_pythonpath(exec_cmd, target_cwd)
+        is_doc_cmd = cmd in doc_cmds
+
         if on_progress is not None:
             on_progress("verify", f"Running {kind} check [{idx}/{len(commands)}] ({sandbox.kind}): {cmd}")
             if hasattr(sandbox, "build_docker_args"):
@@ -269,8 +451,61 @@ def _exec_commands(
             ),
         )
         passed = res.exit_code == 0
+        status = "passed" if passed else "failed"
+        advisory = False
+        output_tail = res.output_tail
+
+        # 1.3(b): Unavailable doc-extracted tools are advisory (skipped_unavailable)
+        if not passed and is_doc_cmd and _is_tool_unavailable(res.exit_code, output_tail):
+            passed = True
+            status = "skipped_unavailable"
+            advisory = True
+
+        # 1.3(c): Lint checks only gate on NEW violations relative to base_sha
+        if not passed and kind == "lint" and base_sha and changed_files and "ruff" in exec_cmd.lower():
+            cur_sigs = _extract_lint_signatures(output_tail)
+            base_sigs = _base_lint_signatures(
+                target_cwd,
+                base_sha,
+                changed_files,
+                exec_cmd,
+                sandbox=sandbox,
+                timeout_sec=timeout_sec,
+            )
+            if cur_sigs and base_sigs is not None:
+                new_sigs = cur_sigs - base_sigs
+                if not new_sigs:
+                    passed = True
+                    status = "advisory"
+                    advisory = True
+
+        # 1.3(e): Environment error detection + ONE automatic repair attempt on tests
+        if not passed and kind == "test" and _is_environment_error(res.exit_code, output_tail):
+            repaired = False
+            if _has_src_layout(target_cwd) and "pythonpath=" not in exec_cmd.lower():
+                retry_cmd = _inject_src_pythonpath(exec_cmd, target_cwd)
+                retry_res = sandbox.run(retry_cmd, cwd=target_cwd, timeout_sec=timeout_sec)
+                if retry_res.exit_code == 0:
+                    res = retry_res
+                    output_tail = retry_res.output_tail
+                    passed = True
+                    status = "passed"
+                    repaired = True
+            if not repaired and not portable and (target_cwd / "pyproject.toml").is_file():
+                sandbox.run(f'"{sys.executable}" -m pip install -e . --no-deps --no-build-isolation', cwd=target_cwd, timeout_sec=90)
+                retry_res = sandbox.run(exec_cmd, cwd=target_cwd, timeout_sec=timeout_sec)
+                if retry_res.exit_code == 0:
+                    res = retry_res
+                    output_tail = retry_res.output_tail
+                    passed = True
+                    status = "passed"
+                    repaired = True
+            if not repaired:
+                status = "env_error"
+                any_env_error = True
+
         if on_progress is not None:
-            badge = "PASS" if passed else f"FAIL (exit {res.exit_code})"
+            badge = "PASS" if passed else f"{status.upper()} (exit {res.exit_code})"
             on_progress("verify", f"{kind} check [{idx}/{len(commands)}] -> {badge} ({res.duration_sec:.2f}s)")
         checks.append(
             VerificationCheck(
@@ -279,7 +514,9 @@ def _exec_commands(
                 exit_code=res.exit_code,
                 duration_sec=res.duration_sec,
                 passed=passed,
-                output_tail=res.output_tail,
+                status=status,
+                advisory=advisory,
+                output_tail=output_tail,
             )
         )
         if not passed:
@@ -289,6 +526,7 @@ def _exec_commands(
         passed=all_passed,
         checks=checks,
         detected_stack=stack,
+        env_error=any_env_error,
     )
 
 
@@ -301,6 +539,7 @@ def run_verification(
     sandbox_mode: str = "local",
     require_container: bool = False,
     changed_files: list[str] | None = None,
+    base_sha: str | None = None,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """Execute detected verification commands inside an isolated sandbox."""
@@ -308,6 +547,11 @@ def run_verification(
     sandbox = select_sandbox(sandbox_mode, stack=stack, require_container=require_container)
     portable = sandbox.kind == "docker-isolated"
     stack, commands = detect_verification_commands(repo_dir, guidelines, portable=portable)
+    guideline_cmds: set[str] = set()
+    if guidelines is not None:
+        guideline_cmds.update(guidelines.lint_commands)
+        guideline_cmds.update(guidelines.test_commands)
+        guideline_cmds.update(guidelines.build_commands)
 
     if extra_commands:
         existing = {cmd for _, cmd in commands}
@@ -323,9 +567,12 @@ def run_verification(
         timeout_sec=timeout_sec,
         sandbox_mode=sandbox_mode,
         require_container=require_container,
+        changed_files=changed_files,
+        base_sha=base_sha,
+        guideline_commands=guideline_cmds,
         on_progress=on_progress,
     )
-    if not report.passed and changed_files:
+    if not report.passed and not report.env_error and changed_files:
         # Also run targeted subproject/file checks so baseline failures elsewhere don't mask local health.
         scoped = [
             (k, c, w)
@@ -340,9 +587,12 @@ def run_verification(
                 timeout_sec=timeout_sec,
                 sandbox_mode=sandbox_mode,
                 require_container=require_container,
+                changed_files=changed_files,
+                base_sha=base_sha,
                 on_progress=on_progress,
             )
             report.checks.extend(scoped_report.checks)
+            report.env_error = report.env_error or scoped_report.env_error
             report.passed = all(chk.passed for chk in report.checks)
     return report
 

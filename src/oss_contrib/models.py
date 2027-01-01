@@ -255,6 +255,8 @@ class VerificationCheck(BaseModel):
     exit_code: int
     duration_sec: float
     passed: bool
+    status: str = ""
+    advisory: bool = False
     output_tail: str = ""
 
 
@@ -265,6 +267,7 @@ class VerificationReport(BaseModel):
     checks: list[VerificationCheck] = Field(default_factory=list)
     detected_stack: str = "unknown"
     flaky_commands: list[str] = Field(default_factory=list)
+    env_error: bool = False
     reproduction_verified: bool | None = None
     reproduction_note: str = ""
 
