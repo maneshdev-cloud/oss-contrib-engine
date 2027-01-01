@@ -430,9 +430,42 @@ def _unwrap_policy_llm_response(raw: str) -> dict[str, Any] | None:
 
 
 _AI_KEYWORD_GATE_RE = re.compile(
-    r"\b(?:ai|llms?|gpts?|copilots?|claudes?|chatgpt|generated|bots?|agents?|automated|machine-written|slop|human-only)\b",
+    r"\b(?:ai|llms?|gpts?|copilots?|claudes?|chatgpt|generated|bots?|agents?|automated|machine-written|slop|human-only|language\s+models?|chatbots?|auto-coders?|codegen|gemini|cursor|codex|autonomous|unsupervised|vibe|prompt|machine)\b",
     re.IGNORECASE,
 )
+
+SATISFIABLE_RULE_IDS: frozenset[str] = frozenset({
+    "title_prefix:[AI]",
+    "title_prefix",
+    "required_commit_trailer:ai-assisted-by",
+    "required_commit_trailer",
+    "no_bot_coauthor",
+    "no_bot_author",
+    "max_open_ai_prs:1",
+    "max_open_ai_prs",
+    "linked_issue_required",
+    "human_review_required",
+    "public_domain_license",
+    "draft_pr_only",
+    "no_comments_before_human_review",
+    "disclose_ai_in_pr",
+})
+
+UNSATISFIABLE_RULE_IDS: frozenset[str] = frozenset({
+    "no_unsupervised_agents",
+    "no_llm_generated_review_comments",
+    "operator_must_be_affected",
+    "must_fix_real_world_problem",
+    "must_explain_and_defend_personally",
+})
+
+MODELED_RULE_IDS: frozenset[str] = SATISFIABLE_RULE_IDS | UNSATISFIABLE_RULE_IDS
+
+_RULE_ID_TO_CONDITION: dict[str, str] = {
+    "title_prefix": "title_prefix:[AI]",
+    "required_commit_trailer": "required_commit_trailer:ai-assisted-by",
+    "max_open_ai_prs": "max_open_ai_prs:1",
+}
 
 
 def _is_keyword_gate_governance_file(path: str) -> bool:
@@ -441,15 +474,36 @@ def _is_keyword_gate_governance_file(path: str) -> bool:
     return not (name.startswith("README") or name in {"CLAUDE.MD", "AGENTS.MD", ".CURSORRULES"})
 
 
+def _split_headed_sections(content: str) -> list[tuple[int, int]]:
+    """Split markdown/RST text into (start, end) character spans per headed section."""
+    heading_starts = [
+        m.start()
+        for m in re.finditer(r"(?m)^(?:#{1,6}\s+\S|.+\r?\n[=-]{3,}\s*$)", content)
+    ]
+    if not heading_starts:
+        return [(0, len(content))]
+    spans: list[tuple[int, int]] = []
+    if heading_starts[0] > 0:
+        spans.append((0, heading_starts[0]))
+    for idx, start in enumerate(heading_starts):
+        end = heading_starts[idx + 1] if idx + 1 < len(heading_starts) else len(content)
+        spans.append((start, end))
+    return spans
+
+
 def _build_policy_classifier_excerpt(content: str) -> str:
-    """Keep first 1,500 chars plus +/-600-char windows around every AI keyword hit."""
+    """Keep first 1,500 chars plus whole headed sections containing AI keyword hits (no mid-section truncation)."""
     if len(content) <= 1500:
         return content
     intervals: list[tuple[int, int]] = [(0, min(len(content), 1500))]
-    for match in _AI_KEYWORD_GATE_RE.finditer(content):
-        start = max(0, match.start() - 600)
-        end = min(len(content), match.end() + 600)
-        intervals.append((start, end))
+    sections = _split_headed_sections(content)
+    if len(sections) > 1:
+        for s, e in sections:
+            if _AI_KEYWORD_GATE_RE.search(content[s:e]):
+                intervals.append((s, e))
+    else:
+        for match in _AI_KEYWORD_GATE_RE.finditer(content):
+            intervals.append((max(0, match.start() - 600), min(len(content), match.end() + 600)))
     intervals.sort()
     merged: list[list[int]] = []
     for s, e in intervals:
@@ -593,11 +647,23 @@ def build_ai_policy_classifier(
         prompt = (
             f"Classify repository `{repo_full_name}`'s policy on AI/LLM contributions strictly from these governance files.\n"
             f"{feedback_block}"
+            "Read the ENTIRE policy across all files — do NOT stop at the first match. "
+            "List EVERY rule that constrains AI, LLM, bot, or automated contributions.\n"
+            "Closed set of engine-satisfiable rule_ids: "
+            "title_prefix:[AI], required_commit_trailer:ai-assisted-by, no_bot_coauthor, no_bot_author, "
+            "max_open_ai_prs:1, linked_issue_required, human_review_required, public_domain_license, "
+            "draft_pr_only, no_comments_before_human_review, disclose_ai_in_pr.\n"
+            "Closed set of NOT-satisfiable rule_ids (set engine_can_comply=false): "
+            "no_unsupervised_agents, no_llm_generated_review_comments, operator_must_be_affected, "
+            "must_fix_real_world_problem, must_explain_and_defend_personally.\n"
+            "For any constraint not in the closed sets above, set rule_id=null.\n"
             "Valid statuses: EXPLICIT_BAN, RESTRICTED, DISCLOSURE_REQUIRED, EXPLICITLY_ALLOWED, SILENT, AMBIGUOUS.\n"
             "Return ONLY raw JSON matching:\n"
             '{"status": "EXPLICIT_BAN|RESTRICTED|DISCLOSURE_REQUIRED|EXPLICITLY_ALLOWED|SILENT|AMBIGUOUS", '
             '"evidence_quote": "EXACT verbatim substring from the files (empty only if SILENT)", '
-            '"source_file": "exact filename containing evidence_quote", "confidence": 0-100}\n\n'
+            '"source_file": "exact filename containing evidence_quote", "confidence": 0-100, '
+            '"rules": [{"quote": "EXACT verbatim substring", "rule_id": "modeled_id_or_null", '
+            '"engine_can_comply": true, "reason": "short explanation"}]}\n\n'
             f"{joined}"
         )
         for _attempt in range(2):
@@ -680,9 +746,11 @@ def analyze_guidelines_texts(
     source_file = ""
     confidence = 100
     conditions: list[str] = []
+    rule_records: list[dict[str, Any]] = []
     ai_policy: AIPolicyStatus | None = None
     ai_policy_reason = ""
     classifier_failed = False
+    loaded_from_cache = False
 
     # 1. Extract machine-checkable RESTRICTED conditions first (repos explicitly allowing AI under rules)
     conds, cond_ev, cond_src = _extract_restricted_conditions(ai_scan_sources)
@@ -733,6 +801,7 @@ def analyze_guidelines_texts(
             ai_policy, cached_ev, source_file, confidence, cached_conds = cached
             evidence = list(cached_ev)
             conditions = list(cached_conds)
+            loaded_from_cache = True
 
     # 3. Deterministic disclosure / allow / explicit-ambiguous rules before LLM
     if ai_policy is None:
@@ -771,7 +840,12 @@ def analyze_guidelines_texts(
     ]
     has_ai_keyword = any(_AI_KEYWORD_GATE_RE.search(c) for _, c in keyword_gate_sources)
 
-    if ai_policy is None and llm_classifier is not None and ai_scan_sources:
+    if (
+        not loaded_from_cache
+        and (ai_policy is None or (ai_policy != AIPolicyStatus.EXPLICIT_BAN and llm_classifier is not None))
+        and llm_classifier is not None
+        and ai_scan_sources
+    ):
         llm_texts = {p: c for p, c in ai_scan_sources if c.strip()}
         raw_res = _invoke_classifier(llm_texts)
         if not isinstance(raw_res, dict):
@@ -786,6 +860,84 @@ def analyze_guidelines_texts(
                 ai_policy_reason = "classifier_unavailable"
                 classifier_failed = True
                 confidence = 0
+            elif isinstance(raw_res.get("rules"), list) and raw_res.get("rules"):
+                # Multi-rule exhaustive mode: verify EVERY quote verbatim (1 retry on any bad quote)
+                verified_rules: list[dict[str, Any]] = []
+                rules_ok = False
+                for attempt_idx in range(2):
+                    if attempt_idx == 1:
+                        raw_res = _invoke_classifier(
+                            llm_texts,
+                            feedback=(
+                                "One or more rule quotes failed exact verbatim substring verification. "
+                                "Return EXACT character-for-character substrings from the provided files for every rule."
+                            ),
+                        )
+                        if not isinstance(raw_res, dict) or not isinstance(raw_res.get("rules"), list):
+                            break
+                        mapped = _map_status_token(str(raw_res.get("status") or "")) or mapped
+                    raw_rules = raw_res.get("rules") or []
+                    temp_verified: list[dict[str, Any]] = []
+                    all_quotes_valid = bool(raw_rules)
+                    for item in raw_rules:
+                        if not isinstance(item, dict):
+                            all_quotes_valid = False
+                            break
+                        r_quote = str(item.get("quote") or "").strip()
+                        r_src = str(raw_res.get("source_file") or "").strip()
+                        q_ok, v_quote, res_src = _verify_quote_in_texts(r_quote, r_src, llm_texts)
+                        if not q_ok:
+                            all_quotes_valid = False
+                            break
+                        raw_rid = item.get("rule_id")
+                        rid = str(raw_rid).strip() if raw_rid is not None and str(raw_rid).strip() else None
+                        can_comply = bool(item.get("engine_can_comply", False))
+                        temp_verified.append({
+                            "quote": v_quote,
+                            "source_file": res_src,
+                            "rule_id": rid,
+                            "engine_can_comply": can_comply,
+                            "reason": str(item.get("reason") or "").strip(),
+                        })
+                    if all_quotes_valid:
+                        verified_rules = temp_verified
+                        rules_ok = True
+                        break
+                if not rules_ok:
+                    ai_policy = AIPolicyStatus.AMBIGUOUS
+                    ai_policy_reason = "classifier_unavailable"
+                    classifier_failed = True
+                    confidence = 0
+                else:
+                    rule_records = verified_rules
+                    try:
+                        confidence = max(0, min(100, int(raw_res.get("confidence", 85))))
+                    except (TypeError, ValueError):
+                        confidence = 85
+                    evidence = [r["quote"] for r in verified_rules]
+                    if verified_rules and not source_file:
+                        source_file = verified_rules[0]["source_file"]
+                    for r in verified_rules:
+                        rid = r["rule_id"]
+                        if rid in SATISFIABLE_RULE_IDS:
+                            cond_name = _RULE_ID_TO_CONDITION.get(rid, rid)
+                            if cond_name not in conditions:
+                                conditions.append(cond_name)
+                    has_unmodeled_or_unsat = any(
+                        (r["rule_id"] is None)
+                        or (r["rule_id"] not in MODELED_RULE_IDS)
+                        or (r["rule_id"] in UNSATISFIABLE_RULE_IDS)
+                        or (not r["engine_can_comply"])
+                        for r in verified_rules
+                    )
+                    if mapped == AIPolicyStatus.EXPLICIT_BAN:
+                        ai_policy = AIPolicyStatus.EXPLICIT_BAN
+                    elif has_unmodeled_or_unsat or mapped == AIPolicyStatus.AMBIGUOUS or confidence < 70:
+                        ai_policy = AIPolicyStatus.AMBIGUOUS
+                    elif mapped == AIPolicyStatus.SILENT and conditions:
+                        ai_policy = AIPolicyStatus.RESTRICTED
+                    else:
+                        ai_policy = mapped
             elif mapped == AIPolicyStatus.SILENT:
                 try:
                     conf_val = max(0, min(100, int(raw_res.get("confidence", 0))))
@@ -799,9 +951,10 @@ def analyze_guidelines_texts(
                     for pat in _AMBIGUOUS_AI_RULE_PATTERNS
                 )
                 if conf_val >= 70 and not has_ambig_rule:
-                    ai_policy = AIPolicyStatus.SILENT
-                    confidence = conf_val
-                    source_file = raw_src
+                    if ai_policy is None:
+                        ai_policy = AIPolicyStatus.SILENT
+                        confidence = conf_val
+                        source_file = raw_src
                 else:
                     ai_policy = AIPolicyStatus.AMBIGUOUS
                     confidence = conf_val
@@ -921,6 +1074,7 @@ def analyze_guidelines_texts(
         ai_policy_source_file=source_file,
         ai_policy_confidence=confidence,
         ai_policy_conditions=conditions,
+        ai_policy_rules=rule_records,
         ai_policy_reason=ai_policy_reason,
         governance_hash=gov_hash,
         needs_human_review=(ai_policy == AIPolicyStatus.AMBIGUOUS),

@@ -1788,6 +1788,15 @@ class ContributionPipeline:
 
         # Pre-submit live recheck of policy, assignment, and competing PRs (D09 / E07 / N08)
         restrict_conds = set(run.guidelines.ai_policy_conditions) if run.guidelines else set()
+        if "draft_pr_only" in restrict_conds:
+            draft = True
+        if "no_comments_before_human_review" in restrict_conds:
+            request_merge_comment = False
+        if "disclose_ai_in_pr" in restrict_conds and "ai" not in run.summary.pr_body.lower():
+            run.summary.pr_body = (
+                run.summary.pr_body.rstrip()
+                + "\n\n---\n*AI disclosure: Prepared with AI assistance via oss-contrib-engine.*"
+            )
         if "linked_issue_required" in restrict_conds and run.issue_number is None:
             raise ValueError("RESTRICTED policy requires a linked issue before opening a PR.")
         if "max_open_ai_prs:1" in restrict_conds:

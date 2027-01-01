@@ -347,10 +347,11 @@ class GitWorkspace:
         committed_files_out = _run_git(
             ["-c", "core.quotepath=false", "diff", "--name-only", base_ref],
             cwd=self.work_dir,
+            timeout_sec=180,
         )
         committed_files = [ln.strip() for ln in committed_files_out.splitlines() if ln.strip()]
 
-        numstat = _run_git(["diff", "--numstat", base_ref], cwd=self.work_dir)
+        numstat = _run_git(["diff", "--numstat", base_ref], cwd=self.work_dir, timeout_sec=180)
         insertions = 0
         deletions = 0
         for row in numstat.splitlines():
@@ -361,7 +362,7 @@ class GitWorkspace:
                 if parts[1].isdigit():
                     deletions += int(parts[1])
 
-        diff_parts = [_run_git(["diff", base_ref], cwd=self.work_dir)]
+        diff_parts = [_run_git(["diff", base_ref], cwd=self.work_dir, timeout_sec=180)]
         root_resolved = self.work_dir.resolve()
         for rel_path in untracked:
             file_path = self.work_dir / rel_path

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2027-01-02 — Multi-rule exhaustive AI policy extraction, `draft_pr_only` enforcement, and `diff_stats` timeout bump
+- **What changed:**
+  - Upgraded `build_ai_policy_classifier` and `analyze_guidelines_texts` (`src/oss_contrib/policy.py`, `src/oss_contrib/models.py`) to extract an exhaustive `rules` list (`[{quote, rule_id, engine_can_comply, reason}]`) across the full policy instead of stopping at the first regex/LLM match.
+  - Added closed-set modeled rule IDs: satisfiable (`draft_pr_only`, `no_comments_before_human_review`, `disclose_ai_in_pr`, etc.) and unsatisfiable (`no_unsupervised_agents`, `no_llm_generated_review_comments`, `operator_must_be_affected`, `must_fix_real_world_problem`, `must_explain_and_defend_personally`); any unmodeled (`rule_id=null`) or unsatisfiable rule forces the entire repository to `AMBIGUOUS` (skip) with all rule quotes recorded in `ai_policy_evidence`.
+  - Replaced character-window truncation in `_build_policy_classifier_excerpt` with section-aware windowing (keeps whole headed sections containing AI keyword hits) and extended `_AI_KEYWORD_GATE_RE` with `language model`, `chatbot`, `auto-coder`, `codegen`, `gemini`, `cursor`, `codex`, `autonomous`, `unsupervised`, `vibe`, `prompt`, `machine`.
+  - Enforced `draft_pr_only`, `no_comments_before_human_review`, and `disclose_ai_in_pr` in `ContributionPipeline._push_and_open_pr` (`src/oss_contrib/pipeline.py`).
+  - Increased `GitWorkspace.diff_stats()` git `diff` timeout from `60s` to `180s` (`src/oss_contrib/git_ops.py`).
+- **Why:**
+  - Prevent repos with partial satisfiable rules (e.g. `psf/requests`, `bottlepy/bottle`, `dateutil/dateutil`, `astanin/python-tabulate`) from passing as `RESTRICTED` when the full policy contains rules an autonomous engine cannot satisfy.
+- **How tested:**
+  - Verified `ruff check src tests` (`All checks passed!`), `.venv\Scripts\python.exe -m pytest` (`90 passed, 1 skipped, 84 deselected`), and live `agy` classifier evaluation across all 7 target repositories.
+
 ## 2027-01-02 — Fail-closed AI policy classifier, replay-scoped `unsafe_permissions`, and OSV/betterleaks skip mark
 - **What changed:**
   - Made `analyze_guidelines_texts` (`src/oss_contrib/policy.py`) strictly fail-closed: `SILENT` is allowed only when the LLM returns `SILENT` with `confidence >= 70` (without ambiguous rules), or when no LLM is available and governance files (`CONTRIBUTING*`, PR/issue templates, `AI_POLICY*`, `CODE_OF_CONDUCT`, `SECURITY`, `.github/*`; excluding `README*`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`) contain none of `ai`, `llm`, `gpt`, `copilot`, `claude`, `chatgpt`, `generated`, `bot`, `agent`, `automated`, `machine-written`, `slop`, `human-only`.

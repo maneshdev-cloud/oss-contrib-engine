@@ -196,6 +196,7 @@ class RepoGuidelines(BaseModel):
     ai_policy_source_file: str = ""
     ai_policy_confidence: int = 100
     ai_policy_conditions: list[str] = Field(default_factory=list)
+    ai_policy_rules: list[dict[str, Any]] = Field(default_factory=list)
     ai_policy_reason: str = ""
     governance_hash: str = ""
     needs_human_review: bool = False

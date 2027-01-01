@@ -524,3 +524,87 @@ def test_restricted_conditions_enforced_in_pipeline_pr_gate(tmp_path):
     run_obj.issue_number = None
     with pytest.raises(ValueError, match="requires a linked issue"):
         pipe._push_and_open_pr(run_obj, ws=ws, draft=True, request_merge_comment=False)
+
+
+def test_draft_pr_only_forces_draft_pull_request(tmp_path):
+    from unittest.mock import patch
+
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.git_ops import GitWorkspace
+    from oss_contrib.models import (
+        AIPolicyStatus,
+        ContributionRun,
+        ContributionSummary,
+        RepoGuidelines,
+        RunStatus,
+        SubmissionMode,
+    )
+    from oss_contrib.pipeline import ContributionPipeline
+    from oss_contrib.store import RunStore
+
+    captured = {}
+
+    class _DraftGH:
+        def get_authenticated_user(self):
+            return "human-dev"
+
+        def list_open_pull_requests(self, repo):
+            return []
+
+        def issue_has_linked_pr(self, repo, num):
+            return False
+
+        def get_issue(self, repo, num):
+            from oss_contrib.models import IssueCandidate, RepoSummary
+
+            return IssueCandidate(repo=RepoSummary(full_name=repo, owner="o", name="r"), number=num, title="T", state="open")
+
+        def get_file_content(self, repo, p, *, ref=None):
+            return None
+
+        def list_directory(self, repo, p="", *, ref=None):
+            return []
+
+        def get_repository(self, repo):
+            from oss_contrib.models import RepoSummary
+
+            return RepoSummary(full_name=repo, owner="o", name="r", default_branch="main")
+
+        def create_pull_request(self, **kwargs):
+            captured.update(kwargs)
+            return {"number": 42, "html_url": "https://github.com/o/r/pull/42", "state": "open"}
+
+    cfg = EngineSettings(workspace_dir=tmp_path / "ws", artifacts_dir=tmp_path / "art", db_path=tmp_path / "db.sqlite")
+    pipe = ContributionPipeline(github=_DraftGH(), settings=cfg, store=RunStore(cfg.db_path))
+    ws_dir = tmp_path / "ws" / "repo"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    _git(ws_dir, "init", "-b", "main")
+    ws = GitWorkspace(ws_dir)
+    run_obj = ContributionRun(
+        run_id="r-draft",
+        status=RunStatus.AWAITING_APPROVAL,
+        mode=SubmissionMode.REVIEW_GATE,
+        backend="agy",
+        repo_full_name="org/draft-only",
+        issue_number=10,
+        issue_title="Fix bug",
+        branch_name="contrib/issue-10",
+        summary=ContributionSummary(
+            pr_title="Fix bug",
+            pr_body="AI-assisted fix.",
+            commit_message="Fix bug",
+            explanation_md="Fix details.",
+        ),
+        guidelines=RepoGuidelines(
+            repo_full_name="org/draft-only",
+            ai_policy=AIPolicyStatus.RESTRICTED,
+            ai_policy_conditions=["draft_pr_only"],
+        ),
+    )
+
+    with patch("oss_contrib.pipeline.verify_git_directory_integrity", return_value=[]), patch.object(
+        ws, "push_branch"
+    ):
+        out_run = pipe._push_and_open_pr(run_obj, ws=ws, draft=False, request_merge_comment=True)
+    assert out_run.status == RunStatus.PR_OPENED
+    assert captured["draft"] is True

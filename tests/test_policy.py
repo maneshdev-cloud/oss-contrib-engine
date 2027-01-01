@@ -525,3 +525,74 @@ def test_policy_classifier_input_windowing_24k() -> None:
     assert needle in out
     assert len(out) < len(texts["CONTRIBUTING.md"])
 
+
+def test_multi_rule_unmodeled_or_unsatisfiable_becomes_ambiguous() -> None:
+    policy_text = (
+        "# AI Policy\n"
+        "- No LLM bots in Co-authored-by.\n"
+        "- Absolutely no unsupervised agentic tools.\n"
+    )
+    texts = {".github/AI_POLICY.md": policy_text}
+
+    # 1. Unmodeled rule (rule_id: null) => whole repo becomes AMBIGUOUS with all quotes
+    g_unmodeled = analyze_guidelines_texts(
+        "org/unmodeled-rule",
+        texts,
+        llm_classifier=lambda r, t: {
+            "status": "RESTRICTED",
+            "evidence_quote": "- No LLM bots in Co-authored-by.",
+            "source_file": ".github/AI_POLICY.md",
+            "confidence": 90,
+            "rules": [
+                {
+                    "quote": "- No LLM bots in Co-authored-by.",
+                    "rule_id": "no_bot_coauthor",
+                    "engine_can_comply": True,
+                    "reason": "Engine omits bot co-author trailers.",
+                },
+                {
+                    "quote": "- Absolutely no unsupervised agentic tools.",
+                    "rule_id": None,
+                    "engine_can_comply": True,
+                    "reason": "Unmodeled constraint.",
+                },
+            ],
+        },
+        force_refresh=True,
+    )
+    assert g_unmodeled.ai_policy == AIPolicyStatus.AMBIGUOUS
+    assert g_unmodeled.needs_human_review is True
+    assert "- No LLM bots in Co-authored-by." in g_unmodeled.ai_policy_evidence
+    assert "- Absolutely no unsupervised agentic tools." in g_unmodeled.ai_policy_evidence
+
+    # 2. engine_can_comply=false => whole repo becomes AMBIGUOUS with all quotes
+    g_cant = analyze_guidelines_texts(
+        "org/cant-comply",
+        texts,
+        llm_classifier=lambda r, t: {
+            "status": "RESTRICTED",
+            "evidence_quote": "- No LLM bots in Co-authored-by.",
+            "source_file": ".github/AI_POLICY.md",
+            "confidence": 95,
+            "rules": [
+                {
+                    "quote": "- No LLM bots in Co-authored-by.",
+                    "rule_id": "no_bot_coauthor",
+                    "engine_can_comply": True,
+                    "reason": "Can omit trailer.",
+                },
+                {
+                    "quote": "- Absolutely no unsupervised agentic tools.",
+                    "rule_id": "no_unsupervised_agents",
+                    "engine_can_comply": False,
+                    "reason": "Autonomous engine cannot satisfy no_unsupervised_agents.",
+                },
+            ],
+        },
+        force_refresh=True,
+    )
+    assert g_cant.ai_policy == AIPolicyStatus.AMBIGUOUS
+    assert g_cant.needs_human_review is True
+    assert "- Absolutely no unsupervised agentic tools." in g_cant.ai_policy_evidence
+
+
