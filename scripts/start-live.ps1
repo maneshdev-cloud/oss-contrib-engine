@@ -16,6 +16,7 @@ param(
     [int]$Issue = 0,
     [int]$IntervalSec = 300,
     [switch]$WatchOnly,
+    [bool]$AllowUnknownPolicy = $true,
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8765,
     [switch]$NoBrowser,
@@ -64,6 +65,7 @@ try {
     if (-not $NoAutopilot) {
         $dashArgs += @("--autopilot", "--mode", $Mode, "--language", $Language, "--interval-sec", "$IntervalSec")
         if ($WatchOnly) { $dashArgs += "--watch-only" }
+        if ($AllowUnknownPolicy) { $dashArgs += "--allow-unknown" }
         if ($Repo) { $dashArgs += @("--repo", $Repo) }
         if ($Issue -gt 0) { $dashArgs += @("--issue", "$Issue") }
     }

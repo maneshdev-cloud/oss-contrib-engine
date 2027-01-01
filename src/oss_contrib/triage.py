@@ -555,8 +555,9 @@ def build_ai_triage_evaluator(
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
     """
     Build a read-only senior-engineer AI reviewer that weighs pros, cons, and merge likelihood
-    before creating a fork. Returns None if no CLI/API reviewer is available.
+    before creating a fork. Prioritizes Antigravity (`agy`) with zero paid API keys.
     """
+    agy_bin = shutil.which("agy")
     claude_bin = shutil.which("claude")
     codex_bin = shutil.which("codex")
     chosen = preferred_backend.lower()
@@ -567,14 +568,78 @@ def build_ai_triage_evaluator(
             "Think like a skeptical human maintainer: weigh REAL impact, reproduction clarity, hidden risks, whether "
             "the repo welcomes external PRs, and whether this is meaningful vs spam.\n"
             "Note: `0/0` merged PRs simply means a new repository; only treat missing external merges as a closed-shop "
-            "red flag when `recent_merged_prs >= 8` and `external_merged_prs == 0`. If `license_spdx` is present, clear "
-            "`CONTRIBUTING.md` welcomes PRs, and the issue has concrete repro/expected behavior, prefer `proceed`.\n"
+            "red flag when `recent_merged_prs >= 8` and `external_merged_prs == 0`. If `license_spdx` is present, "
+            "or policy is unknown with permissive license and concrete repro/expected behavior, prefer `proceed`.\n"
             "Respond ONLY with raw JSON matching:\n"
             '{"verdict": "proceed|needs_clarification|skip", "confidence": 0-100, '
             '"pros": ["..."], "cons": ["..."], "risks": ["..."], "rationale": "..."}\n\n'
             f"Candidate Context:\n{json.dumps(ctx, indent=2)[:7000]}"
         )
         try:
+            if (chosen in ("auto", "agy")) and agy_bin:
+                import tempfile
+                from pathlib import Path
+
+                if len(prompt) > 5500:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", delete=False, suffix=".md"
+                    ) as tmp:
+                        tmp.write(prompt)
+                        tmp_path = Path(tmp.name)
+                    arg_prompt = f"Read triage prompt from `{tmp_path}` and respond ONLY with raw JSON."
+                else:
+                    tmp_path = None
+                    arg_prompt = prompt
+                try:
+                    res = subprocess.run(
+                        [
+                            agy_bin,
+                            "-p",
+                            arg_prompt,
+                            "--mode",
+                            "plan",
+                            "--output-format",
+                            "json",
+                            "--disable-slash-commands",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                        check=False,
+                    )
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                outer = _extract_triage_json(res.stdout)
+                if outer and isinstance(outer.get("result"), str):
+                    return _extract_triage_json(outer["result"])
+                return outer
+
+            if (chosen in ("auto", "codex")) and codex_bin:
+                res = subprocess.run(
+                    [codex_bin, "exec", "-s", "read-only", "-"],
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                return _extract_triage_json(res.stdout)
+
+            if (chosen in ("auto", "claude")) and claude_bin:
+                res = subprocess.run(
+                    [claude_bin, "-p", "--output-format", "json"],
+                    input=prompt,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                outer = _extract_triage_json(res.stdout)
+                if outer and isinstance(outer.get("result"), str):
+                    return _extract_triage_json(outer["result"])
+                return outer
+
             if (chosen in ("auto", "llm_api")) and api_key:
                 url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
                 resp = httpx.post(
@@ -591,36 +656,16 @@ def build_ai_triage_evaluator(
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
                 return _extract_triage_json(content)
-
-            if (chosen in ("auto", "claude")) and claude_bin:
-                res = subprocess.run(
-                    [claude_bin, "-p", "--output-format", "json"],
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
-                outer = _extract_triage_json(res.stdout)
-                if outer and isinstance(outer.get("result"), str):
-                    return _extract_triage_json(outer["result"])
-                return outer
-
-            if (chosen in ("auto", "codex")) and codex_bin:
-                res = subprocess.run(
-                    [codex_bin, "exec", "-s", "read-only", "-"],
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
-                return _extract_triage_json(res.stdout)
         except (OSError, httpx.HTTPError, ValueError, KeyError, subprocess.SubprocessError):
             return None
         return None
 
-    if (chosen in ("auto", "llm_api") and api_key) or (chosen in ("auto", "claude") and claude_bin) or (chosen in ("auto", "codex") and codex_bin):
+    if (
+        (chosen in ("auto", "agy") and agy_bin)
+        or (chosen in ("auto", "codex") and codex_bin)
+        or (chosen in ("auto", "claude") and claude_bin)
+        or (chosen in ("auto", "llm_api") and api_key)
+    ):
         return _call_reviewer
     return None
 

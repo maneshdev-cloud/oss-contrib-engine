@@ -756,6 +756,7 @@ def dashboard(
     issue: Annotated[int | None, typer.Option("--issue")] = None,
     interval_sec: Annotated[int, typer.Option("--interval-sec")] = 300,
     watch_only: Annotated[bool, typer.Option("--watch-only")] = False,
+    allow_unknown: Annotated[bool, typer.Option("--allow-unknown/--no-allow-unknown")] = False,
 ) -> None:
     """Launch the local FastAPI live dashboard (optionally preflight-gated autopilot)."""
     settings = EngineSettings()
@@ -784,6 +785,7 @@ def dashboard(
             watch_only=watch_only,
             explicit_repo=repo,
             issue_number=issue,
+            allow_unknown_ai_policy=allow_unknown,
         )
     allowed = {"127.0.0.1", "localhost", "::1", "[::1]", host.lower()}
     web_app = create_dashboard_app(

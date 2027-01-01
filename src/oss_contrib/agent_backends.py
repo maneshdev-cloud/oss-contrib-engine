@@ -17,7 +17,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from oss_contrib.config import EngineSettings
-from oss_contrib.models import RepoGuidelines
+from oss_contrib.models import EditPlan, RepoGuidelines
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import (
     build_scrubbed_env,
@@ -329,15 +329,50 @@ class CodexCliBackend:
             last_msg_path.unlink(missing_ok=True)
 
 
+def _summarize_agy_line(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if not stripped.startswith("{"):
+        return f"agy: {stripped[:120]}"
+    try:
+        ev = json.loads(stripped)
+    except ValueError:
+        return f"agy: {stripped[:120]}"
+    if not isinstance(ev, dict):
+        return None
+    if isinstance(ev.get("result"), str) and ev["result"].strip():
+        first_ln = ev["result"].strip().splitlines()[0]
+        return f"agy: {first_ln[:110]}"
+    msg = ev.get("message")
+    if isinstance(msg, dict):
+        for part in msg.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                return f"agy: {str(part['text']).strip().splitlines()[0][:110]}"
+    ev_type = str(ev.get("type") or "")
+    if ev_type == "tool_use":
+        tool_name = str(ev.get("name") or "tool")
+        return f"agy: tool `{tool_name}`"
+    return None
+
+
 class AgyCliBackend:
-    """Runs Antigravity CLI non-interactively with scrubbed environment."""
+    """Runs Antigravity CLI non-interactively with scrubbed environment as coordinator/solver."""
 
     name = "agy"
 
-    def __init__(self, executable: str | None = None) -> None:
+    def __init__(self, executable: str | None = None, *, mode: str = "accept-edits") -> None:
         self.executable = executable or _find_cli("agy") or "agy"
+        self.mode = mode
 
-    def build_command(self, task: AgentTask, *, prompt_override: str | None = None) -> list[str]:
+    def build_command(
+        self,
+        task: AgentTask,
+        *,
+        prompt_override: str | None = None,
+        mode: str | None = None,
+        timeout_sec: int = 300,
+    ) -> list[str]:
         return [
             self.executable,
             "-p",
@@ -345,8 +380,66 @@ class AgyCliBackend:
             "--output-format",
             "json",
             "--mode",
-            "accept-edits",
+            mode or self.mode,
+            "--print-timeout",
+            f"{max(30, timeout_sec)}s",
         ]
+
+    def plan_issue(self, task: AgentTask, *, timeout_sec: int = 60) -> EditPlan:
+        """Read-only Antigravity planning step to identify root cause and scoped files before editing."""
+        plan_prompt = (
+            f"Read-only analysis of `{task.repo_full_name}` issue #{task.issue_number}: {task.issue_title}\n\n"
+            f"Issue:\n{task.issue_body[:2500]}\n\nRepo map:\n{task.repo_map_text[:2500]}\n\n"
+            "Return ONLY raw JSON: "
+            '{"root_cause": "concise summary", "planned_files": ["path1.py"], "test_approach": "what test proves fix"}'
+        )
+        prompt_file, short_prompt = _write_prompt_pointer(plan_prompt)
+        try:
+            cmd = self.build_command(
+                task,
+                prompt_override=short_prompt,
+                mode="plan",
+                timeout_sec=timeout_sec,
+            )
+            env = build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+            rc, raw = run_popen_with_timeout(
+                cmd,
+                cwd=task.repo_dir,
+                env=env,
+                timeout_sec=timeout_sec,
+                shell=False,
+            )
+            if rc == 0:
+                outer = _extract_json_block(raw)
+                inner_raw = (
+                    str(outer["result"])
+                    if outer and isinstance(outer.get("result"), str)
+                    else raw
+                )
+                parsed = _extract_json_block(inner_raw)
+                if parsed and parsed.get("root_cause"):
+                    raw_files = parsed.get("planned_files") or []
+                    clean_files = [
+                        str(f).replace("\\", "/").lstrip("./")
+                        for f in raw_files
+                        if isinstance(f, str) and f.strip()
+                    ][:12]
+                    return EditPlan(
+                        root_cause=str(parsed["root_cause"])[:300],
+                        planned_files=clean_files,
+                        test_approach=str(parsed.get("test_approach") or "Add focused regression tests.")[:240],
+                        source="agy_planner",
+                    )
+        except OSError:
+            pass
+        finally:
+            prompt_file.unlink(missing_ok=True)
+        return EditPlan(
+            root_cause=f"Address #{task.issue_number}: {task.issue_title[:120]}",
+            planned_files=[],
+            test_approach="Verify failing baseline or add focused regression test.",
+            source="heuristic",
+        )
 
     def run(
         self,
@@ -357,19 +450,28 @@ class AgyCliBackend:
     ) -> AgentResult:
         prompt_file, short_prompt = _write_prompt_pointer(task.prompt)
         try:
-            cmd = self.build_command(task, prompt_override=short_prompt)
+            cmd = self.build_command(
+                task,
+                prompt_override=short_prompt,
+                mode=self.mode,
+                timeout_sec=timeout_sec,
+            )
             env = build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+
+            def _handle_agy_line(ln: str) -> None:
+                if on_progress is None:
+                    return
+                msg = _summarize_agy_line(ln)
+                if msg:
+                    on_progress("solve_stream", msg)
+
             rc, raw = run_popen_with_timeout(
                 cmd,
                 cwd=task.repo_dir,
                 env=env,
                 timeout_sec=timeout_sec,
                 shell=False,
-                on_line=(
-                    (lambda ln: on_progress("solve_stream", f"agy: {ln[:110]}"))
-                    if on_progress is not None
-                    else None
-                ),
+                on_line=_handle_agy_line if on_progress is not None else None,
             )
             parsed = _extract_json_block(raw)
             is_error = bool(parsed and parsed.get("is_error"))
@@ -961,7 +1063,7 @@ def resolve_backend(
     if name == "auto":
         avail = detect_available_backends(cfg)
         chain: list[CodingAgentBackend] = []
-        for candidate in ("codex", "llm_api", "claude", "agy"):
+        for candidate in ("agy", "codex", "claude", "llm_api"):
             if avail.get(candidate):
                 chain.append(resolve_backend(candidate, settings=cfg))
         if not chain:

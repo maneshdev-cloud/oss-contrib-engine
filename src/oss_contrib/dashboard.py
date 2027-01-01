@@ -1,4 +1,4 @@
-"""FastAPI live mission control dashboard, SSE stream, reliability telemetry, and autopilot."""
+"""FastAPI live mission control dashboard, SSE stream, fork quota telemetry, and Antigravity autopilot."""
 
 from __future__ import annotations
 
@@ -19,7 +19,11 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from oss_contrib.agent_backends import detect_available_backends, resolve_backend
+from oss_contrib.agent_backends import (
+    BackendUnavailableError,
+    detect_available_backends,
+    resolve_backend,
+)
 from oss_contrib.config import EngineSettings
 from oss_contrib.dashboard_ui import DASHBOARD_HTML
 from oss_contrib.diff_guard import redact_secrets
@@ -36,6 +40,8 @@ from oss_contrib.models import (
 from oss_contrib.pipeline import ContributionPipeline
 from oss_contrib.preflight import run_system_preflight
 from oss_contrib.store import RunStore
+from oss_contrib.triage import build_ai_triage_evaluator
+from oss_contrib.verifier import check_remote_repo_environment_fit
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
 _DASHBOARD_HTML = DASHBOARD_HTML
@@ -62,6 +68,25 @@ _STAGE_PROGRESS: dict[str, int] = {
     "watch": 100,
 }
 
+_STAGE_AGENT_ROLE: dict[str, str] = {
+    "discover": "Agent 1 · Scout",
+    "policy": "Agent 2 · Policy Gate",
+    "triage": "Agent 2 · Env & Judge (Antigravity)",
+    "fork": "Agent 2 · Fork Check",
+    "clone": "Agent 2 · Git Workspace",
+    "baseline": "Agent 5 · Docker Baseline",
+    "plan": "Agent 3 · Planner (Antigravity)",
+    "solve": "Agent 4 · Solver (Antigravity)",
+    "diff_guard": "Agent 5 · AST & Secret Guard",
+    "verify": "Agent 5 · Docker Sandbox",
+    "quality": "Agent 6 · Quality Gate",
+    "commit": "Agent 6 · Commit",
+    "gate": "Agent 6 · Review Gate",
+    "push": "Agent 6 · Push",
+    "pr": "Agent 6 · Pull Request",
+    "watch": "Agent 6 · PR Watcher",
+}
+
 
 class RejectRequest(BaseModel):
     reason: str = "Rejected by user"
@@ -74,20 +99,29 @@ class ApproveRequest(BaseModel):
 
 class DiscoverRequest(BaseModel):
     explicit_repo: str | None = None
+    search_query: str = ""
     language: str = "python"
     labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
-    limit: int = 5
+    limit: int = 8
+    include_existing_forks: bool = True
+    allow_unknown_ai_policy: bool | None = None
+    auto_run: bool = False
+    mode: SubmissionMode = SubmissionMode.REVIEW_GATE
+    backend: str = "auto"
 
 
 class RunRequest(BaseModel):
     explicit_repo: str | None = None
     issue_number: int | None = None
+    search_query: str = ""
     language: str = "python"
     labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
-    mode: SubmissionMode = SubmissionMode.DRY_RUN
+    mode: SubmissionMode = SubmissionMode.REVIEW_GATE
     backend: str = "auto"
     limit: int = 1
     async_run: bool = False
+    include_existing_forks: bool = True
+    allow_unknown_ai_policy: bool | None = None
 
 
 class KillSwitchRequest(BaseModel):
@@ -104,12 +138,15 @@ class PauseRepoRequest(BaseModel):
 class AutopilotStartRequest(BaseModel):
     mode: SubmissionMode = SubmissionMode.REVIEW_GATE
     language: str = "python"
+    search_query: str = ""
     backend: str = "auto"
     limit: int = Field(default=1, ge=1, le=10)
     interval_sec: int = Field(default=300, ge=5, le=86400)
     watch_only: bool = False
     explicit_repo: str | None = None
     issue_number: int | None = None
+    include_existing_forks: bool = True
+    allow_unknown_ai_policy: bool | None = None
 
 
 class AutopilotController:
@@ -135,12 +172,15 @@ class AutopilotController:
             "running": False,
             "mode": SubmissionMode.REVIEW_GATE.value,
             "language": "python",
+            "search_query": "",
             "backend": "auto",
             "limit": 1,
             "interval_sec": 300,
             "watch_only": False,
             "explicit_repo": None,
             "issue_number": None,
+            "include_existing_forks": True,
+            "allow_unknown_ai_policy": False,
             "cycle_count": 0,
             "phase": "idle",
             "phase_detail": "Autopilot idle",
@@ -188,6 +228,11 @@ class AutopilotController:
             )
             raise HTTPException(status_code=412, detail=detail)
 
+        eff_unknown = (
+            self.settings.allow_unknown_ai_policy
+            if req.allow_unknown_ai_policy is None
+            else req.allow_unknown_ai_policy
+        )
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return dict(self._state)
@@ -198,14 +243,17 @@ class AutopilotController:
                     "running": True,
                     "mode": req.mode.value,
                     "language": req.language,
+                    "search_query": req.search_query,
                     "backend": req.backend,
                     "limit": req.limit,
                     "interval_sec": req.interval_sec,
                     "watch_only": req.watch_only,
                     "explicit_repo": req.explicit_repo,
                     "issue_number": req.issue_number,
+                    "include_existing_forks": req.include_existing_forks,
+                    "allow_unknown_ai_policy": eff_unknown,
                     "phase": "starting",
-                    "phase_detail": "Starting automated cycle...",
+                    "phase_detail": "Starting Antigravity coordinator loop...",
                     "started_at": utc_now_iso(),
                     "last_error": None,
                     "consecutive_errors": 0,
@@ -225,7 +273,8 @@ class AutopilotController:
             level="ok",
             message=(
                 f"Autopilot activated (mode={req.mode.value}, lang={req.language}, "
-                f"watch_only={req.watch_only}, interval={req.interval_sec}s)."
+                f"forks={'on' if req.include_existing_forks else 'off'}, "
+                f"unknown_policy={'allowed' if eff_unknown else 'blocked'}, interval={req.interval_sec}s)."
             ),
         )
         return self.status()
@@ -254,6 +303,11 @@ class AutopilotController:
     def _run_loop(self, req: AutopilotStartRequest) -> None:
         if self._stop_event.wait(0.15):
             return
+        eff_unknown = (
+            self.settings.allow_unknown_ai_policy
+            if req.allow_unknown_ai_policy is None
+            else req.allow_unknown_ai_policy
+        )
         while not self._stop_event.is_set():
             killed, kill_reason = self.store.get_global_kill()
             if killed:
@@ -283,7 +337,7 @@ class AutopilotController:
                     source="autopilot",
                     stage="init",
                     level="info",
-                    message=f"Autopilot cycle #{cycle_num} started (mode={req.mode.value}, open_prs={len(open_runs)}).",
+                    message=f"Coordinator cycle #{cycle_num} started (mode={req.mode.value}, open_prs={len(open_runs)}).",
                 )
             try:
                 pipe = self._pipeline_factory()
@@ -297,28 +351,39 @@ class AutopilotController:
 
                     if not req.watch_only and not self._stop_event.is_set():
                         backend_obj = resolve_backend(req.backend, settings=self.settings)
+                        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
                         if req.explicit_repo and req.issue_number:
                             self._set_phase(
                                 "solving",
-                                f"Running {req.explicit_repo}#{req.issue_number} ({req.mode.value})",
+                                f"Running {req.explicit_repo}#{req.issue_number} via {backend_obj.name}",
                             )
                             pipe.run_issue(
                                 req.explicit_repo,
                                 req.issue_number,
                                 backend=backend_obj,
                                 mode=req.mode,
+                                allow_unknown_ai_policy=eff_unknown,
+                                llm_triage_evaluator=triage_eval,
                             )
                         else:
                             self._set_phase(
                                 "discovering",
-                                f"Scanning {req.language} repositories with permissive AI policy...",
+                                f"Agent 1 (Scout): checking existing forks & {req.language} repos...",
                             )
                             flt = DiscoverFilter(
                                 languages=[req.language] if req.language else ["python"],
                                 explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
+                                search_query=req.search_query,
+                                include_existing_forks=req.include_existing_forks,
                                 limit=req.limit,
                             )
-                            pipe.run_auto(flt, backend=backend_obj, mode=req.mode)
+                            pipe.run_auto(
+                                flt,
+                                backend=backend_obj,
+                                mode=req.mode,
+                                allow_unknown_ai_policy=eff_unknown,
+                                llm_triage_evaluator=triage_eval,
+                            )
                 with self._lock:
                     self._state["last_error"] = None
                     self._state["consecutive_errors"] = 0
@@ -343,12 +408,12 @@ class AutopilotController:
                     source="autopilot",
                     stage="error",
                     level="error",
-                    message=f"Autopilot cycle #{cycle_num} error: {clean_err}",
+                    message=f"Coordinator cycle #{cycle_num} error: {clean_err}",
                 )
 
             if self._stop_event.is_set():
                 break
-            mode_note = "watching PRs" if req.watch_only else f"auto-discovery ({req.mode.value})"
+            mode_note = "watching PRs" if req.watch_only else f"autonomous ({req.mode.value})"
             self._set_phase(
                 "waiting",
                 f"Synced · {mode_note} ready",
@@ -359,7 +424,7 @@ class AutopilotController:
                     source="autopilot",
                     stage="init",
                     level="info",
-                    message=f"Autopilot cycle #{cycle_num} complete; next check in {req.interval_sec}s.",
+                    message=f"Coordinator cycle #{cycle_num} complete; next check in {req.interval_sec}s.",
                 )
             if self._stop_event.wait(float(req.interval_sec)):
                 break
@@ -391,18 +456,64 @@ def create_dashboard_app(
     auto_start_autopilot: bool = False,
     autopilot_defaults: AutopilotStartRequest | None = None,
 ) -> FastAPI:
-    """Create the FastAPI application with Host/CSRF protection, SSE streaming, and autopilot."""
+    """Create the FastAPI application with Host/CSRF protection, SSE streaming, and fork telemetry."""
     cfg = settings or EngineSettings()
     run_store = store or RunStore(cfg.db_path)
     valid_hosts = allowed_hosts or _LOOPBACK_HOSTS
     shared_state: dict[str, Any] = {"github": github}
+    forks_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    forks_lock = threading.Lock()
 
-    def _pipeline() -> ContributionPipeline:
+    def _get_gh() -> Any:
         gh = shared_state["github"]
         if gh is None:
             gh = GitHubClient(token=cfg.get_github_token(), max_retries=cfg.github_retries)
             shared_state["github"] = gh
-        return ContributionPipeline(github=gh, settings=cfg, store=run_store)
+        return gh
+
+    def _pipeline() -> ContributionPipeline:
+        return ContributionPipeline(github=_get_gh(), settings=cfg, store=run_store)
+
+    def _cached_forks(*, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with forks_lock:
+            cached = forks_cache["data"]
+            if cached is not None and not force and (now - forks_cache["ts"]) < 30.0:
+                return cached
+
+        gh = shared_state.get("github") or (_get_gh() if github is None else None)
+        list_forks_fn = getattr(gh, "list_user_forks", None)
+        items: list[dict[str, Any]] = []
+        used = 0
+        if callable(list_forks_fn):
+            try:
+                raw_forks = list_forks_fn(limit=50)
+                if raw_forks:
+                    used = int(raw_forks[0].get("total_forks") or len(raw_forks))
+                for fk in raw_forks[:15]:
+                    parent = fk.get("parent")
+                    p_name = getattr(parent, "full_name", None) if parent else None
+                    items.append(
+                        {
+                            "fork_full_name": fk.get("fork_full_name") or "",
+                            "fork_url": fk.get("fork_url") or "",
+                            "parent_full_name": p_name or "",
+                            "parent_url": f"https://github.com/{p_name}" if p_name else "",
+                        }
+                    )
+            except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError):
+                pass
+        limit = cfg.max_active_forks
+        summary = {
+            "used": used,
+            "limit": limit,
+            "remaining": max(0, limit - used),
+            "items": items,
+        }
+        with forks_lock:
+            forks_cache["ts"] = now
+            forks_cache["data"] = summary
+        return summary
 
     def _run_preflight(log_events: bool = False, *, max_age_sec: float = 0.0) -> dict[str, Any]:
         if preflight_probe is not None:
@@ -442,15 +553,21 @@ def create_dashboard_app(
         active = next((r for r in runs if r.status == RunStatus.RUNNING), None)
         if active is None:
             ap = autopilot_ctrl.status()
+            phase = ap.get("phase") or "idle"
             return {
-                "active": ap["running"] and ap["phase"] in ("starting", "watching", "discovering", "solving"),
+                "active": bool(ap["running"] and phase in ("starting", "watching", "discovering", "solving")),
                 "run_id": None,
                 "repo_full_name": "",
                 "issue_number": None,
-                "stage": ap.get("phase") or "idle",
-                "percent": 10 if ap.get("phase") in ("watching", "discovering") else 0,
+                "stage": phase,
+                "agent_role": _STAGE_AGENT_ROLE.get(phase, "Coordinator"),
+                "percent": 15 if phase in ("watching", "discovering") else 0,
                 "message": ap.get("phase_detail") or "Synced",
                 "started_at": None,
+                "repo_url": "",
+                "issue_url": "",
+                "fork_url": "",
+                "pr_url": "",
             }
 
         recent = run_store.list_live_events(run_id=active.run_id, after_id=0, limit=5)
@@ -464,9 +581,14 @@ def create_dashboard_app(
             "repo_full_name": active.repo_full_name,
             "issue_number": active.issue_number,
             "stage": stage,
+            "agent_role": _STAGE_AGENT_ROLE.get(stage, "Agent"),
             "percent": pct,
             "message": msg,
             "started_at": active.created_at,
+            "repo_url": f"https://github.com/{active.repo_full_name}" if active.repo_full_name else "",
+            "issue_url": active.issue_url or (f"https://github.com/{active.repo_full_name}/issues/{active.issue_number}" if active.issue_number else ""),
+            "fork_url": f"https://github.com/{active.fork_full_name}" if active.fork_full_name else "",
+            "pr_url": active.pr_url or "",
         }
 
     def _build_system_status(*, log_events: bool = False, runs: list[ContributionRun] | None = None) -> dict[str, Any]:
@@ -474,9 +596,11 @@ def create_dashboard_app(
         killed, kill_reason = run_store.get_global_kill()
         ap = autopilot_ctrl.status()
         run_list = runs if runs is not None else run_store.list_runs(limit=100)
+        backends = preflight.get("backends") or detect_available_backends(cfg)
         checks_by_name = {c.get("name"): bool(c.get("ok")) for c in preflight.get("checks", [])}
         daily_spend = run_store.daily_spend_usd()
         open_prs = run_store.count_open_prs()
+        forks_info = _cached_forks(force=log_events)
         reliability = {
             "overall_ok": bool(preflight.get("passed")) and not killed,
             "git_ok": checks_by_name.get("Git CLI", False),
@@ -492,10 +616,17 @@ def create_dashboard_app(
             "max_open_prs": cfg.max_total_open_prs,
             "consecutive_errors": ap.get("consecutive_errors", 0),
         }
+        coordinator = {
+            "brain": "Antigravity (agy)" if backends.get("agy") else ("Codex CLI" if backends.get("codex") else "Fallback"),
+            "agy_available": bool(backends.get("agy")),
+            "api_credits_required": False if backends.get("agy") else bool(backends.get("llm_api")),
+        }
         return {
             "server_time": utc_now_iso(),
             "preflight": preflight,
-            "backends": preflight.get("backends") or detect_available_backends(cfg),
+            "backends": backends,
+            "coordinator": coordinator,
+            "forks": forks_info,
             "autopilot": ap,
             "reliability": reliability,
             "active_run_progress": _active_run_progress(run_list),
@@ -537,7 +668,7 @@ def create_dashboard_app(
             if github is None and gh is not None and hasattr(gh, "close"):
                 gh.close()
 
-    app = FastAPI(title="OSS Contrib Engine", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="OSS Contrib Engine", version="0.5.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Any:
@@ -701,42 +832,14 @@ def create_dashboard_app(
             raise HTTPException(status_code=404, detail="Run not found")
         return run.model_dump()
 
-    @app.post("/api/discover")
-    def discover_endpoint(req: DiscoverRequest) -> dict[str, Any]:
-        pipe = _pipeline()
-        flt = DiscoverFilter(
-            languages=[req.language] if req.language else [],
-            labels=req.labels,
-            explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
-            limit=req.limit,
-        )
-        try:
-            candidates = pipe.discover(flt)
-        except (GitHubAPIError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        enriched = []
-        for c in candidates:
-            g = pipe.inspect_repo(c.repo.full_name)
-            eligible, reasons = g.is_eligible_for_automation(
-                allow_unknown=cfg.allow_unknown_ai_policy
-            )
-            enriched.append(
-                {
-                    "repo": c.repo.full_name,
-                    "number": c.number,
-                    "title": c.title,
-                    "labels": c.labels,
-                    "score": c.score,
-                    "ai_policy": g.ai_policy.value,
-                    "eligible": eligible,
-                    "reasons": reasons,
-                    "url": c.html_url,
-                }
-            )
-        return {"candidates": enriched}
-
     def _run_background_task(req: RunRequest, job_id: str, backend_obj: Any) -> None:
         pipe = _pipeline()
+        eff_unknown = (
+            cfg.allow_unknown_ai_policy
+            if req.allow_unknown_ai_policy is None
+            else req.allow_unknown_ai_policy
+        )
+        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
         try:
             if req.explicit_repo and req.issue_number:
                 pipe.run_issue(
@@ -745,6 +848,8 @@ def create_dashboard_app(
                     backend=backend_obj,
                     mode=req.mode,
                     run_id=job_id,
+                    allow_unknown_ai_policy=eff_unknown,
+                    llm_triage_evaluator=triage_eval,
                 )
                 return
 
@@ -752,16 +857,24 @@ def create_dashboard_app(
                 languages=[req.language] if req.language else [],
                 labels=req.labels,
                 explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
+                search_query=req.search_query,
+                include_existing_forks=req.include_existing_forks,
                 limit=req.limit,
             )
-            created_runs = pipe.run_auto(flt, backend=backend_obj, mode=req.mode)
+            created_runs = pipe.run_auto(
+                flt,
+                backend=backend_obj,
+                mode=req.mode,
+                allow_unknown_ai_policy=eff_unknown,
+                llm_triage_evaluator=triage_eval,
+            )
             if created_runs:
                 run_store.delete_run(job_id)
             else:
                 placeholder = run_store.get_run(job_id)
                 if placeholder:
                     placeholder.status = RunStatus.CLOSED
-                    placeholder.error = "No eligible candidates matched discovery & policy filters."
+                    placeholder.error = "No eligible candidates matched discovery & environment filters."
                     run_store.save_run(placeholder)
         except (
             GitHubAPIError,
@@ -789,6 +902,99 @@ def create_dashboard_app(
                 placeholder.error = clean_err
                 run_store.save_run(placeholder)
 
+    @app.post("/api/discover")
+    def discover_endpoint(req: DiscoverRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+        pipe = _pipeline()
+        gh = _get_gh()
+        eff_unknown = (
+            cfg.allow_unknown_ai_policy
+            if req.allow_unknown_ai_policy is None
+            else req.allow_unknown_ai_policy
+        )
+        flt = DiscoverFilter(
+            languages=[req.language] if req.language else [],
+            labels=req.labels,
+            explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
+            search_query=req.search_query,
+            include_existing_forks=req.include_existing_forks,
+            limit=req.limit,
+        )
+        try:
+            with bind_live_sink(run_store):
+                candidates = pipe.discover(flt)
+        except (GitHubAPIError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        enriched = []
+        best_target: dict[str, Any] | None = None
+        for c in candidates:
+            g = pipe.inspect_repo(c.repo.full_name)
+            pol_ok, pol_reasons = g.is_eligible_for_automation(allow_unknown=eff_unknown)
+            env_fit = check_remote_repo_environment_fit(
+                gh,
+                c.repo,
+                max_repo_mb=cfg.max_repo_mb,
+            )
+            eligible = pol_ok and env_fit.compatible
+            reasons = [*pol_reasons, *env_fit.issues]
+            repo_url = c.repo.html_url or f"https://github.com/{c.repo.full_name}"
+            issue_url = c.html_url or f"https://github.com/{c.repo.full_name}/issues/{c.number}"
+            fork_url = f"https://github.com/{c.fork_full_name}" if c.fork_full_name else ""
+            item = {
+                "repo": c.repo.full_name,
+                "repo_url": repo_url,
+                "number": c.number,
+                "title": c.title,
+                "issue_url": issue_url,
+                "labels": c.labels,
+                "score": c.score,
+                "ai_policy": g.ai_policy.value,
+                "env_fit": env_fit.compatible,
+                "env_issues": env_fit.issues,
+                "already_forked": c.already_forked,
+                "fork_full_name": c.fork_full_name,
+                "fork_url": fork_url,
+                "eligible": eligible,
+                "reasons": reasons,
+                "url": issue_url,
+            }
+            enriched.append(item)
+            if eligible and best_target is None:
+                best_target = item
+
+        launched_run_id: str | None = None
+        if req.auto_run and best_target is not None:
+            try:
+                backend = resolve_backend(req.backend, settings=cfg)
+                job_id = uuid.uuid4().hex[:10]
+                run_req = RunRequest(
+                    explicit_repo=best_target["repo"],
+                    issue_number=int(best_target["number"]),
+                    language=req.language,
+                    mode=req.mode,
+                    backend=req.backend,
+                    async_run=True,
+                    include_existing_forks=req.include_existing_forks,
+                    allow_unknown_ai_policy=eff_unknown,
+                )
+                placeholder = ContributionRun(
+                    run_id=job_id,
+                    status=RunStatus.RUNNING,
+                    mode=req.mode,
+                    backend=backend.name,
+                    repo_full_name=best_target["repo"],
+                    issue_number=int(best_target["number"]),
+                    issue_title=best_target["title"],
+                    issue_url=best_target["issue_url"],
+                )
+                run_store.save_run(placeholder)
+                background_tasks.add_task(_run_background_task, run_req, job_id, backend)
+                launched_run_id = job_id
+            except (BackendUnavailableError, ValueError, RuntimeError):
+                launched_run_id = None
+
+        return {"candidates": enriched, "launched_run_id": launched_run_id}
+
     @app.post("/api/runs")
     def trigger_run(req: RunRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
         try:
@@ -796,6 +1002,11 @@ def create_dashboard_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        eff_unknown = (
+            cfg.allow_unknown_ai_policy
+            if req.allow_unknown_ai_policy is None
+            else req.allow_unknown_ai_policy
+        )
         if req.async_run:
             job_id = uuid.uuid4().hex[:10]
             placeholder = ContributionRun(
@@ -805,13 +1016,14 @@ def create_dashboard_app(
                 backend=backend.name,
                 repo_full_name=req.explicit_repo or f"auto:{req.language}",
                 issue_number=req.issue_number,
-                issue_title="Automated pipeline running...",
+                issue_title="Automated multi-agent pipeline running...",
             )
             run_store.save_run(placeholder)
             background_tasks.add_task(_run_background_task, req, job_id, backend)
             return {"runs": [placeholder.model_dump()]}
 
         pipe = _pipeline()
+        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
         if req.explicit_repo and req.issue_number:
             try:
                 run = pipe.run_issue(
@@ -819,6 +1031,8 @@ def create_dashboard_app(
                     req.issue_number,
                     backend=backend,
                     mode=req.mode,
+                    allow_unknown_ai_policy=eff_unknown,
+                    llm_triage_evaluator=triage_eval,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -827,9 +1041,17 @@ def create_dashboard_app(
             languages=[req.language] if req.language else [],
             labels=req.labels,
             explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
+            search_query=req.search_query,
+            include_existing_forks=req.include_existing_forks,
             limit=req.limit,
         )
-        runs = pipe.run_auto(flt, backend=backend, mode=req.mode)
+        runs = pipe.run_auto(
+            flt,
+            backend=backend,
+            mode=req.mode,
+            allow_unknown_ai_policy=eff_unknown,
+            llm_triage_evaluator=triage_eval,
+        )
         return {"runs": [r.model_dump() for r in runs]}
 
     @app.post("/api/runs/{run_id}/approve")

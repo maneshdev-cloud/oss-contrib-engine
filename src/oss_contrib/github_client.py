@@ -131,6 +131,7 @@ def _parse_repo_summary(item: dict[str, Any]) -> RepoSummary:
         description=item.get("description") or "",
         default_branch=item.get("default_branch") or "main",
         stars=int(item.get("stargazers_count") or 0),
+        size_kb=int(item.get("size") or 0),
         language=item.get("language") or "",
         topics=list(item.get("topics") or []),
         license_spdx=spdx,
@@ -307,6 +308,107 @@ class GitHubClient:
         """Return the login handle of the authenticated GitHub account."""
         data = self._request("GET", "/user")
         return str(data["login"])
+
+    def list_user_forks(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List authenticated user's existing GitHub forks alongside parent upstream metadata."""
+        if not self.has_token:
+            return []
+        safe_limit = min(max(1, limit), 100)
+        query = """
+        query($first: Int!) {
+          viewer {
+            repositories(
+              first: $first,
+              isFork: true,
+              affiliations: [OWNER],
+              orderBy: {field: UPDATED_AT, direction: DESC}
+            ) {
+              totalCount
+              nodes {
+                nameWithOwner
+                url
+                updatedAt
+                parent {
+                  nameWithOwner
+                  name
+                  owner { login }
+                  description
+                  defaultBranchRef { name }
+                  primaryLanguage { name }
+                  stargazerCount
+                  diskUsage
+                  licenseInfo { spdxId }
+                  isArchived
+                  isDisabled
+                  hasIssuesEnabled
+                  url
+                }
+              }
+            }
+          }
+        }
+        """
+        try:
+            payload = self._request("POST", "/graphql", json_body={"query": query, "variables": {"first": safe_limit}})
+            repos_node = ((payload or {}).get("data") or {}).get("viewer", {}).get("repositories") or {}
+            total_forks = int(repos_node.get("totalCount") or 0)
+            results: list[dict[str, Any]] = []
+            for node in repos_node.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                fork_name = str(node.get("nameWithOwner") or "")
+                fork_url = str(node.get("url") or f"https://github.com/{fork_name}")
+                parent = node.get("parent")
+                parent_summary: RepoSummary | None = None
+                if isinstance(parent, dict) and parent.get("nameWithOwner"):
+                    p_full = str(parent["nameWithOwner"])
+                    p_owner = str(((parent.get("owner") or {}).get("login")) or p_full.split("/")[0])
+                    p_name = str(parent.get("name") or p_full.split("/")[-1])
+                    raw_spdx = (parent.get("licenseInfo") or {}).get("spdxId")
+                    spdx = None if not raw_spdx or raw_spdx == "NOASSERTION" else str(raw_spdx)
+                    parent_summary = RepoSummary(
+                        full_name=p_full,
+                        owner=p_owner,
+                        name=p_name,
+                        description=str(parent.get("description") or ""),
+                        default_branch=str(((parent.get("defaultBranchRef") or {}).get("name")) or "main"),
+                        stars=int(parent.get("stargazerCount") or 0),
+                        size_kb=int(parent.get("diskUsage") or 0),
+                        language=str(((parent.get("primaryLanguage") or {}).get("name")) or ""),
+                        license_spdx=spdx,
+                        archived=bool(parent.get("isArchived", False)),
+                        disabled=bool(parent.get("isDisabled", False)),
+                        has_issues=bool(parent.get("hasIssuesEnabled", True)),
+                        html_url=str(parent.get("url") or f"https://github.com/{p_full}"),
+                        clone_url=f"https://github.com/{p_full}.git",
+                    )
+                results.append(
+                    {
+                        "fork_full_name": fork_name,
+                        "fork_url": fork_url,
+                        "updated_at": str(node.get("updatedAt") or ""),
+                        "parent": parent_summary,
+                        "total_forks": total_forks,
+                    }
+                )
+            return results
+        except GitHubAPIError:
+            items = self._request(
+                "GET",
+                "/user/repos",
+                params={"type": "owner", "sort": "updated", "per_page": min(safe_limit, 100)},
+            )
+            forks = [it for it in (items if isinstance(items, list) else []) if it.get("fork")]
+            return [
+                {
+                    "fork_full_name": str(it.get("full_name") or ""),
+                    "fork_url": str(it.get("html_url") or ""),
+                    "updated_at": str(it.get("updated_at") or ""),
+                    "parent": _parse_repo_summary(it["parent"]) if isinstance(it.get("parent"), dict) else None,
+                    "total_forks": len(forks),
+                }
+                for it in forks[:safe_limit]
+            ]
 
     def get_repository(self, full_name: str) -> RepoSummary:
         """Fetch repository metadata by owner/repo."""

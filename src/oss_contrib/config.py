@@ -56,6 +56,7 @@ class EngineSettings(BaseSettings):
     max_open_prs_per_repo: int = Field(default=1, ge=1, le=20)
     max_total_open_prs: int = Field(default=1, ge=1, le=100)
     max_prs_per_day: int = Field(default=1, ge=1, le=100)
+    max_active_forks: int = Field(default=20, ge=1, le=200)
     max_job_cost_usd: float = Field(default=1.0, ge=0.0, le=100.0)
     max_daily_cost_usd: float = Field(default=10.0, ge=0.0, le=1000.0)
     retention_days: int = Field(default=90, ge=1, le=3650)

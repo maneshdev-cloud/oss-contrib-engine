@@ -7,6 +7,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+import httpx
+
 from oss_contrib.models import DiscoverFilter, IssueCandidate, RepoHealthMetrics, RepoSummary
 from oss_contrib.triage import (
     _TRIVIAL_NOISE_RE,
@@ -31,8 +33,11 @@ class DiscoveryGitHub(Protocol):
 def build_repo_search_query(flt: DiscoverFilter) -> str:
     """Build a GitHub repository search query from DiscoverFilter."""
     parts = ["archived:false", "is:public"]
+    raw_q = flt.search_query.strip()
+    if raw_q and not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", raw_q):
+        parts.append(raw_q)
     lower_labels = {lbl.strip().lower() for lbl in flt.labels}
-    if not lower_labels or "good first issue" in lower_labels:
+    if (not lower_labels or "good first issue" in lower_labels) and not raw_q:
         parts.append("good-first-issues:>0")
     if flt.max_stars is not None:
         parts.append(f"stars:{flt.min_stars}..{flt.max_stars}")
@@ -170,16 +175,55 @@ def discover_candidates(
 
     excluded = {r.strip().lower() for r in flt.exclude_repos}
     repos: list[RepoSummary] = []
+    fork_map: dict[str, str] = {}
+    raw_search = flt.search_query.strip()
+
     if flt.explicit_repos:
         for full_name in flt.explicit_repos:
             emit(f"Fetching repository metadata for {full_name}...")
             repos.append(github.get_repository(full_name))
+    elif raw_search and re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", raw_search):
+        emit(f"Checking exact GitHub repository {raw_search}...")
+        repos.append(github.get_repository(raw_search))
     else:
+        seen_names: set[str] = set()
+        if flt.include_existing_forks:
+            list_forks_fn = getattr(github, "list_user_forks", None)
+            if callable(list_forks_fn):
+                emit("Checking your existing GitHub forks for open upstream issues...")
+                try:
+                    forks = list_forks_fn(limit=30)
+                except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                    forks = []
+                allowed_langs = {lg.strip().lower() for lg in flt.languages if lg.strip()}
+                q_lower = raw_search.lower()
+                for f_item in forks:
+                    parent = f_item.get("parent")
+                    fork_name = str(f_item.get("fork_full_name") or "")
+                    if not isinstance(parent, RepoSummary):
+                        continue
+                    fork_map[parent.full_name.lower()] = fork_name
+                    if allowed_langs and parent.language and parent.language.lower() not in allowed_langs:
+                        continue
+                    hay = f"{parent.full_name} {parent.description} {' '.join(parent.topics)}".lower()
+                    if q_lower and q_lower not in hay:
+                        continue
+                    key = parent.full_name.lower()
+                    if key not in seen_names:
+                        seen_names.add(key)
+                        repos.append(parent)
+                if repos:
+                    emit(f"Matched {len(repos)} existing forked repo(s).")
+
         query = build_repo_search_query(flt)
         search_limit = min(max(flt.limit * 3, 8), 25)
         emit(f"Searching GitHub repositories ({query})...")
-        repos = github.search_repositories(query, limit=search_limit)
-        emit(f"Found {len(repos)} candidate repository(ies) from GitHub search.")
+        for r_item in github.search_repositories(query, limit=search_limit):
+            key = r_item.full_name.lower()
+            if key not in seen_names:
+                seen_names.add(key)
+                repos.append(r_item)
+        emit(f"Total repository pool to inspect: {len(repos)} (including {len(fork_map)} existing fork parent(s)).")
 
     candidates: list[IssueCandidate] = []
     label_filter = flt.labels if flt.labels else None
@@ -227,7 +271,7 @@ def discover_candidates(
             ]
         else:
             raw_issues = github.list_issues(repo, labels=label_filter, limit=15)
-            if not raw_issues and label_filter and flt.explicit_repos:
+            if not raw_issues and label_filter and (flt.explicit_repos or repo.full_name.lower() in fork_map):
                 raw_issues = github.list_issues(repo, labels=None, limit=15)
 
         pre_filtered = [
@@ -266,6 +310,12 @@ def discover_candidates(
                 continue
 
             score, reasons = score_issue_candidate(issue, health=health)
+            existing_fork_name = fork_map.get(repo.full_name.lower())
+            if existing_fork_name:
+                issue.already_forked = True
+                issue.fork_full_name = existing_fork_name
+                score = round(score + 15.0, 2)
+                reasons.insert(0, f"Uses existing fork `{existing_fork_name}` (0 new forks needed)")
             issue.has_linked_pr = False
             issue.score = score
             issue.score_reasons = reasons

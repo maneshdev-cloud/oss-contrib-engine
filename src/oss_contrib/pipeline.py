@@ -56,8 +56,13 @@ from oss_contrib.security import (
     wrap_untrusted_text,
 )
 from oss_contrib.store import RunStore
-from oss_contrib.triage import evaluate_issue_triage, format_decision_markdown
+from oss_contrib.triage import (
+    build_ai_triage_evaluator,
+    evaluate_issue_triage,
+    format_decision_markdown,
+)
 from oss_contrib.verifier import (
+    check_remote_repo_environment_fit,
     check_repo_environment_compatibility,
     detect_baseline_flakiness,
     run_scoped_only_verification,
@@ -401,6 +406,18 @@ class ContributionPipeline:
                     f"Auto-skipping {candidate.repo.full_name}#{candidate.number}: {'; '.join(reasons)}",
                 )
                 continue
+            remote_fit = check_remote_repo_environment_fit(
+                self.github,
+                candidate.repo,
+                max_repo_mb=self.settings.max_repo_mb,
+            )
+            if not remote_fit.compatible:
+                skipped_policy += 1
+                self._emit(
+                    "triage",
+                    f"Auto-skipping {candidate.repo.full_name}#{candidate.number} before forking: {'; '.join(remote_fit.issues)}",
+                )
+                continue
             run = self.run_candidate(
                 candidate,
                 backend=backend,
@@ -616,6 +633,9 @@ class ContributionPipeline:
                 if callable(closed_prs_fn)
                 else []
             )
+            active_llm_triage = llm_triage_evaluator
+            if active_llm_triage is None and getattr(backend, "name", "") != "mock":
+                active_llm_triage = build_ai_triage_evaluator(preferred_backend=backend.name)
             brief = evaluate_issue_triage(
                 candidate,
                 remote_guidelines,
@@ -623,7 +643,7 @@ class ContributionPipeline:
                 health=repo_health,
                 strict_welcoming=strict_welcoming,
                 closed_pr_attempts=closed_attempts,
-                llm_evaluator=llm_triage_evaluator,
+                llm_evaluator=active_llm_triage,
             )
             run.decision = brief
             run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
@@ -633,6 +653,23 @@ class ContributionPipeline:
                 run.status = RunStatus.SKIPPED_TRIAGE
                 run.error = brief.rationale
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
+            # Stage 2.8: Pre-Fork Environment Fit & Fork Quota Verification (before creating fork!)
+            remote_fit = check_remote_repo_environment_fit(
+                self.github,
+                candidate.repo,
+                max_repo_mb=self.settings.max_repo_mb,
+            )
+            if not remote_fit.compatible:
+                reason = "Environment check skipped before forking: " + "; ".join(remote_fit.issues)
+                run.status = RunStatus.SKIPPED_TRIAGE
+                run.error = redact_secrets(reason)
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "env_check", run.error)
+                self._emit("triage", run.error)
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
@@ -648,6 +685,40 @@ class ContributionPipeline:
                 run.fork_full_name = None
                 fork_clone_url = candidate.repo.clone_url
             else:
+                list_forks_fn = getattr(self.github, "list_user_forks", None)
+                already_forked_name = candidate.fork_full_name
+                if callable(list_forks_fn):
+                    try:
+                        user_forks = list_forks_fn(limit=50)
+                    except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError):
+                        user_forks = []
+                    total_forks = (
+                        int(user_forks[0].get("total_forks") or len(user_forks))
+                        if user_forks
+                        else 0
+                    )
+                    if not already_forked_name:
+                        for fk in user_forks:
+                            p = fk.get("parent")
+                            if p and getattr(p, "full_name", "").lower() == candidate.repo.full_name.lower():
+                                already_forked_name = str(fk.get("fork_full_name") or "")
+                                break
+                    self._emit(
+                        "fork",
+                        f"Fork inventory: {total_forks}/{self.settings.max_active_forks} used"
+                        + (f" — reusing {already_forked_name}" if already_forked_name else f" ({max(0, self.settings.max_active_forks - total_forks)} slots remaining)"),
+                    )
+                    if not already_forked_name and total_forks >= self.settings.max_active_forks:
+                        reason = f"Fork limit reached ({total_forks}/{self.settings.max_active_forks}); skipping new fork for {candidate.repo.full_name}."
+                        run.status = RunStatus.SKIPPED_TRIAGE
+                        run.error = reason
+                        run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                        _record_event(run, "fork_cap", reason)
+                        self._emit("fork", reason)
+                        self._write_artifacts(run)
+                        self.store.save_run(run)
+                        return run
+
                 self._emit("fork", f"Forking {candidate.repo.full_name} and syncing {candidate.repo.default_branch}...")
                 fork_info = self.github.ensure_fork(
                     candidate.repo.full_name,

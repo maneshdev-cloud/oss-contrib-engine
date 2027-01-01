@@ -15,6 +15,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx
+
 from oss_contrib.ast_guard import _is_test_path
 from oss_contrib.models import (
     EnvironmentCompatibility,
@@ -471,6 +473,87 @@ def check_repo_environment_compatibility(
 
     if requires_gpu and not any("gpu" in msg.lower() for msg in issues):
         issues.append("CI workflow indicates GPU/CUDA runner requirement.")
+
+    return EnvironmentCompatibility(
+        compatible=len(issues) == 0,
+        issues=issues,
+        has_submodules=has_submodules,
+        has_lfs=has_lfs,
+        requires_gpu=requires_gpu,
+        requires_external_services=external_services,
+        unsupported_os=unsupported_os,
+    )
+
+
+def check_remote_repo_environment_fit(
+    github: object,
+    repo: object,
+    *,
+    max_repo_mb: int = 250,
+) -> EnvironmentCompatibility:
+    """Inspect size, submodules, LFS, external CI services, and OS BEFORE creating any GitHub fork."""
+    issues: list[str] = []
+    has_submodules = False
+    has_lfs = False
+    requires_gpu = False
+    external_services: list[str] = []
+    unsupported_os: str | None = None
+
+    repo_name = str(getattr(repo, "full_name", ""))
+    default_branch = str(getattr(repo, "default_branch", "main") or "main")
+    size_kb = int(getattr(repo, "size_kb", 0) or 0)
+    if size_kb > max_repo_mb * 1024:
+        issues.append(f"Repository size (~{size_kb // 1024} MB) exceeds max_repo_mb ({max_repo_mb} MB).")
+
+    list_dir = getattr(github, "list_directory", None)
+    get_file = getattr(github, "get_file_content", None)
+    if callable(list_dir) and repo_name:
+        try:
+            root_entries = list_dir(repo_name, "", ref=default_branch)
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+            root_entries = []
+        if ".gitmodules" in root_entries:
+            has_submodules = True
+            issues.append("Repository uses git submodules (.gitmodules), blocked before forking.")
+        if ".gitattributes" in root_entries and callable(get_file):
+            try:
+                attrs = (get_file(repo_name, ".gitattributes", ref=default_branch) or "").lower()
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                attrs = ""
+            if "filter=lfs" in attrs:
+                has_lfs = True
+                issues.append("Repository tracks Git LFS objects (filter=lfs), blocked before forking.")
+
+        if ".github" in root_entries and callable(get_file):
+            try:
+                wf_entries = list_dir(repo_name, ".github/workflows", ref=default_branch)
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                wf_entries = []
+            host_os = platform.system().lower()
+            runs_on_targets: list[str] = []
+            for wf in wf_entries[:6]:
+                if not wf.lower().endswith((".yml", ".yaml")):
+                    continue
+                try:
+                    wf_text = (get_file(repo_name, f".github/workflows/{wf}", ref=default_branch) or "").lower()
+                except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                    continue
+                if re.search(r"^\s*services\s*:", wf_text, flags=re.MULTILINE):
+                    for svc in _SERVICE_NAMES:
+                        if re.search(rf"^\s+{svc}\s*:", wf_text, flags=re.MULTILINE) and svc not in external_services:
+                            external_services.append(svc)
+                for match in re.finditer(r"^\s*runs-on\s*:\s*([^\r\n#]+)", wf_text, flags=re.MULTILINE):
+                    runs_on_targets.append(match.group(1).strip())
+                if re.search(r"\b(nvidia|cuda-toolkit|gpu-runner)\b", wf_text):
+                    requires_gpu = True
+
+            if external_services:
+                issues.append(f"CI workflows require external services: {', '.join(external_services)}.")
+            if runs_on_targets and host_os != "darwin" and all("macos" in target for target in runs_on_targets):
+                unsupported_os = "macos"
+                issues.append("CI workflow runs exclusively on macOS runners (incompatible with current host).")
+            if requires_gpu:
+                issues.append("CI workflow indicates GPU/CUDA runner requirement.")
 
     return EnvironmentCompatibility(
         compatible=len(issues) == 0,

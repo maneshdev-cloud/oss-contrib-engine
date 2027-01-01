@@ -1,4 +1,4 @@
-"""Calm, segmented Left/Right engineering Mission Control UI with real-time sync loading bar."""
+"""Clean Left/Right Mission Control UI with front Search/Discover, local time sync, GitHub links, and fork tracker."""
 
 from __future__ import annotations
 
@@ -35,9 +35,9 @@ DASHBOARD_HTML = """<!doctype html>
       -webkit-font-smoothing: antialiased;
     }
     .wrap {
-      max-width: 1440px;
+      max-width: 1460px;
       margin: 0 auto;
-      padding: 18px 22px 36px;
+      padding: 16px 22px 36px;
       display: grid;
       gap: 14px;
     }
@@ -45,7 +45,7 @@ DASHBOARD_HTML = """<!doctype html>
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 14px;
+      gap: 12px;
       flex-wrap: wrap;
       padding-bottom: 12px;
       border-bottom: 1px solid var(--border);
@@ -60,13 +60,13 @@ DASHBOARD_HTML = """<!doctype html>
     }
     h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
     .sub { color: var(--muted); font-size: 12px; }
-    .sync-card {
+    .action-bar {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px 14px;
+      padding: 12px 14px;
       display: grid;
-      gap: 8px;
+      gap: 10px;
     }
     .sync-top {
       display: flex;
@@ -76,7 +76,7 @@ DASHBOARD_HTML = """<!doctype html>
       flex-wrap: wrap;
       font-size: 12.5px;
     }
-    .sync-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .sync-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex-wrap: wrap; }
     .dot {
       width: 8px;
       height: 8px;
@@ -115,11 +115,11 @@ DASHBOARD_HTML = """<!doctype html>
     }
     .split-layout {
       display: grid;
-      grid-template-columns: minmax(340px, 41%) minmax(0, 59%);
+      grid-template-columns: minmax(360px, 44%) minmax(0, 56%);
       gap: 16px;
       align-items: start;
     }
-    @media (max-width: 1020px) {
+    @media (max-width: 1040px) {
       .split-layout { grid-template-columns: 1fr; }
     }
     .pane { display: grid; gap: 14px; min-width: 0; }
@@ -135,12 +135,12 @@ DASHBOARD_HTML = """<!doctype html>
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 10px;
     }
-    @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 580px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 11px 12px;
+      padding: 10px 12px;
     }
     .label {
       font-size: 11px;
@@ -163,7 +163,7 @@ DASHBOARD_HTML = """<!doctype html>
       border: 1px solid var(--border-strong);
       background: var(--surface-2);
       color: var(--text);
-      padding: 6px 10px;
+      padding: 7px 11px;
       font-size: 12.5px;
       font-family: inherit;
     }
@@ -192,25 +192,21 @@ DASHBOARD_HTML = """<!doctype html>
     }
     .text-btn:hover { color: var(--text); filter: none; }
     .text-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+    .gh-links { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12px; }
+    .gh-link { color: #60a5fa; text-decoration: none; font-weight: 600; }
+    .gh-link:hover { text-decoration: underline; }
     .rel-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 8px;
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
+      margin-top: 8px;
       font-size: 12px;
     }
-    .rel-item { display: flex; justify-content: space-between; gap: 6px; padding: 4px 6px; background: var(--surface-2); border-radius: 5px; }
+    .rel-item { display: flex; justify-content: space-between; gap: 6px; padding: 5px 8px; background: var(--surface-2); border-radius: 5px; }
     .ok-txt { color: #4ade80; font-weight: 600; }
     .err-txt { color: #f87171; font-weight: 600; }
     .warn-txt { color: #fbbf24; font-weight: 600; }
-    .runs-scroll {
-      max-height: 460px;
-      overflow-y: auto;
-      margin-top: 8px;
-      border-top: 1px solid var(--border);
-    }
+    .scroll-box { max-height: 360px; overflow-y: auto; margin-top: 8px; border-top: 1px solid var(--border); }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
@@ -230,12 +226,7 @@ DASHBOARD_HTML = """<!doctype html>
       border-top: 1px solid var(--border);
       font-size: 12px;
     }
-    .meta-val {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      color: var(--text);
-      margin-top: 2px;
-      word-break: break-all;
-    }
+    .meta-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text); margin-top: 2px; word-break: break-all; }
     .stage-line {
       display: flex;
       align-items: center;
@@ -255,7 +246,7 @@ DASHBOARD_HTML = """<!doctype html>
       background: var(--terminal);
       border: 1px solid var(--border);
       border-radius: 6px;
-      height: 500px;
+      height: 520px;
       overflow-y: auto;
       padding: 10px 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -263,19 +254,18 @@ DASHBOARD_HTML = """<!doctype html>
     }
     .log-row {
       display: grid;
-      grid-template-columns: 60px 70px 68px 1fr;
-      gap: 8px;
-      padding: 3.5px 0;
+      grid-template-columns: 64px 86px 1fr;
+      gap: 10px;
+      padding: 4px 0;
       border-bottom: 1px solid rgba(30, 41, 59, 0.42);
       align-items: baseline;
       word-break: break-word;
     }
-    .log-ts { color: #64748b; }
-    .log-src { color: var(--accent); font-weight: 600; font-size: 10.5px; text-transform: uppercase; }
-    .log-src.git { color: #c084fc; }
+    .log-ts { color: #64748b; font-variant-numeric: tabular-nums; }
+    .log-src { color: var(--accent); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    .log-src.git, .log-src.github { color: #c084fc; }
     .log-src.preflight { color: #4ade80; }
     .log-src.autopilot { color: #fbbf24; }
-    .log-stage { color: var(--muted); font-size: 11px; }
     .log-msg.cmd { color: #bae6fd; }
     .log-msg.ok { color: #86efac; }
     .log-msg.warn { color: #fde68a; }
@@ -286,13 +276,11 @@ DASHBOARD_HTML = """<!doctype html>
       border-radius: 6px;
       padding: 12px;
       overflow: auto;
-      height: 500px;
+      height: 520px;
       font-size: 12px;
       white-space: pre-wrap;
       margin: 0;
     }
-    details { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 10px; }
-    summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--accent); }
     a { color: #60a5fa; text-decoration: none; }
     a:hover { text-decoration: underline; }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #cbd5e1; }
@@ -302,9 +290,9 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="wrap">
     <header>
       <div>
-        <div class="eyebrow">Autonomous Open-Source Engine</div>
+        <div class="eyebrow">Antigravity Coordinator &bull; Multi-Agent OSS Engine</div>
         <h1>OSS Contrib Engine</h1>
-        <div class="sub">Docker-isolated verification &bull; Policy-safe auto-discovery &bull; Live terminal &amp; PR control</div>
+        <div class="sub">Checks environment &amp; existing forks before forking &bull; Docker test isolation &bull; Automated PR workflow</div>
       </div>
       <div class="row">
         <button id="engineToggleBtn" class="secondary" data-action="autopilot-toggle">Start Automation</button>
@@ -312,17 +300,51 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </header>
 
-    <!-- Real-time Sync & Progress Bar -->
-    <section class="sync-card" aria-label="Real-Time Sync Status">
+    <!-- Front Search & Dynamic Discover Bar -->
+    <section class="action-bar" aria-label="Search and Discover Controls">
+      <div class="row">
+        <input id="frontSearchInput" placeholder="Search GitHub keyword, topic, or owner/repo..." style="flex:1; min-width:220px;" />
+        <button id="frontSearchBtn" class="secondary" data-action="front-search">Search</button>
+        <button id="frontDiscoverBtn" data-action="front-discover">Discover Issues &amp; Check GitHub Repos</button>
+        <select id="autoMode" title="Workflow mode">
+          <option value="review-gate" selected>review-gate (auto-solve, wait for OK)</option>
+          <option value="dry-run">dry-run (safe read-only)</option>
+          <option value="draft-pr">draft-pr</option>
+        </select>
+        <input id="autoLang" value="python" placeholder="Lang" style="width:76px;" />
+        <input id="autoInterval" type="number" value="300" min="15" style="width:70px;" title="Auto-cycle interval (sec)" />
+      </div>
+      <div class="between">
+        <div class="row" style="gap:14px;">
+          <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="allowUnknownChk" type="checkbox" checked style="width:auto;padding:0;" /> Allow unknown AI policy (revert if asked)
+          </label>
+          <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="includeForksChk" type="checkbox" checked style="width:auto;padding:0;" /> Search existing forks too
+          </label>
+          <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="autoRunFoundChk" type="checkbox" checked style="width:auto;padding:0;" /> Auto-run best match on Discover
+          </label>
+          <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="autoWatchOnly" type="checkbox" style="width:auto;padding:0;" /> Watch PRs only
+          </label>
+        </div>
+        <span id="launchStatus" class="sub"></span>
+      </div>
+    </section>
+
+    <!-- Real-time Local Time Sync & Loading Progress Bar -->
+    <section class="action-bar" aria-label="Real-Time Sync Progress">
       <div class="sync-top">
         <div class="sync-left">
           <span id="healthDot" class="dot warn"></span>
-          <strong id="syncTitle">Initializing live sync...</strong>
+          <strong id="syncTitle">Syncing with engine...</strong>
           <span id="syncDetail" class="sub"></span>
+          <div id="barGithubLinks" class="gh-links"></div>
         </div>
-        <div class="row">
-          <span id="syncMetaRight" class="sub">Connecting SSE...</span>
-          <button class="text-btn" data-action="preflight">Verify All</button>
+        <div class="row" style="gap:12px;">
+          <span id="syncMetaRight" class="sub">Local time syncing...</span>
+          <button class="text-btn" data-action="preflight">Verify Env</button>
           <button class="text-btn" data-action="refresh">Sync Now</button>
         </div>
       </div>
@@ -331,101 +353,84 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </section>
 
-    <!-- Left / Right Split Workspace -->
+    <!-- Left / Right Segmented Workspace -->
     <div class="split-layout">
-      <!-- LEFT SEGMENT: Overview, Reliability, Automation & Run Queue -->
+      <!-- LEFT HAND SIDE: Stats, Forks/Reliability, Discovered Repos & What Is Going On Queue -->
       <div id="leftPane" class="pane">
         <section class="kpis" id="metrics"></section>
 
         <section class="card">
-          <div class="between" style="margin-bottom:8px;">
-            <div class="label">Automated Engine &amp; Reliability</div>
-            <span id="autopilotCycleText" class="sub">Idle</span>
-          </div>
-          <div class="row">
-            <select id="autoMode" title="Automation mode">
-              <option value="review-gate" selected>review-gate (auto-solve, wait for OK)</option>
-              <option value="dry-run">dry-run (auto-test, zero writes)</option>
-              <option value="draft-pr">draft-pr</option>
-            </select>
-            <input id="autoLang" value="python" placeholder="Language" style="width:82px;" />
-            <input id="autoInterval" type="number" value="300" min="5" style="width:74px;" title="Cycle interval (s)" />
-            <label class="sub" style="display:flex;align-items:center;gap:4px;">
-              <input id="autoWatchOnly" type="checkbox" style="width:auto;padding:0;" /> Watch only
-            </label>
-          </div>
-          <div class="row" style="margin-top:8px;">
-            <button class="approve" data-action="autopilot-start">Verify &amp; Automate</button>
-            <button class="secondary" data-action="autopilot-stop">Pause</button>
-            <span id="preflightStatusText" class="sub"></span>
+          <div class="between">
+            <div class="label">System, Brain &amp; Fork Quota</div>
+            <span id="forkQuotaText" class="sub">Checking forks...</span>
           </div>
           <div id="reliabilityGrid" class="rel-grid"></div>
+          <div id="forkListLinks" class="gh-links" style="margin-top:8px;"></div>
+        </section>
 
-          <details>
-            <summary>Manual Override: Run Specific Repo or Discover Candidates</summary>
-            <div class="row" style="margin-top:10px;">
-              <input id="repo" placeholder="owner/repo (blank = auto-discover)" style="flex:1;min-width:170px;" />
-              <input id="issue" type="number" placeholder="Issue #" style="width:78px;" />
-            </div>
-            <div class="row" style="margin-top:8px;">
-              <input id="language" value="python" placeholder="Lang" style="width:82px;" />
-              <select id="mode">
-                <option value="dry-run" selected>dry-run (zero writes)</option>
-                <option value="review-gate">review-gate</option>
-                <option value="draft-pr">draft-pr</option>
-                <option value="ready-pr">ready-pr</option>
-              </select>
-              <select id="backend">
-                <option value="auto" selected>auto backend</option>
-                <option value="codex">codex</option>
-                <option value="claude">claude</option>
-                <option value="agy">agy</option>
-                <option value="llm_api">llm_api</option>
-              </select>
-            </div>
-            <div class="row" style="margin-top:8px;">
-              <button class="secondary" data-action="discover">Discover</button>
-              <button data-action="launch">Run Pipeline</button>
-            </div>
-            <div id="launchStatus" class="sub" style="margin-top:6px;"></div>
-            <div id="discoverCard" style="display:none; margin-top:10px; overflow-x:auto;">
-              <table>
-                <thead><tr><th>Score</th><th>Candidate</th><th>Policy</th><th>Action</th></tr></thead>
-                <tbody id="discoverBody"></tbody>
-              </table>
-            </div>
-          </details>
+        <section class="card" id="discoverCard" style="display:none;">
+          <div class="between">
+            <div class="label" id="discoverHeading">Discovered Repositories &amp; Issues</div>
+            <span id="discoverSub" class="sub"></span>
+          </div>
+          <div class="scroll-box" style="max-height:240px;">
+            <table>
+              <thead><tr><th>Issue / Repository</th><th>Env &amp; Policy</th><th>Action</th></tr></thead>
+              <tbody id="discoverBody"></tbody>
+            </table>
+          </div>
         </section>
 
         <section class="card">
           <div class="between">
-            <div class="label" id="runsHeading">Contribution Runs</div>
+            <div class="label" id="runsHeading">Live Activity &amp; Run History</div>
             <span class="sub">Click row to inspect on right</span>
           </div>
-          <div class="runs-scroll">
+          <div class="scroll-box">
             <table>
               <thead>
-                <tr><th>Run / Repository</th><th>Status</th><th>PR / Action</th></tr>
+                <tr><th>Run / Issue</th><th>Status</th><th>GitHub / Action</th></tr>
               </thead>
               <tbody id="runsBody"></tbody>
             </table>
           </div>
         </section>
+
+        <!-- Hidden compatibility inputs preserved cleanly -->
+        <div style="display:none;">
+          <input id="repo" />
+          <input id="issue" type="number" />
+          <input id="language" value="python" />
+          <select id="mode">
+            <option value="review-gate" selected>review-gate</option>
+            <option value="dry-run">dry-run</option>
+            <option value="draft-pr">draft-pr</option>
+            <option value="ready-pr">ready-pr</option>
+          </select>
+          <select id="backend">
+            <option value="auto" selected>auto</option>
+            <option value="agy">agy</option>
+            <option value="codex">codex</option>
+            <option value="claude">claude</option>
+            <option value="llm_api">llm_api</option>
+          </select>
+        </div>
       </div>
 
-      <!-- RIGHT SEGMENT: Active Progress, Live Output & Selected Run Inspector -->
+      <!-- RIGHT HAND SIDE: Live Activity Focus, GitHub Links & Clean Live Output Terminal -->
       <div id="rightPane" class="pane">
         <section class="card">
           <div class="between">
             <div style="min-width:0;">
-              <div class="label" id="focusLabel">Focused Run</div>
-              <div id="activeSummary" style="margin-top:3px; font-weight:600;">Waiting for activity...</div>
+              <div class="label" id="focusLabel">Live Activity</div>
+              <div id="activeSummary" style="margin-top:3px; font-weight:600;">Ready for automated discovery</div>
             </div>
             <div class="row">
               <span id="activeStatusBadge" class="status-text">idle</span>
               <button id="detailWatchBtn" class="secondary" style="display:none;" data-action="watch-detail">Watch PR</button>
             </div>
           </div>
+          <div id="activeLinks" class="gh-links" style="margin-top:8px;"></div>
           <div id="activeMeta" class="meta-strip"></div>
           <div id="stageStepper" class="stage-line"></div>
         </section>
@@ -433,19 +438,22 @@ DASHBOARD_HTML = """<!doctype html>
         <section class="card">
           <div class="between" style="margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:8px;">
             <div class="row" style="gap:14px;">
-              <button class="text-btn active" data-action="tab" data-tab="live">Live Terminal</button>
+              <button class="text-btn active" data-action="tab" data-tab="live">Live Output</button>
               <button class="text-btn" data-action="tab" data-tab="report">Summary</button>
               <button class="text-btn" data-action="tab" data-tab="decision">Triage Pros &amp; Cons</button>
               <button class="text-btn" data-action="tab" data-tab="diff">Git Diff</button>
               <button class="text-btn" data-action="tab" data-tab="quality">Verification &amp; Audit</button>
             </div>
-            <div id="liveFilterBar" class="row" style="gap:12px;">
+            <div id="liveFilterBar" class="row" style="gap:10px;">
               <button class="text-btn active" data-action="log-filter" data-filter="all">All</button>
               <button class="text-btn" data-action="log-filter" data-filter="docker">Docker</button>
               <button class="text-btn" data-action="log-filter" data-filter="git">Git/PR</button>
               <button class="text-btn" data-action="log-filter" data-filter="errors">Errors</button>
               <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
-                <input id="onlySelectedChk" type="checkbox" style="width:auto;padding:0;" /> Run only
+                <input id="rawCmdsChk" type="checkbox" style="width:auto;padding:0;" /> Raw cmds
+              </label>
+              <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                <input id="onlySelectedChk" type="checkbox" style="width:auto;padding:0;" /> This run
               </label>
               <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
                 <input id="autoScrollChk" type="checkbox" checked style="width:auto;padding:0;" /> Auto-scroll
@@ -462,16 +470,16 @@ DASHBOARD_HTML = """<!doctype html>
 
   <script>
     const STAGES = [
-      ['discover', 'Discover'],
-      ['policy', 'Policy'],
-      ['triage', 'Triage'],
-      ['fork', 'Fork'],
-      ['clone', 'Clone'],
-      ['baseline', 'Baseline'],
-      ['plan', 'Solve'],
-      ['diff_guard', 'Guard'],
-      ['verify', 'Docker'],
-      ['pr', 'Commit/PR']
+      ['discover', '1. Scout'],
+      ['policy', '2. Policy'],
+      ['triage', '3. Judge (agy)'],
+      ['fork', '4. Env/Fork'],
+      ['clone', '5. Clone'],
+      ['baseline', '6. Baseline'],
+      ['plan', '7. Plan/Solve'],
+      ['diff_guard', '8. Guard'],
+      ['verify', '9. Docker'],
+      ['pr', '10. Commit/PR']
     ];
 
     let runsCache = [];
@@ -493,11 +501,26 @@ DASHBOARD_HTML = """<!doctype html>
       return el;
     }
 
+    function makeLink(label, href) {
+      const a = makeEl('a', label, 'gh-link');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      return a;
+    }
+
     function makeButton(label, action, attrs = {}, className = 'secondary') {
       const btn = makeEl('button', label, className);
       btn.dataset.action = action;
       Object.entries(attrs).forEach(([k, v]) => { btn.dataset[k] = String(v); });
       return btn;
+    }
+
+    function formatLocalTime(isoStr) {
+      if (!isoStr) return new Date().toLocaleTimeString([], { hour12: false });
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return String(isoStr).slice(11, 19) || '--:--:--';
+      return d.toLocaleTimeString([], { hour12: false });
     }
 
     function apiHeaders() {
@@ -520,6 +543,11 @@ DASHBOARD_HTML = """<!doctype html>
       if (onlySel && onlySel.checked && selectedRunId && ev.run_id !== selectedRunId) {
         return false;
       }
+      const rawChk = document.getElementById('rawCmdsChk');
+      const showRaw = Boolean(rawChk && rawChk.checked);
+      if (!showRaw && (ev.level === 'cmd' || (ev.level === 'output' && (ev.message || '').includes('docker run ')))) {
+        return false;
+      }
       if (logFilter === 'docker') return ev.source === 'docker' || ev.source === 'sandbox' || ev.stage === 'verify' || ev.stage === 'baseline';
       if (logFilter === 'git') return ev.source === 'git' || ev.source === 'github' || ['fork', 'clone', 'commit', 'push', 'pr', 'watch'].includes(ev.stage);
       if (logFilter === 'errors') return ev.level === 'error' || ev.level === 'warn';
@@ -531,16 +559,16 @@ DASHBOARD_HTML = """<!doctype html>
       const filtered = liveEvents.filter(matchesLogFilter);
       box.replaceChildren();
       if (!filtered.length) {
-        box.appendChild(makeEl('div', 'Waiting for live execution events...', 'sub'));
+        box.appendChild(makeEl('div', 'Waiting for live events (click "Discover Issues" or start Automation)...', 'sub'));
         return;
       }
-      filtered.slice(-260).forEach(ev => {
+      filtered.slice(-220).forEach(ev => {
         const row = makeEl('div', null, 'log-row');
-        const tsText = (ev.ts || '').slice(11, 19) || '--:--:--';
+        const tsText = formatLocalTime(ev.ts);
+        const srcText = ev.source === 'agent' ? 'agy' : (ev.source || 'engine');
         row.append(
           makeEl('span', tsText, 'log-ts'),
-          makeEl('span', ev.source || 'engine', `log-src ${ev.source || ''}`),
-          makeEl('span', ev.stage || '-', 'log-stage'),
+          makeEl('span', srcText, `log-src ${ev.source || ''}`),
           makeEl('span', ev.message || '', `log-msg ${ev.level || 'info'}`)
         );
         box.appendChild(row);
@@ -573,33 +601,50 @@ DASHBOARD_HTML = """<!doctype html>
       const focusLabel = document.getElementById('focusLabel');
       const meta = document.getElementById('activeMeta');
       const stepper = document.getElementById('stageStepper');
+      const linksEl = document.getElementById('activeLinks');
       const watchBtn = document.getElementById('detailWatchBtn');
       meta.replaceChildren();
       stepper.replaceChildren();
+      linksEl.replaceChildren();
 
       if (!active) {
-        focusLabel.textContent = 'Focused Run';
+        focusLabel.textContent = 'Live Activity';
         badge.className = 'status-text';
         badge.textContent = 'idle';
-        summary.textContent = 'No runs recorded yet.';
+        summary.textContent = 'Ready. Click Discover Issues or Search to begin.';
         watchBtn.style.display = 'none';
         return;
       }
 
       focusLabel.textContent = selectedRunId === active.run_id
         ? `Selected Run (${active.run_id})`
-        : `Latest Run (${active.run_id})`;
+        : `Live Activity (${active.run_id})`;
       badge.className = `status-text ${active.status}`;
       badge.textContent = active.status;
       summary.textContent = `${active.repo_full_name}#${active.issue_number || '-'} — ${active.issue_title || '(auto discovery)'}`;
+
+      if (active.repo_full_name) {
+        linksEl.appendChild(makeLink(`Repo: ${active.repo_full_name} ↗`, `https://github.com/${active.repo_full_name}`));
+      }
+      const issueUrl = active.issue_url || (active.repo_full_name && active.issue_number ? `https://github.com/${active.repo_full_name}/issues/${active.issue_number}` : '');
+      if (issueUrl && issueUrl.startsWith('http')) {
+        linksEl.appendChild(makeLink(`Issue #${active.issue_number} ↗`, issueUrl));
+      }
+      if (active.fork_full_name) {
+        linksEl.appendChild(makeLink(`Fork: ${active.fork_full_name} ↗`, `https://github.com/${active.fork_full_name}`));
+      }
+      if (active.pr_url && active.pr_url.startsWith('http')) {
+        linksEl.appendChild(makeLink(`PR #${active.pr_number} ↗`, active.pr_url));
+      }
+
       watchBtn.style.display = active.pr_number ? 'inline-block' : 'none';
       watchBtn.dataset.runId = active.run_id;
 
       [
-        ['Fork', active.fork_full_name || 'upstream (read-only)'],
+        ['Fork', active.fork_full_name || 'none (pre-fork check / dry-run)'],
         ['Branch', active.branch_name || '-'],
-        ['Sandbox / Agent', `${(active.telemetry && active.telemetry.sandbox_kind) || '-'} / ${active.backend || '-'}`],
-        ['PR / Commit', active.pr_url || (active.staged_commit_sha ? active.staged_commit_sha.slice(0, 8) : '-')]
+        ['Sandbox / Brain', `${(active.telemetry && active.telemetry.sandbox_kind) || '-'} / ${active.backend || '-'}`],
+        ['Quality / Commit', `${active.quality ? active.quality.score + '/100' : '-'} / ${active.staged_commit_sha ? active.staged_commit_sha.slice(0, 8) : '-'}`]
       ].forEach(([lbl, val]) => {
         const block = makeEl('div', null, null);
         block.append(makeEl('div', lbl, 'label'), makeEl('div', val, 'meta-val'));
@@ -644,15 +689,17 @@ DASHBOARD_HTML = """<!doctype html>
       const detailEl = document.getElementById('syncDetail');
       const rightMeta = document.getElementById('syncMetaRight');
       const fill = document.getElementById('syncBarFill');
+      const barLinks = document.getElementById('barGithubLinks');
+      barLinks.replaceChildren();
 
-      const tsLabel = (st.server_time || '').slice(11, 19) || 'now';
+      const localClock = formatLocalTime(st.server_time);
       if (st.global_kill) {
         dot.className = 'dot err';
         fill.className = 'progress-fill err';
         fill.style.width = '100%';
-        titleEl.textContent = 'Emergency Kill Switch ARMED';
-        detailEl.textContent = st.global_kill_reason || 'All GitHub writes stopped';
-        rightMeta.textContent = `Synced ${tsLabel} UTC`;
+        titleEl.textContent = 'Emergency Stop ARMED';
+        detailEl.textContent = st.global_kill_reason || 'All GitHub writes halted';
+        rightMeta.textContent = `Local ${localClock}`;
         return;
       }
 
@@ -660,9 +707,9 @@ DASHBOARD_HTML = """<!doctype html>
         dot.className = 'dot err';
         fill.className = 'progress-fill err';
         fill.style.width = '100%';
-        titleEl.textContent = 'Reliability Check Failed';
-        detailEl.textContent = (st.preflight && st.preflight.summary) || 'Check Docker / GitHub preflight';
-        rightMeta.textContent = `Synced ${tsLabel} UTC`;
+        titleEl.textContent = 'Check System Health';
+        detailEl.textContent = (st.preflight && st.preflight.summary) || 'Verify Docker / GitHub';
+        rightMeta.textContent = `Local ${localClock}`;
         return;
       }
 
@@ -672,10 +719,13 @@ DASHBOARD_HTML = """<!doctype html>
         fill.className = 'progress-fill running';
         fill.style.width = `${pct}%`;
         titleEl.textContent = prog.repo_full_name
-          ? `${prog.repo_full_name}#${prog.issue_number || '-'} · ${prog.stage} (${pct}%)`
-          : `${prog.stage || 'working'} (${pct}%)`;
-        detailEl.textContent = prog.message || 'Executing pipeline...';
-        rightMeta.textContent = `Live · Synced ${tsLabel} UTC`;
+          ? `${prog.agent_role || prog.stage} · ${prog.repo_full_name}#${prog.issue_number || '-'} (${pct}%)`
+          : `${prog.agent_role || prog.stage} (${pct}%)`;
+        detailEl.textContent = prog.message || 'Working...';
+        if (prog.issue_url) barLinks.appendChild(makeLink('GitHub Issue ↗', prog.issue_url));
+        if (prog.fork_url) barLinks.appendChild(makeLink('Fork ↗', prog.fork_url));
+        if (prog.pr_url) barLinks.appendChild(makeLink('PR ↗', prog.pr_url));
+        rightMeta.textContent = `Running · ${localClock}`;
         return;
       }
 
@@ -683,16 +733,16 @@ DASHBOARD_HTML = """<!doctype html>
       fill.className = 'progress-fill ok';
       if (ap.running && ap.seconds_until_next_cycle !== null && ap.interval_sec) {
         const elapsed = Math.max(0, ap.interval_sec - ap.seconds_until_next_cycle);
-        const pct = Math.max(4, Math.min(100, Math.round((elapsed / ap.interval_sec) * 100)));
+        const pct = Math.max(6, Math.min(100, Math.round((elapsed / ap.interval_sec) * 100)));
         fill.style.width = `${pct}%`;
-        titleEl.textContent = `Automated (${ap.mode}${ap.watch_only ? ', watch-only' : ''})`;
-        detailEl.textContent = `Next automated scan in ${ap.seconds_until_next_cycle}s · Cycle #${ap.cycle_count || 0}`;
+        titleEl.textContent = `Automated Loop (${ap.mode})`;
+        detailEl.textContent = `Next scan in ${ap.seconds_until_next_cycle}s · Cycles=${ap.cycle_count || 0}`;
       } else {
         fill.style.width = '100%';
-        titleEl.textContent = ap.running ? 'Automated Engine Ready' : 'Engine Synced (Paused)';
-        detailEl.textContent = ap.phase_detail || 'Click Verify & Automate to run continuously';
+        titleEl.textContent = ap.running ? 'Automated Engine Ready' : 'Engine Ready (Manual / Paused)';
+        detailEl.textContent = 'Click Discover Issues or Start Automation';
       }
-      rightMeta.textContent = `Synced ${tsLabel} UTC`;
+      rightMeta.textContent = `Synced ${localClock}`;
     }
 
     function renderSystemStatus(st) {
@@ -700,11 +750,12 @@ DASHBOARD_HTML = """<!doctype html>
       systemStatus = st;
       renderSyncBar(st);
       const ap = st.autopilot || {};
-      const pf = st.preflight || {};
       const rel = st.reliability || {};
+      const coord = st.coordinator || {};
+      const forks = st.forks || {};
 
       const toggleBtn = document.getElementById('engineToggleBtn');
-      toggleBtn.textContent = ap.running ? 'Pause Autopilot' : 'Start Autopilot';
+      toggleBtn.textContent = ap.running ? 'Pause Automation' : 'Start Automation';
       toggleBtn.dataset.running = ap.running ? '1' : '0';
 
       const killBtn = document.getElementById('killBtn');
@@ -712,27 +763,35 @@ DASHBOARD_HTML = """<!doctype html>
       killBtn.className = st.global_kill ? 'danger armed' : 'danger';
       killBtn.textContent = st.global_kill ? 'Kill Switch ARMED' : 'Emergency Stop';
 
-      document.getElementById('autopilotCycleText').textContent = ap.running
-        ? `${ap.mode} · cycle #${ap.cycle_count || 0}`
-        : 'idle';
-      document.getElementById('preflightStatusText').textContent = pf.passed
-        ? 'All gates healthy'
-        : (pf.summary || 'Preflight needed');
+      document.getElementById('forkQuotaText').textContent =
+        `Forks: ${forks.used ?? 0}/${forks.limit ?? 20} (${forks.remaining ?? 20} left)`;
 
       const grid = document.getElementById('reliabilityGrid');
       grid.replaceChildren();
       [
+        ['Brain', coord.brain || 'Antigravity', coord.agy_available],
         ['Docker', rel.docker_ok ? `v${rel.docker_version || 'ok'}` : 'OFF', rel.docker_ok],
         ['Sandbox', rel.sandbox_image_ok ? 'py312' : 'fallback', rel.sandbox_image_ok],
-        ['GitHub', rel.github_ok ? (rel.github_user || 'ready') : 'no auth', rel.github_ok],
+        ['GitHub', rel.github_ok ? (rel.github_user || 'ready') : 'check', rel.github_ok],
         ['Open PRs', `${rel.open_prs || 0}/${rel.max_open_prs || 1}`, true],
-        ['Spend', `$${Number(rel.daily_spend_usd || 0).toFixed(2)}/$${Number(rel.max_daily_cost_usd || 10).toFixed(0)}`, true],
-        ['Errors', String(rel.consecutive_errors || 0), (rel.consecutive_errors || 0) === 0]
+        ['API Cost', '$0.00 (local)', true]
       ].forEach(([k, v, ok]) => {
         const box = makeEl('div', null, 'rel-item');
         box.append(makeEl('span', k, 'sub'), makeEl('span', v, ok ? 'ok-txt' : 'err-txt'));
         grid.appendChild(box);
       });
+
+      const fkLinks = document.getElementById('forkListLinks');
+      fkLinks.replaceChildren();
+      const items = forks.items || [];
+      if (items.length) {
+        fkLinks.appendChild(makeEl('span', 'Existing forks:', 'sub'));
+        items.slice(0, 6).forEach(fk => {
+          if (fk.fork_url && fk.fork_url.startsWith('http')) {
+            fkLinks.appendChild(makeLink(fk.fork_full_name.split('/')[1] || fk.fork_full_name, fk.fork_url));
+          }
+        });
+      }
     }
 
     function renderSnapshot(payload) {
@@ -748,16 +807,16 @@ DASHBOARD_HTML = """<!doctype html>
       const blocked = (by.blocked_policy || 0) + (by.failed_verification || 0) + (by.skipped_triage || 0);
 
       document.getElementById('runsHeading').textContent = awaiting > 0
-        ? `Contribution Runs (${runs.length} · ${awaiting} needs approval)`
-        : `Contribution Runs (${runs.length})`;
+        ? `Live Activity & Run History (${runs.length} · ${awaiting} awaiting approval)`
+        : `Live Activity & Run History (${runs.length})`;
 
       const metricsEl = document.getElementById('metrics');
       metricsEl.replaceChildren();
       [
-        ['Runs', metrics.total || 0],
-        ['Needs OK', awaiting],
-        ['Opened/Merged', opened],
-        ['Blocked/Fail', blocked]
+        ['Total Runs', metrics.total || 0],
+        ['Awaiting Approvals', awaiting],
+        ['PRs Opened / Merged', opened],
+        ['Blocked / Failed', blocked]
       ].forEach(([lbl, val]) => {
         const card = makeEl('div', null, 'kpi');
         card.append(makeEl('div', lbl, 'label'), makeEl('div', val, 'metric'));
@@ -773,13 +832,13 @@ DASHBOARD_HTML = """<!doctype html>
         tr.dataset.runId = r.run_id;
 
         const tdRepo = document.createElement('td');
+        const titleLinkHref = r.issue_url || (r.repo_full_name && r.issue_number ? `https://github.com/${r.repo_full_name}/issues/${r.issue_number}` : `https://github.com/${r.repo_full_name}`);
         tdRepo.append(
           makeEl('code', r.run_id),
           document.createTextNode(' '),
-          makeEl('strong', r.repo_full_name),
-          document.createTextNode(`#${r.issue_number || ''}`),
+          makeLink(`${r.repo_full_name}#${r.issue_number || ''}`, titleLinkHref),
           document.createElement('br'),
-          makeEl('span', (r.issue_title || '').slice(0, 70), 'sub')
+          makeEl('span', (r.issue_title || '').slice(0, 65), 'sub')
         );
 
         const tdStatus = document.createElement('td');
@@ -792,12 +851,10 @@ DASHBOARD_HTML = """<!doctype html>
             document.createTextNode(' '),
             makeButton('Reject', 'reject', { runId: r.run_id }, 'danger')
           );
-        } else if (r.pr_url && (r.pr_url.startsWith('https://') || r.pr_url.startsWith('http://'))) {
-          const a = makeEl('a', `PR #${r.pr_number}`);
-          a.href = r.pr_url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          tdAct.appendChild(a);
+        } else if (r.pr_url && r.pr_url.startsWith('http')) {
+          tdAct.appendChild(makeLink(`PR #${r.pr_number} ↗`, r.pr_url));
+        } else if (r.fork_full_name) {
+          tdAct.appendChild(makeLink('Fork ↗', `https://github.com/${r.fork_full_name}`));
         } else {
           tdAct.appendChild(makeEl('span', r.guidelines ? r.guidelines.ai_policy : '-', 'sub'));
         }
@@ -891,6 +948,105 @@ DASHBOARD_HTML = """<!doctype html>
       return res;
     }
 
+    async function runDiscovery({ autoRun = false } = {}) {
+      const statusEl = document.getElementById('launchStatus');
+      const query = document.getElementById('frontSearchInput').value.trim();
+      const allowUnknown = document.getElementById('allowUnknownChk').checked;
+      const includeForks = document.getElementById('includeForksChk').checked;
+      const modeVal = document.getElementById('autoMode').value;
+      const langVal = document.getElementById('autoLang').value.trim() || 'python';
+
+      statusEl.textContent = query
+        ? `Searching GitHub & existing forks for "${query}"...`
+        : 'Scanning GitHub repos & existing forks...';
+
+      const res = await postJson('/api/discover', {
+        search_query: query,
+        language: langVal,
+        limit: 8,
+        include_existing_forks: includeForks,
+        allow_unknown_ai_policy: allowUnknown,
+        auto_run: autoRun,
+        mode: modeVal,
+        backend: 'auto'
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = data.detail || 'Discovery error';
+        return;
+      }
+      const rows = data.candidates || [];
+      document.getElementById('discoverCard').style.display = 'block';
+      document.getElementById('discoverSub').textContent = `${rows.length} candidate(s)`;
+      const body = document.getElementById('discoverBody');
+      body.replaceChildren();
+
+      rows.forEach(c => {
+        const tr = document.createElement('tr');
+        const tdIssue = document.createElement('td');
+        tdIssue.append(
+          makeLink(`${c.repo}#${c.number}`, c.issue_url || c.url),
+          document.createTextNode(` (score ${c.score})`),
+          document.createElement('br'),
+          makeEl('span', (c.title || '').slice(0, 72), 'sub')
+        );
+        if (c.already_forked && c.fork_url) {
+          tdIssue.append(document.createTextNode(' · '), makeLink('Existing Fork ↗', c.fork_url));
+        }
+
+        const tdEnv = document.createElement('td');
+        const envTxt = c.env_fit ? 'Env OK' : 'Env Skip';
+        const polTxt = `${c.ai_policy} / ${envTxt}`;
+        tdEnv.append(
+          makeEl('div', polTxt, c.eligible ? 'ok-txt' : 'err-txt'),
+          makeEl('div', c.eligible ? (c.already_forked ? 'Zero new fork' : 'Ready to fork') : (c.reasons || []).slice(0, 1).join('; '), 'sub')
+        );
+
+        const tdAct = document.createElement('td');
+        tdAct.appendChild(
+          makeButton('Run', 'run-candidate', { repo: c.repo, number: c.number }, c.eligible ? 'approve' : 'secondary')
+        );
+        tr.append(tdIssue, tdEnv, tdAct);
+        body.appendChild(tr);
+      });
+
+      if (data.launched_run_id) {
+        selectedRunId = data.launched_run_id;
+        statusEl.textContent = `Auto-started best candidate (${data.launched_run_id}). Watch Right panel.`;
+      } else {
+        statusEl.textContent = `Found ${rows.length} issue(s).`;
+      }
+      await refreshAll();
+    }
+
+    async function launchSpecificRun(repoName, issueNum) {
+      const statusEl = document.getElementById('launchStatus');
+      const allowUnknown = document.getElementById('allowUnknownChk').checked;
+      const includeForks = document.getElementById('includeForksChk').checked;
+      const modeVal = document.getElementById('autoMode').value;
+      const langVal = document.getElementById('autoLang').value.trim() || 'python';
+
+      statusEl.textContent = `Starting ${repoName}#${issueNum}...`;
+      const res = await postJson('/api/runs', {
+        explicit_repo: repoName || null,
+        issue_number: issueNum ? Number(issueNum) : null,
+        language: langVal,
+        mode: modeVal,
+        backend: 'auto',
+        async_run: true,
+        include_existing_forks: includeForks,
+        allow_unknown_ai_policy: allowUnknown
+      });
+      const data = await res.json();
+      if (res.ok && data.runs && data.runs[0]) {
+        selectedRunId = data.runs[0].run_id;
+        statusEl.textContent = `Running ${data.runs[0].run_id} via Antigravity coordinator.`;
+      } else {
+        statusEl.textContent = data.detail || 'Error launching run';
+      }
+      await refreshAll();
+    }
+
     document.addEventListener('click', async (event) => {
       const actionEl = event.target.closest('[data-action]');
       if (!actionEl) return;
@@ -898,15 +1054,19 @@ DASHBOARD_HTML = """<!doctype html>
       const action = actionEl.dataset.action;
 
       if (action === 'select-run') {
-        if (event.target.closest('button[data-action="approve"], button[data-action="reject"]')) return;
+        if (event.target.closest('button')) return;
         selectedRunId = actionEl.dataset.runId || null;
         renderSnapshot({ runs: runsCache, metrics: lastMetrics });
         if (selectedRunId) await loadRunDetail(selectedRunId);
         if (rightTab === 'live') renderLiveConsole();
-        return;
-      }
-
-      if (action === 'refresh') {
+      } else if (action === 'front-search') {
+        await runDiscovery({ autoRun: false });
+      } else if (action === 'front-discover') {
+        const autoRun = Boolean(document.getElementById('autoRunFoundChk').checked);
+        await runDiscovery({ autoRun });
+      } else if (action === 'run-candidate') {
+        await launchSpecificRun(actionEl.dataset.repo, actionEl.dataset.number);
+      } else if (action === 'refresh') {
         await refreshAll();
       } else if (action === 'log-filter') {
         logFilter = actionEl.dataset.filter || 'all';
@@ -915,13 +1075,11 @@ DASHBOARD_HTML = """<!doctype html>
         });
         renderLiveConsole();
       } else if (action === 'preflight') {
-        document.getElementById('preflightStatusText').textContent = 'Verifying...';
-        const res = await postJson('/api/preflight', {});
-        await res.json();
+        await postJson('/api/preflight', {});
         await refreshAll();
       } else if (action === 'toggle-kill') {
         const currentlyOn = actionEl.dataset.enabled === '1';
-        await postJson('/api/control/kill-switch', { enabled: !currentlyOn, reason: 'Operator header toggle' });
+        await postJson('/api/control/kill-switch', { enabled: !currentlyOn, reason: 'Operator toggle' });
         await refreshAll();
       } else if (action === 'autopilot-toggle') {
         if (actionEl.dataset.running === '1') {
@@ -930,25 +1088,13 @@ DASHBOARD_HTML = """<!doctype html>
           await postJson('/api/autopilot/start', {
             mode: document.getElementById('autoMode').value,
             language: document.getElementById('autoLang').value.trim() || 'python',
+            search_query: document.getElementById('frontSearchInput').value.trim(),
             interval_sec: Number(document.getElementById('autoInterval').value || 300),
-            watch_only: document.getElementById('autoWatchOnly').checked
+            watch_only: document.getElementById('autoWatchOnly').checked,
+            include_existing_forks: document.getElementById('includeForksChk').checked,
+            allow_unknown_ai_policy: document.getElementById('allowUnknownChk').checked
           });
         }
-        await refreshAll();
-      } else if (action === 'autopilot-start') {
-        const res = await postJson('/api/autopilot/start', {
-          mode: document.getElementById('autoMode').value,
-          language: document.getElementById('autoLang').value.trim() || 'python',
-          interval_sec: Number(document.getElementById('autoInterval').value || 300),
-          watch_only: document.getElementById('autoWatchOnly').checked
-        });
-        const data = await res.json();
-        document.getElementById('preflightStatusText').textContent = res.ok
-          ? 'Automation active.'
-          : (data.detail || 'Blocked by preflight');
-        await refreshAll();
-      } else if (action === 'autopilot-stop') {
-        await postJson('/api/autopilot/stop', {});
         await refreshAll();
       } else if (action === 'tab') {
         rightTab = actionEl.dataset.tab || 'live';
@@ -977,75 +1123,18 @@ DASHBOARD_HTML = """<!doctype html>
       } else if (action === 'watch-detail') {
         await postJson('/api/runs/' + encodeURIComponent(actionEl.dataset.runId) + '/watch', {});
         await refreshAll();
-      } else if (action === 'select-candidate') {
-        document.getElementById('repo').value = actionEl.dataset.repo || '';
-        document.getElementById('issue').value = actionEl.dataset.number || '';
-      } else if (action === 'discover') {
-        await discoverRepos();
-      } else if (action === 'launch') {
-        await launchRun();
       }
     });
 
     document.addEventListener('change', (event) => {
-      if (event.target && event.target.id === 'onlySelectedChk') {
+      if (event.target && (event.target.id === 'onlySelectedChk' || event.target.id === 'rawCmdsChk')) {
         renderLiveConsole();
       }
     });
 
-    async function discoverRepos() {
-      const statusEl = document.getElementById('launchStatus');
-      statusEl.textContent = 'Scanning eligible repositories...';
-      const repo = document.getElementById('repo').value.trim();
-      const res = await postJson('/api/discover', {
-        explicit_repo: repo || null,
-        language: document.getElementById('language').value.trim() || 'python',
-        limit: 5
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        statusEl.textContent = data.detail || 'Discovery error';
-        return;
-      }
-      const rows = data.candidates || [];
-      statusEl.textContent = `Found ${rows.length} candidate(s).`;
-      document.getElementById('discoverCard').style.display = 'block';
-      const body = document.getElementById('discoverBody');
-      body.replaceChildren();
-      rows.forEach(c => {
-        const tr = document.createElement('tr');
-        const tdRepo = document.createElement('td');
-        tdRepo.append(makeEl('strong', `${c.repo}#${c.number}`), document.createElement('br'), makeEl('span', c.title, 'sub'));
-        const tdPol = makeEl('td', `${c.ai_policy} (${c.eligible ? 'OK' : 'BLOCKED'})`, c.eligible ? 'ok-txt' : 'err-txt');
-        const tdAct = document.createElement('td');
-        tdAct.appendChild(makeButton('Use', 'select-candidate', { repo: c.repo, number: c.number }));
-        tr.append(makeEl('td', c.score), tdRepo, tdPol, tdAct);
-        body.appendChild(tr);
-      });
-    }
-
-    async function launchRun() {
-      const statusEl = document.getElementById('launchStatus');
-      statusEl.textContent = 'Starting pipeline...';
-      const repo = document.getElementById('repo').value.trim();
-      const issueVal = document.getElementById('issue').value.trim();
-      const res = await postJson('/api/runs', {
-        explicit_repo: repo || null,
-        issue_number: issueVal ? Number(issueVal) : null,
-        language: document.getElementById('language').value.trim() || 'python',
-        mode: document.getElementById('mode').value,
-        backend: document.getElementById('backend').value,
-        async_run: true
-      });
-      const data = await res.json();
-      statusEl.textContent = res.ok
-        ? 'Started ' + (data.runs || []).map(x => x.run_id).join(', ')
-        : (data.detail || 'Error');
-      if (res.ok && data.runs && data.runs[0]) {
-        selectedRunId = data.runs[0].run_id;
-      }
-      await refreshAll();
-    }
+    document.getElementById('frontSearchInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runDiscovery({ autoRun: false });
+    });
 
     function connectStream() {
       if (typeof EventSource === 'undefined') return;
@@ -1058,7 +1147,7 @@ DASHBOARD_HTML = """<!doctype html>
       });
       es.onerror = () => {
         const meta = document.getElementById('syncMetaRight');
-        if (meta) meta.textContent = 'Reconnecting SSE...';
+        if (meta) meta.textContent = 'Reconnecting stream...';
       };
     }
 
@@ -1067,8 +1156,12 @@ DASHBOARD_HTML = """<!doctype html>
       if (systemStatus && systemStatus.autopilot && systemStatus.autopilot.running) {
         if (systemStatus.autopilot.seconds_until_next_cycle > 0) {
           systemStatus.autopilot.seconds_until_next_cycle -= 1;
-          renderSyncBar(systemStatus);
         }
+        systemStatus.server_time = new Date().toISOString();
+        renderSyncBar(systemStatus);
+      } else if (systemStatus) {
+        systemStatus.server_time = new Date().toISOString();
+        renderSyncBar(systemStatus);
       }
     }, 1000);
     setInterval(refreshAll, 10000);

@@ -83,6 +83,8 @@ class DiscoverFilter(BaseModel):
     exclude_repos: list[str] = Field(default_factory=list)
     explicit_repos: list[str] = Field(default_factory=list)
     explicit_issues: list[int] = Field(default_factory=list)
+    search_query: str = ""
+    include_existing_forks: bool = True
     require_license: bool = True
     avoid_beginner_issues: bool = False
 
@@ -96,6 +98,7 @@ class RepoSummary(BaseModel):
     description: str = ""
     default_branch: str = "main"
     stars: int = 0
+    size_kb: int = 0
     language: str = ""
     topics: list[str] = Field(default_factory=list)
     license_spdx: str | None = None
@@ -169,6 +172,8 @@ class IssueCandidate(BaseModel):
     score_reasons: list[str] = Field(default_factory=list)
     score_breakdown: dict[str, float] = Field(default_factory=dict)
     beginner_reserved: bool = False
+    already_forked: bool = False
+    fork_full_name: str | None = None
     repo_health: RepoHealthMetrics | None = None
 
 
