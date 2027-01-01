@@ -377,3 +377,113 @@ def test_agy_backend_passes_configurable_model_and_effort_and_rejects_invalid(tm
     assert "--effort" in solve_cmd and solve_cmd[solve_cmd.index("--effort") + 1] == "xhigh"
     assert "--model" in plan_cmd and plan_cmd[plan_cmd.index("--model") + 1] == "gemini-helium-high"
     assert "--effort" in plan_cmd and plan_cmd[plan_cmd.index("--effort") + 1] == "low"
+
+
+def test_agy_cost_accounting_thinking_and_cached_token_pricing(tmp_path, monkeypatch):
+    import pytest
+
+    from oss_contrib.agent_backends import AgyCliBackend, _estimate_token_cost_usd
+    from oss_contrib.models import IssueCandidate, RepoGuidelines, RepoSummary
+    from oss_contrib.triage import build_ai_triage_evaluator, evaluate_issue_triage
+
+    # Cache reads must be priced strictly cheaper (10% of input rate) than uncached input tokens
+    uncached = _estimate_token_cost_usd(100_000, 0, "agy", cache_read_tokens=0)
+    cached = _estimate_token_cost_usd(0, 0, "agy", cache_read_tokens=100_000)
+    assert cached > 0.0
+    assert cached == pytest.approx(uncached * 0.1, rel=1e-3)
+
+    real_usage = {
+        "input_tokens": 2525,
+        "output_tokens": 457,
+        "thinking_tokens": 451,
+        "cache_read_tokens": 24648,
+        "total_tokens": 2982,
+    }
+    expected_out = 457 + 451
+    expected_cost = _estimate_token_cost_usd(
+        2525,
+        expected_out,
+        "agy",
+        cache_read_tokens=24648,
+    )
+
+    plan_payload = json.dumps(
+        {
+            "conversation_id": "0215971f-aa5c-4559-9944-105c5e144408",
+            "status": "SUCCESS",
+            "response": json.dumps(
+                {
+                    "root_cause": "Missing guard",
+                    "planned_files": ["src/app.py"],
+                    "test_approach": "unit test",
+                }
+            ),
+            "duration_seconds": 12.5,
+            "num_turns": 1,
+            "usage": real_usage,
+        }
+    )
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends.run_popen_with_timeout",
+        lambda *a, **kw: (0, plan_payload),
+    )
+    backend = AgyCliBackend(executable="agy")
+    plan = backend.plan_issue(_sample_task(tmp_path))
+    assert plan.input_tokens == 2525
+    assert plan.output_tokens == expected_out
+    assert plan.cache_read_tokens == 24648
+    assert plan.cost_usd == pytest.approx(expected_cost, rel=1e-4)
+    assert plan.cost_is_estimated is True
+
+    run_payload = json.dumps(
+        {
+            "conversation_id": "2fa9111e-839f-4e5a-8925-949894ca8a4c",
+            "status": "SUCCESS",
+            "response": "Fixed issue cleanly.",
+            "duration_seconds": 21.0,
+            "num_turns": 1,
+            "usage": real_usage,
+        }
+    )
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends.run_popen_with_timeout",
+        lambda *a, **kw: (0, run_payload),
+    )
+    res = backend.run(_sample_task(tmp_path))
+    assert res.input_tokens == 2525
+    assert res.output_tokens == expected_out
+    assert res.cache_read_tokens == 24648
+    assert res.cost_usd == pytest.approx(expected_cost, rel=1e-4)
+    assert res.cost_is_estimated is True
+
+    triage_payload = json.dumps(
+        {
+            "conversation_id": "triage-1",
+            "status": "SUCCESS",
+            "response": json.dumps(
+                {
+                    "verdict": "proceed",
+                    "confidence": 90,
+                    "pros": ["Clear bug"],
+                    "cons": [],
+                    "risks": [],
+                    "rationale": "Strong candidate",
+                }
+            ),
+            "duration_seconds": 8.0,
+            "num_turns": 1,
+            "usage": real_usage,
+        }
+    )
+    monkeypatch.setattr("oss_contrib.triage.shutil.which", lambda name: "C:/bin/agy.exe" if name == "agy" else None)
+    monkeypatch.setattr("oss_contrib.triage.run_popen_with_timeout", lambda *a, **kw: (0, triage_payload))
+    evaluator = build_ai_triage_evaluator(preferred_backend="agy")
+    assert evaluator is not None
+    repo = RepoSummary(full_name="org/demo", owner="org", name="demo", license_spdx="MIT")
+    issue = IssueCandidate(repo=repo, number=42, title="Crash", body="Steps to reproduce:\n```py\nx()\n```", labels=["bug"])
+    brief = evaluate_issue_triage(issue, RepoGuidelines(repo_full_name="org/demo"), [], llm_evaluator=evaluator)
+    assert brief.input_tokens == 2525
+    assert brief.output_tokens == expected_out
+    assert brief.cache_read_tokens == 24648
+    assert brief.cost_usd == pytest.approx(expected_cost, rel=1e-4)
+    assert brief.cost_is_estimated is True

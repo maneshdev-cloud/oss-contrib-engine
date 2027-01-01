@@ -54,7 +54,11 @@ class AgentResult(BaseModel):
     raw_output: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    thinking_tokens: int = 0
     cost_usd: float = 0.0
+    cost_is_estimated: bool = False
+    wall_seconds: float = 0.0
     model_name: str = ""
     quota_exhausted: bool = False
 
@@ -80,16 +84,120 @@ def is_quota_or_credit_error(text: str | None) -> bool:
     return bool(text and _QUOTA_OR_CREDIT_RE.search(text))
 
 
-def _estimate_token_cost_usd(input_tokens: int, output_tokens: int, model: str = "") -> float:
-    """Estimate USD cost conservatively from token counts and model tier."""
+def _estimate_token_cost_usd(
+    input_tokens: int,
+    output_tokens: int,
+    model: str = "",
+    *,
+    cache_read_tokens: int = 0,
+) -> float:
+    """Estimate synthetic USD cost conservatively from token counts, cached reads, and model tier."""
     lower = model.lower()
     if "opus" in lower:
         in_rate, out_rate = 15.0, 75.0
-    elif any(k in lower for k in ("mini", "haiku", "flash", "nano")):
+    elif any(k in lower for k in ("mini", "haiku", "flash", "nano", "lite")):
         in_rate, out_rate = 0.25, 1.25
     else:
         in_rate, out_rate = 2.5, 10.0
-    return round((input_tokens / 1_000_000.0) * in_rate + (output_tokens / 1_000_000.0) * out_rate, 6)
+    cache_rate = in_rate * 0.1
+    return round(
+        (input_tokens / 1_000_000.0) * in_rate
+        + (output_tokens / 1_000_000.0) * out_rate
+        + (cache_read_tokens / 1_000_000.0) * cache_rate,
+        6,
+    )
+
+
+def extract_agy_usage_metrics(
+    payload: dict[str, Any] | None,
+    *,
+    model: str = "agy",
+) -> dict[str, Any]:
+    """Parse `agy -p --output-format json` usage fields into normalized token/synthetic-USD stats."""
+    if not isinstance(payload, dict):
+        return {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "thinking_tokens": 0,
+            "cost_usd": 0.0,
+            "cost_is_estimated": True,
+            "wall_seconds": 0.0,
+            "conversation_id": "",
+        }
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    in_tok = int(usage.get("input_tokens") or 0)
+    raw_out = int(usage.get("output_tokens") or 0)
+    thinking_tok = int(usage.get("thinking_tokens") or 0)
+    cache_tok = int(usage.get("cache_read_tokens") or 0)
+    total_out = raw_out + thinking_tok
+    cost = _estimate_token_cost_usd(
+        in_tok,
+        total_out,
+        model=model or "agy",
+        cache_read_tokens=cache_tok,
+    )
+    return {
+        "input_tokens": in_tok,
+        "output_tokens": total_out,
+        "cache_read_tokens": cache_tok,
+        "thinking_tokens": thinking_tok,
+        "cost_usd": cost,
+        "cost_is_estimated": True,
+        "wall_seconds": float(payload.get("duration_seconds") or 0.0),
+        "conversation_id": str(payload.get("conversation_id") or ""),
+    }
+
+
+def check_agy_quota_remaining(
+    executable: str | None = None,
+    *,
+    min_remaining_fraction: float = 0.05,
+    timeout_sec: int = 10,
+) -> tuple[bool, float | None, str]:
+    """Query `agy usage --json` and report `(ok, min_fraction, detail)` for quota-aware pausing."""
+    exe = executable or _find_cli("agy")
+    if not exe:
+        return True, None, "agy CLI not present"
+    try:
+        rc, raw = run_popen_with_timeout(
+            [exe, "usage", "--json"],
+            cwd=Path.cwd(),
+            env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+            timeout_sec=timeout_sec,
+            shell=False,
+        )
+    except OSError as exc:
+        return True, None, f"agy usage check skipped: {exc}"
+    if rc != 0:
+        return True, None, f"agy usage exited {rc}"
+    parsed = _extract_json_block(raw)
+    if not isinstance(parsed, dict):
+        return True, None, "agy usage returned non-JSON"
+    cmd_obj = parsed.get("command") if isinstance(parsed.get("command"), dict) else {}
+    data_obj = cmd_obj.get("data") if isinstance(cmd_obj.get("data"), dict) else {}
+    groups = data_obj.get("groups") if isinstance(data_obj.get("groups"), list) else []
+    lowest: float | None = None
+    lowest_id = ""
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        for bucket in grp.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            frac = bucket.get("remaining_fraction")
+            if isinstance(frac, (int, float)):
+                fval = float(frac)
+                if lowest is None or fval < lowest:
+                    lowest = fval
+                    lowest_id = str(bucket.get("id") or bucket.get("name") or "bucket")
+    if lowest is not None and lowest <= min_remaining_fraction:
+        return (
+            False,
+            lowest,
+            f"Antigravity quota low (`{lowest_id}` remaining={lowest:.1%} <= {min_remaining_fraction:.1%})",
+        )
+    return True, lowest, "ok"
 
 
 class CodingAgentBackend(Protocol):
@@ -266,6 +374,7 @@ class ClaudeCliBackend:
             input_tokens=in_tok,
             output_tokens=out_tok,
             cost_usd=cost_usd,
+            cost_is_estimated=(raw_cost is None),
             model_name=str((parsed or {}).get("model") or "claude-cli"),
             quota_exhausted=q_hit,
         )
@@ -349,6 +458,7 @@ class CodexCliBackend:
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 cost_usd=_estimate_token_cost_usd(in_tok, out_tok, "codex"),
+                cost_is_estimated=True,
                 model_name="codex-cli",
                 quota_exhausted=(rc != 0)
                 and (is_quota_or_credit_error(last_msg) or is_quota_or_credit_error(raw)),
@@ -561,6 +671,7 @@ class AgyCliBackend:
         mutated = False
         rc = -1
         raw = ""
+        usage_stats: dict[str, Any] = extract_agy_usage_metrics(None, model=self.model or "agy")
         try:
             cmd = self.build_command(
                 task,
@@ -579,8 +690,10 @@ class AgyCliBackend:
                 )
             finally:
                 mutated = _enforce_ro_snapshot_and_revert(task.repo_dir, snapshot)
+            outer = _extract_json_block(raw) if rc == 0 else None
+            if outer is not None:
+                usage_stats = extract_agy_usage_metrics(outer, model=self.model or "agy")
             if rc == 0 and not mutated:
-                outer = _extract_json_block(raw)
                 if outer and _is_agy_error_envelope(outer):
                     outer = None
                 resp_text = _extract_agy_response_text(outer)
@@ -598,6 +711,13 @@ class AgyCliBackend:
                         planned_files=clean_files,
                         test_approach=str(parsed.get("test_approach") or "Add focused regression tests.")[:240],
                         source="agy_planner",
+                        input_tokens=usage_stats["input_tokens"],
+                        output_tokens=usage_stats["output_tokens"],
+                        cache_read_tokens=usage_stats["cache_read_tokens"],
+                        thinking_tokens=usage_stats["thinking_tokens"],
+                        cost_usd=usage_stats["cost_usd"],
+                        cost_is_estimated=True,
+                        wall_seconds=usage_stats["wall_seconds"],
                     )
         except OSError:
             pass
@@ -608,6 +728,13 @@ class AgyCliBackend:
             planned_files=[],
             test_approach="Verify failing baseline or add focused regression test.",
             source="heuristic",
+            input_tokens=usage_stats["input_tokens"],
+            output_tokens=usage_stats["output_tokens"],
+            cache_read_tokens=usage_stats["cache_read_tokens"],
+            thinking_tokens=usage_stats["thinking_tokens"],
+            cost_usd=usage_stats["cost_usd"],
+            cost_is_estimated=bool(usage_stats["input_tokens"] or usage_stats["output_tokens"]),
+            wall_seconds=usage_stats["wall_seconds"],
         )
 
     def run(
@@ -646,12 +773,21 @@ class AgyCliBackend:
             is_error = _is_agy_error_envelope(parsed)
             resp_text = _extract_agy_response_text(parsed)
             summary = resp_text if resp_text is not None else raw
+            usage_stats = extract_agy_usage_metrics(parsed, model=self.model or "agy")
             ok = rc == 0 and not is_error
             return AgentResult(
                 backend_name=self.name,
                 success=ok,
                 summary=summary[:4000],
                 raw_output=raw[-6000:],
+                input_tokens=usage_stats["input_tokens"],
+                output_tokens=usage_stats["output_tokens"],
+                cache_read_tokens=usage_stats["cache_read_tokens"],
+                thinking_tokens=usage_stats["thinking_tokens"],
+                cost_usd=usage_stats["cost_usd"],
+                cost_is_estimated=True,
+                wall_seconds=usage_stats["wall_seconds"],
+                model_name=self.model or "agy-cli",
                 quota_exhausted=(not ok)
                 and (is_quota_or_credit_error(summary) or is_quota_or_credit_error(raw)),
             )

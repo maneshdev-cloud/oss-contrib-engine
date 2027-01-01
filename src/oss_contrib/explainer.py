@@ -11,6 +11,7 @@ from oss_contrib.models import (
     DiffCheckResult,
     QualityReport,
     RepoGuidelines,
+    TelemetryStats,
     VerificationReport,
 )
 
@@ -169,6 +170,7 @@ def build_contribution_summary(
     issue_labels: list[str] | None = None,
     quality: QualityReport | None = None,
     decision: DecisionBrief | None = None,
+    telemetry: TelemetryStats | None = None,
     include_ai_disclosure: bool = True,
     ask_for_merge: bool = True,
 ) -> ContributionSummary:
@@ -249,6 +251,26 @@ def build_contribution_summary(
             f"- **Verdict:** `{decision.verdict.value}` (confidence `{decision.confidence}/100`, impact `{decision.impact_level.value}`)\n"
             f"- **Rationale:** {decision.rationale}\n"
         )
+    telemetry_block = ""
+    if telemetry is not None:
+        cost_label = (
+            "synthetic USD estimate from token counts (backend does not emit billing cost)"
+            if telemetry.cost_is_estimated
+            else "provider-reported USD"
+        )
+        stop_line = (
+            f"- **Budget Cap Stop:** {telemetry.budget_stop_reason}\n"
+            if telemetry.budget_stop_reason
+            else ""
+        )
+        telemetry_block = (
+            "\n## Token Usage, Budgets & Cost\n"
+            f"- **Model:** `{telemetry.model_name or 'auto'}` | **LLM Calls:** `{telemetry.llm_calls}` | **Wall Time:** `{telemetry.total_duration_sec:.2f}s`\n"
+            f"- **Tokens:** input=`{telemetry.input_tokens}`, output(incl. thinking)=`{telemetry.output_tokens}`, "
+            f"thinking=`{telemetry.thinking_tokens}`, cache_read=`{telemetry.cache_read_tokens}`, total=`{telemetry.total_tokens}`\n"
+            f"- **Cost (USD):** `${telemetry.estimated_cost_usd:.6f}` ({cost_label})\n"
+            f"{stop_line}"
+        )
     explanation_md = (
         f"# Contribution Report: {repo_full_name}\n\n"
         f"- **Issue:** {f'#{issue_number} — ' if issue_number is not None else ''}{issue_title}\n"
@@ -257,7 +279,8 @@ def build_contribution_summary(
         f"(+{diff_check.insertions} / -{diff_check.deletions})\n"
         f"- **Verification Passed:** `{verification.passed}`\n"
         f"{quality_line}"
-        f"{triage_block}\n"
+        f"{triage_block}"
+        f"{telemetry_block}\n"
         f"{core_sections}\n"
     )
 

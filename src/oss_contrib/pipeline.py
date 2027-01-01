@@ -19,6 +19,7 @@ import httpx
 from oss_contrib.agent_backends import (
     AgentTask,
     CodingAgentBackend,
+    check_agy_quota_remaining,
     is_quota_or_credit_error,
 )
 from oss_contrib.ast_guard import inspect_patch_integrity
@@ -182,6 +183,74 @@ def _requires_container_for_url(settings: Any, remote_url: str) -> bool:
         settings.require_container_for_untrusted
         and _is_remote_git_url(remote_url)
         and settings.sandbox_mode != "local"
+    )
+
+
+def _accumulate_telemetry(
+    run: ContributionRun,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    thinking_tokens: int = 0,
+    cost_usd: float = 0.0,
+    cost_is_estimated: bool | None = None,
+    calls: int = 0,
+    model_name: str = "",
+) -> None:
+    """Add tokens, synthetic/billed USD cost, and LLM call count onto `run.telemetry`."""
+    run.telemetry.input_tokens += int(input_tokens or 0)
+    run.telemetry.output_tokens += int(output_tokens or 0)
+    run.telemetry.cache_read_tokens += int(cache_read_tokens or 0)
+    run.telemetry.thinking_tokens += int(thinking_tokens or 0)
+    run.telemetry.total_tokens = run.telemetry.input_tokens + run.telemetry.output_tokens
+    run.telemetry.estimated_cost_usd = round(
+        run.telemetry.estimated_cost_usd + float(cost_usd or 0.0),
+        6,
+    )
+    run.telemetry.llm_calls += int(calls or 0)
+    if cost_is_estimated is not None and (input_tokens or output_tokens or cost_usd):
+        run.telemetry.cost_is_estimated = bool(cost_is_estimated)
+    if model_name:
+        run.telemetry.model_name = model_name
+
+
+def _check_job_budget_exceeded(
+    settings: EngineSettings,
+    run: ContributionRun,
+    *,
+    t_start: float,
+) -> str | None:
+    """Return a human-readable budget stop reason if job USD, call count, or wall-clock cap is exceeded."""
+    if settings.max_calls_per_job > 0 and run.telemetry.llm_calls >= settings.max_calls_per_job:
+        return f"Max calls per job cap ({run.telemetry.llm_calls}/{settings.max_calls_per_job}) reached."
+    if settings.max_job_wall_sec > 0 and (time.monotonic() - t_start) >= settings.max_job_wall_sec:
+        elapsed = round(time.monotonic() - t_start, 1)
+        return f"Job wall-clock budget cap ({elapsed}s >= {settings.max_job_wall_sec}s) exceeded."
+    if settings.max_job_cost_usd > 0 and run.telemetry.estimated_cost_usd >= settings.max_job_cost_usd:
+        return (
+            f"Job USD spend cap (${settings.max_job_cost_usd:.2f}) exceeded "
+            f"(estimated=${run.telemetry.estimated_cost_usd:.4f})."
+        )
+    return None
+
+
+def _record_budget_stop(
+    store: RunStore,
+    run: ContributionRun,
+    *,
+    reason: str,
+    context_label: str,
+) -> None:
+    run.telemetry.budget_stop_reason = reason
+    _record_event(run, "spend_cap", reason)
+    store.append_audit_event(
+        run_id=run.run_id,
+        action="spend_cap",
+        repo_full_name=run.repo_full_name,
+        input_summary=context_label,
+        model_output_summary=reason[:300],
+        approval_status="halted",
     )
 
 
@@ -648,6 +717,32 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
+            primary_backend = (
+                backend._backends[0]
+                if hasattr(backend, "_backends") and getattr(backend, "_backends", None)
+                else backend
+            )
+            if (
+                self.settings.check_agy_usage_before_run
+                and getattr(primary_backend, "name", "") == "agy"
+            ):
+                quota_ok, _low_frac, quota_msg = check_agy_quota_remaining(
+                    getattr(primary_backend, "executable", None),
+                    min_remaining_fraction=self.settings.min_agy_remaining_fraction,
+                )
+                if not quota_ok:
+                    run.status = RunStatus.PAUSED_CREDITS
+                    run.checkpoint_stage = "discover"
+                    run.error = quota_msg
+                    run.pending_summary = f"Paused: {quota_msg}"
+                    run.telemetry.budget_stop_reason = quota_msg
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_event(run, "quota_pause", quota_msg)
+                    _record_milestone(run, "discover", "Paused on Antigravity quota", quota_msg, outcome="pending")
+                    self._emit("solve", quota_msg)
+                    self.store.save_run(run)
+                    return run
+
             # Stage 2: Check CONTRIBUTING.md / AGENTS.md / workflows before forking
             self._assert_not_killed_or_paused(candidate.repo.full_name)
             t0 = time.monotonic()
@@ -736,6 +831,17 @@ class ContributionPipeline:
                 llm_evaluator=active_llm_triage,
             )
             run.decision = brief
+            if brief.evaluation_source == "hybrid_rules+llm" or brief.input_tokens or brief.output_tokens:
+                _accumulate_telemetry(
+                    run,
+                    input_tokens=brief.input_tokens,
+                    output_tokens=brief.output_tokens,
+                    cache_read_tokens=brief.cache_read_tokens,
+                    thinking_tokens=brief.thinking_tokens,
+                    cost_usd=brief.cost_usd,
+                    cost_is_estimated=brief.cost_is_estimated,
+                    calls=1,
+                )
             run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
             _record_event(run, "triage", brief.rationale)
             self._emit("triage", brief.rationale)
@@ -745,6 +851,15 @@ class ContributionPipeline:
                 run.pending_summary = "Skipped during pre-fork triage"
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_milestone(run, "triage", "Skipped pre-fork triage", brief.rationale, outcome="skipped")
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+            triage_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+            if triage_budget_stop:
+                _record_budget_stop(self.store, run, reason=triage_budget_stop, context_label="post_triage")
+                run.status = RunStatus.ERROR
+                run.error = triage_budget_stop
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
@@ -974,6 +1089,15 @@ class ContributionPipeline:
 
             # Stage 4b & 5: Explicit written EditPlan + self-correct loop with AST & loop detection
             base_sha = ws.current_head_sha()
+            pre_plan_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+            if pre_plan_budget_stop:
+                _record_budget_stop(self.store, run, reason=pre_plan_budget_stop, context_label="pre_plan")
+                run.status = RunStatus.ERROR
+                run.error = pre_plan_budget_stop
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
             if edit_plan is not None:
                 active_plan = edit_plan
             elif callable(getattr(backend, "plan_issue", None)):
@@ -996,6 +1120,17 @@ class ContributionPipeline:
                     source="heuristic",
                 )
             run.edit_plan = active_plan
+            if active_plan.source == "agy_planner" or active_plan.input_tokens or active_plan.output_tokens:
+                _accumulate_telemetry(
+                    run,
+                    input_tokens=active_plan.input_tokens,
+                    output_tokens=active_plan.output_tokens,
+                    cache_read_tokens=active_plan.cache_read_tokens,
+                    thinking_tokens=active_plan.thinking_tokens,
+                    cost_usd=active_plan.cost_usd,
+                    cost_is_estimated=active_plan.cost_is_estimated,
+                    calls=1,
+                )
             _record_event(
                 run,
                 "plan",
@@ -1025,8 +1160,17 @@ class ContributionPipeline:
 
             max_attempts = self.settings.max_fix_attempts + 1
             quota_halted = False
+            budget_halted = False
             for attempt in range(1, max_attempts + 1):
                 self._assert_not_killed_or_paused(candidate.repo.full_name, run_id=assigned_run_id)
+                pre_solve_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+                if pre_solve_stop:
+                    budget_halted = True
+                    previous_error = (
+                        f"{pre_solve_stop}\n{previous_error}" if previous_error else pre_solve_stop
+                    )
+                    _record_budget_stop(self.store, run, reason=pre_solve_stop, context_label=f"pre_solve_attempt_{attempt}")
+                    break
                 self.store.refresh_repo_lock(candidate.repo.full_name, assigned_run_id)
                 run.telemetry.solve_attempts = attempt
                 prompt = _build_agent_prompt(
@@ -1065,15 +1209,17 @@ class ContributionPipeline:
                     timeout_sec=self.settings.agent_timeout_sec,
                     on_progress=self._emit,
                 )
-                run.telemetry.input_tokens += int(getattr(agent_res, "input_tokens", 0) or 0)
-                run.telemetry.output_tokens += int(getattr(agent_res, "output_tokens", 0) or 0)
-                run.telemetry.total_tokens = run.telemetry.input_tokens + run.telemetry.output_tokens
-                run.telemetry.estimated_cost_usd = round(
-                    run.telemetry.estimated_cost_usd + float(getattr(agent_res, "cost_usd", 0.0) or 0.0),
-                    6,
+                _accumulate_telemetry(
+                    run,
+                    input_tokens=int(getattr(agent_res, "input_tokens", 0) or 0),
+                    output_tokens=int(getattr(agent_res, "output_tokens", 0) or 0),
+                    cache_read_tokens=int(getattr(agent_res, "cache_read_tokens", 0) or 0),
+                    thinking_tokens=int(getattr(agent_res, "thinking_tokens", 0) or 0),
+                    cost_usd=float(getattr(agent_res, "cost_usd", 0.0) or 0.0),
+                    cost_is_estimated=getattr(agent_res, "cost_is_estimated", None),
+                    calls=1,
+                    model_name=getattr(agent_res, "model_name", "") or "",
                 )
-                if getattr(agent_res, "model_name", ""):
-                    run.telemetry.model_name = agent_res.model_name
                 agent_summary = redact_secrets(agent_res.summary)
                 if not agent_res.success:
                     if getattr(agent_res, "quota_exhausted", False) or is_quota_or_credit_error(agent_summary):
@@ -1169,14 +1315,11 @@ class ContributionPipeline:
                         ws.reset_working_tree()
                         break
                     seen_attempt_sigs.add((diff_sig, err_sig))
-                    if (
-                        self.settings.max_job_cost_usd > 0
-                        and run.telemetry.estimated_cost_usd >= self.settings.max_job_cost_usd
-                    ):
-                        previous_error = (
-                            f"Job USD spend cap (${self.settings.max_job_cost_usd:.2f}) exceeded.\n{previous_error}"
-                        )
-                        _record_event(run, "spend_cap", previous_error)
+                    diff_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+                    if diff_budget_stop:
+                        budget_halted = True
+                        previous_error = f"{diff_budget_stop}\n{previous_error}"
+                        _record_budget_stop(self.store, run, reason=diff_budget_stop, context_label=f"diff_guard_attempt_{attempt}")
                         ws.reset_working_tree()
                         break
                     _record_event(run, "diff_guard", previous_error)
@@ -1258,22 +1401,11 @@ class ContributionPipeline:
                     _record_event(run, "loop_detected", previous_error)
                     break
                 seen_attempt_sigs.add((diff_sig, err_sig))
-                if (
-                    self.settings.max_job_cost_usd > 0
-                    and run.telemetry.estimated_cost_usd >= self.settings.max_job_cost_usd
-                ):
-                    previous_error = (
-                        f"Job USD spend cap (${self.settings.max_job_cost_usd:.2f}) exceeded.\n{previous_error}"
-                    )
-                    _record_event(run, "spend_cap", previous_error)
-                    self.store.append_audit_event(
-                        run_id=run.run_id,
-                        action="spend_cap",
-                        repo_full_name=candidate.repo.full_name,
-                        input_summary=f"attempt {attempt}",
-                        model_output_summary=previous_error[:300],
-                        approval_status="halted",
-                    )
+                verify_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+                if verify_budget_stop:
+                    budget_halted = True
+                    previous_error = f"{verify_budget_stop}\n{previous_error}"
+                    _record_budget_stop(self.store, run, reason=verify_budget_stop, context_label=f"attempt {attempt}")
                     break
                 _record_event(run, "verify", f"Attempt {attempt} failed verification")
                 self._emit("verify", f"Attempt {attempt} failed checks; feeding trace back to agent...")
@@ -1310,6 +1442,14 @@ class ContributionPipeline:
                     or non_regression_ok
                 )
             )
+
+            if budget_halted and (not diff_check or not diff_check.passed or not final_verif_ok):
+                run.status = RunStatus.ERROR
+                run.error = redact_secrets(previous_error or run.telemetry.budget_stop_reason or "Budget cap exceeded.")
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
 
             if not diff_check or not diff_check.passed or not final_verif_ok:
                 run.status = RunStatus.FAILED_VERIFICATION
@@ -1379,6 +1519,7 @@ class ContributionPipeline:
                 issue_labels=candidate.labels,
                 quality=quality,
                 decision=run.decision,
+                telemetry=run.telemetry,
                 include_ai_disclosure=self.settings.include_ai_disclosure,
                 ask_for_merge=ask_for_merge,
             )

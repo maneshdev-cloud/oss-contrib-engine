@@ -1,5 +1,17 @@
 # Changelog
 
+## 2027-01-01 — Phase 0.2: `agy` token/cost accounting, cache-read pricing, and wall/calls/quota caps
+- **What changed:**
+  - Added `extract_agy_usage_metrics` and `check_agy_quota_remaining` in `src/oss_contrib/agent_backends.py` and updated `_estimate_token_cost_usd` to price `cache_read_tokens` at 10% of input token rate and count `thinking_tokens` inside `output_tokens`.
+  - Populated token, cache-read, thinking, wall-clock, and synthetic USD estimate fields in `AgyCliBackend.plan_issue`, `AgyCliBackend.run`, `build_ai_triage_evaluator` (`src/oss_contrib/triage.py`), `DecisionBrief`, `EditPlan`, `AgentResult`, and `TelemetryStats` (`src/oss_contrib/models.py`).
+  - Added `max_job_wall_sec`, `max_calls_per_job`, `min_agy_remaining_fraction`, and `check_agy_usage_before_run` in `src/oss_contrib/config.py`, and enforced job USD, wall-clock, call count, daily USD caps, and pre-run `agy usage --json` quota pause (`PAUSED_CREDITS`) in `src/oss_contrib/pipeline.py`.
+  - Updated `build_contribution_summary` (`src/oss_contrib/explainer.py`) to include a `## Token Usage, Budgets & Cost` section in the local run report (`explanation_md`) explicitly labeling synthetic token-based USD estimates.
+  - Added TDD tests `test_agy_cost_accounting_thinking_and_cached_token_pricing` (`tests/test_backends.py`) and `test_agy_pipeline_accumulates_tokens_enforces_calls_wall_and_quota_caps` (`tests/test_analytics_audit_and_caps.py`).
+- **Why:**
+  - Enable budget guardrails (`max_job_cost_usd`, `max_daily_cost_usd`, `max_calls_per_job`, `max_job_wall_sec`, and `agy usage` quota checks) for `agy` runs instead of silently logging `0` tokens and `$0.00`.
+- **How tested:**
+  - Verified TDD RED failures on both new tests, then ran `ruff check src tests` + targeted suites (`23/23` passed) and full `pytest -q`.
+
 ## 2027-01-01 — Item D: Close `require_container` gaps in PR sync & SWE-bench Docker grading
 - **What changed:**
   - Threaded `require_container: bool = False` across `verifier.py` (`_exec_commands`, `run_verification`, `run_scoped_only_verification`, `detect_baseline_flakiness`, `verify_new_tests_reproduce_bug`).

@@ -306,3 +306,166 @@ def test_audit_log_redacts_secrets_tracks_provenance_metrics_and_backup_restore(
     assert pruned == 1
     assert store.get_run("very_old") is None
     assert store.get_run(run.run_id) is not None
+
+
+def test_agy_pipeline_accumulates_tokens_enforces_calls_wall_and_quota_caps(tmp_path, monkeypatch) -> None:
+    from oss_contrib.agent_backends import AgyCliBackend
+
+    up, _fk = _make_bare_repo(
+        tmp_path,
+        {
+            "CONTRIBUTING.md": "AI-assisted PRs welcome with disclosure.\n",
+            "pyproject.toml": "[project]\nname='agycap'\nversion='0.1.0'\n",
+            "calc.py": "def add(a, b):\n    return a - b\n",
+            "test_calc.py": "from calc import add\ndef test_a():\n    assert add(2, 3) == 5\n",
+        },
+    )
+    repo = RepoSummary(full_name="org/agycap", owner="org", name="agycap", clone_url=str(up), license_spdx="MIT")
+    issue = IssueCandidate(repo=repo, number=1, title="Fix add", body="Steps to reproduce:\n```python\nassert add(2,3)==5\n```", labels=["bug"])
+
+    class _GH:
+        def get_issue(self, r, n):
+            return issue
+
+        def get_issue_comments(self, r, n):
+            return []
+
+        def get_file_content(self, r, p, *, ref=None):
+            return "AI-assisted PRs welcome with disclosure.\n" if p == "CONTRIBUTING.md" else None
+
+        def list_directory(self, r, p="", *, ref=None):
+            return []
+
+    sample_usage = {
+        "input_tokens": 2000,
+        "output_tokens": 400,
+        "thinking_tokens": 100,
+        "cache_read_tokens": 10000,
+        "total_tokens": 2400,
+    }
+    monkeypatch.setattr("oss_contrib.triage.shutil.which", lambda name: "C:/bin/agy.exe" if name == "agy" else None)
+    monkeypatch.setattr(
+        "oss_contrib.triage.run_popen_with_timeout",
+        lambda *a, **kw: (
+            0,
+            json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": json.dumps({"verdict": "proceed", "confidence": 90, "pros": [], "cons": [], "risks": [], "rationale": "ok"}),
+                    "duration_seconds": 5.0,
+                    "usage": sample_usage,
+                }
+            ),
+        ),
+    )
+
+    def _fake_agy_agent(cmd, *, cwd, **kwargs):
+        if "--mode" in cmd and "plan" in cmd:
+            return 0, json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": json.dumps({"root_cause": "Wrong operator", "planned_files": ["calc.py"], "test_approach": "pytest"}),
+                    "duration_seconds": 4.0,
+                    "usage": sample_usage,
+                }
+            )
+        Path(cwd, "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        return 0, json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": "Fixed calc.py",
+                "duration_seconds": 6.0,
+                "usage": sample_usage,
+            }
+        )
+
+    monkeypatch.setattr("oss_contrib.agent_backends.run_popen_with_timeout", _fake_agy_agent)
+
+    # 1. Successful run accumulates tokens across triage + plan + solve and labels estimate in explanation_md
+    cfg = EngineSettings(
+        workspace_dir=tmp_path / "ws1",
+        artifacts_dir=tmp_path / "art1",
+        db_path=tmp_path / "db1.sqlite",
+        check_agy_usage_before_run=False,
+        max_calls_per_job=10,
+        max_job_wall_sec=300,
+    )
+    pipe = ContributionPipeline(github=_GH(), settings=cfg, store=RunStore(cfg.db_path))
+    run_ok = pipe.run_issue("org/agycap", 1, backend=AgyCliBackend("agy"), mode=SubmissionMode.DRY_RUN)
+    assert run_ok.status == RunStatus.SOLVED
+    assert run_ok.telemetry.llm_calls == 3
+    assert run_ok.telemetry.input_tokens == 6000
+    assert run_ok.telemetry.output_tokens == 1500
+    assert run_ok.telemetry.cache_read_tokens == 30000
+    assert run_ok.telemetry.estimated_cost_usd > 0.0
+    assert run_ok.telemetry.cost_is_estimated is True
+    assert run_ok.summary is not None
+    assert "estimate" in run_ok.summary.explanation_md.lower()
+
+    # 2. Max calls per job halts cleanly after 1 call (triage + plan hits cap before solve)
+    cfg_calls = EngineSettings(
+        workspace_dir=tmp_path / "ws2",
+        artifacts_dir=tmp_path / "art2",
+        db_path=tmp_path / "db2.sqlite",
+        check_agy_usage_before_run=False,
+        max_calls_per_job=1,
+    )
+    pipe_calls = ContributionPipeline(github=_GH(), settings=cfg_calls, store=RunStore(cfg_calls.db_path))
+    r_calls = pipe_calls.run_issue("org/agycap", 1, backend=AgyCliBackend("agy"), mode=SubmissionMode.DRY_RUN)
+    assert r_calls.status == RunStatus.ERROR
+    assert "max" in (r_calls.error or "").lower() and "call" in (r_calls.error or "").lower()
+
+    # 3. Wall-clock cap halts cleanly
+    clock = {"t": 100.0}
+    monkeypatch.setattr(
+        "oss_contrib.pipeline.time.monotonic",
+        lambda: clock.__setitem__("t", clock["t"] + 15.0) or clock["t"],
+    )
+    cfg_wall = EngineSettings(
+        workspace_dir=tmp_path / "ws3",
+        artifacts_dir=tmp_path / "art3",
+        db_path=tmp_path / "db3.sqlite",
+        check_agy_usage_before_run=False,
+        max_job_wall_sec=20,
+    )
+    pipe_wall = ContributionPipeline(github=_GH(), settings=cfg_wall, store=RunStore(cfg_wall.db_path))
+    r_wall = pipe_wall.run_issue("org/agycap", 1, backend=AgyCliBackend("agy"), mode=SubmissionMode.DRY_RUN)
+    assert r_wall.status == RunStatus.ERROR
+    assert "wall" in (r_wall.error or "").lower()
+
+    # 4. Pre-run `agy usage --json` with low remaining_fraction pauses with PAUSED_CREDITS
+    monkeypatch.undo()
+    monkeypatch.setattr("oss_contrib.triage.shutil.which", lambda name: "C:/bin/agy.exe" if name == "agy" else None)
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends.run_popen_with_timeout",
+        lambda cmd, **kw: (
+            0,
+            json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "command": {
+                        "name": "usage",
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Gemini Models",
+                                    "buckets": [{"id": "gemini-5h", "remaining_fraction": 0.02}],
+                                }
+                            ]
+                        },
+                    },
+                }
+            ),
+        ),
+    )
+    cfg_quota = EngineSettings(
+        workspace_dir=tmp_path / "ws4",
+        artifacts_dir=tmp_path / "art4",
+        db_path=tmp_path / "db4.sqlite",
+        check_agy_usage_before_run=True,
+        min_agy_remaining_fraction=0.05,
+    )
+    pipe_quota = ContributionPipeline(github=_GH(), settings=cfg_quota, store=RunStore(cfg_quota.db_path))
+    r_quota = pipe_quota.run_issue("org/agycap", 1, backend=AgyCliBackend("agy"), mode=SubmissionMode.DRY_RUN)
+    assert r_quota.status == RunStatus.PAUSED_CREDITS
+    assert "remaining" in (r_quota.error or "").lower() or "quota" in (r_quota.error or "").lower()

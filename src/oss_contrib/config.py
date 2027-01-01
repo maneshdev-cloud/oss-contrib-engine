@@ -77,6 +77,10 @@ class EngineSettings(BaseSettings):
     github_write_cooldown_sec: float = Field(default=4.0, ge=0.0, le=60.0)
     max_job_cost_usd: float = Field(default=1.0, ge=0.0, le=100.0)
     max_daily_cost_usd: float = Field(default=10.0, ge=0.0, le=1000.0)
+    max_job_wall_sec: int = Field(default=900, ge=0, le=86400)
+    max_calls_per_job: int = Field(default=10, ge=0, le=100)
+    min_agy_remaining_fraction: float = Field(default=0.05, ge=0.0, le=1.0)
+    check_agy_usage_before_run: bool = True
     retention_days: int = Field(default=90, ge=1, le=3650)
     git_author_name: str = "oss-contrib-bot"
     git_author_email: str = "oss-contrib-bot@users.noreply.github.com"

@@ -152,6 +152,13 @@ class DecisionBrief(BaseModel):
     risks: list[str] = Field(default_factory=list)
     rationale: str = ""
     evaluation_source: str = "deterministic_triage"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    thinking_tokens: int = 0
+    cost_usd: float = 0.0
+    cost_is_estimated: bool = False
+    wall_seconds: float = 0.0
 
 
 class IssueCandidate(BaseModel):
@@ -261,6 +268,13 @@ class EditPlan(BaseModel):
     planned_files: list[str] = Field(default_factory=list)
     test_approach: str = ""
     source: str = "heuristic"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    thinking_tokens: int = 0
+    cost_usd: float = 0.0
+    cost_is_estimated: bool = False
+    wall_seconds: float = 0.0
 
 
 class EnvironmentCompatibility(BaseModel):
@@ -304,8 +318,13 @@ class TelemetryStats(BaseModel):
     sandbox_kind: str = "local-scrubbed"
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
+    thinking_tokens: int = 0
     total_tokens: int = 0
+    llm_calls: int = 0
     estimated_cost_usd: float = 0.0
+    cost_is_estimated: bool = True
+    budget_stop_reason: str = ""
     model_name: str = ""
     prompt_version: str = "v2"
     prompt_hash: str = ""

@@ -16,7 +16,11 @@ from typing import Any
 
 import httpx
 
-from oss_contrib.agent_backends import is_quota_or_credit_error
+from oss_contrib.agent_backends import (
+    _estimate_token_cost_usd,
+    extract_agy_usage_metrics,
+    is_quota_or_credit_error,
+)
 from oss_contrib.config import normalize_agy_effort
 from oss_contrib.models import (
     AIPolicyStatus,
@@ -467,6 +471,7 @@ def evaluate_issue_triage(
             )
             ai_conf = int(ai_verdict.get("confidence", confidence))
             rationale = str(ai_verdict.get("rationale") or "Evaluated via hybrid triage.")
+            tel = ai_verdict.get("_telemetry") if isinstance(ai_verdict.get("_telemetry"), dict) else {}
             return DecisionBrief(
                 verdict=verdict_enum,
                 impact_level=impact,
@@ -480,6 +485,13 @@ def evaluate_issue_triage(
                 risks=risks,
                 rationale=rationale,
                 evaluation_source=source,
+                input_tokens=int(tel.get("input_tokens") or 0),
+                output_tokens=int(tel.get("output_tokens") or 0),
+                cache_read_tokens=int(tel.get("cache_read_tokens") or 0),
+                thinking_tokens=int(tel.get("thinking_tokens") or 0),
+                cost_usd=float(tel.get("cost_usd") or 0.0),
+                cost_is_estimated=bool(tel.get("cost_is_estimated", False)),
+                wall_seconds=float(tel.get("wall_seconds") or 0.0),
             )
 
     confidence = max(25, min(98, confidence))
@@ -552,15 +564,16 @@ def _extract_triage_json(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _parse_cli_triage_response(raw: str) -> dict[str, Any] | None:
-    """Unwrap an agy (`response`) or Claude (`result`) CLI envelope into a triage verdict dict."""
+def _parse_cli_triage_response(raw: str, *, model: str = "agy") -> dict[str, Any] | None:
+    """Unwrap an agy (`response`) or Claude (`result`) CLI envelope and attach parsed usage telemetry."""
     outer = _extract_triage_json(raw)
     if not outer:
         return None
     if str(outer.get("status") or "").strip().upper() in {"ERROR", "FAILED"}:
         return None
     inner = outer.get("response")
-    if not isinstance(inner, str):
+    is_agy = isinstance(inner, str)
+    if not is_agy:
         inner = outer.get("result")
     if isinstance(inner, str):
         parsed = _extract_triage_json(inner)
@@ -568,7 +581,26 @@ def _parse_cli_triage_response(raw: str) -> dict[str, Any] | None:
         parsed = outer
     else:
         parsed = None
-    return parsed if parsed and "verdict" in parsed else None
+    if not (parsed and "verdict" in parsed):
+        return None
+    if is_agy or isinstance(outer.get("usage"), dict):
+        if is_agy:
+            parsed["_telemetry"] = extract_agy_usage_metrics(outer, model=model or "agy")
+        else:
+            u = outer.get("usage") or {}
+            in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+            out_tok = int(u.get("output_tokens") or 0)
+            raw_cost = outer.get("total_cost_usd") if outer.get("total_cost_usd") is not None else outer.get("cost_usd")
+            parsed["_telemetry"] = {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_tokens": int(u.get("cache_read_tokens") or 0),
+                "thinking_tokens": int(u.get("thinking_tokens") or 0),
+                "cost_usd": float(raw_cost) if raw_cost is not None else _estimate_token_cost_usd(in_tok, out_tok, "claude"),
+                "cost_is_estimated": (raw_cost is None),
+                "wall_seconds": float(outer.get("duration_seconds") or 0.0),
+            }
+    return parsed
 
 
 def build_ai_triage_evaluator(
@@ -657,7 +689,7 @@ def build_ai_triage_evaluator(
                     if ro_entries != allowed_entries or prompt_tampered:
                         return None
                     if rc == 0 and not is_quota_or_credit_error(raw):
-                        parsed = _parse_cli_triage_response(raw)
+                        parsed = _parse_cli_triage_response(raw, model=clean_agy_model or "agy")
                         if parsed:
                             return parsed
 
@@ -698,7 +730,7 @@ def build_ai_triage_evaluator(
                     if list(ro_dir.rglob("*")):
                         return None
                     if rc == 0 and not is_quota_or_credit_error(raw):
-                        parsed = _parse_cli_triage_response(raw)
+                        parsed = _parse_cli_triage_response(raw, model="claude")
                         if parsed:
                             return parsed
 
