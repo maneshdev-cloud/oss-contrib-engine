@@ -445,9 +445,6 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="between">
           <div class="row" style="gap:14px;">
             <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
-              <input id="allowUnknownChk" type="checkbox" checked style="width:auto;padding:0;" /> Allow unknown AI policy
-            </label>
-            <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
               <input id="includeForksChk" type="checkbox" checked style="width:auto;padding:0;" /> Include existing forks &amp; leftovers
             </label>
             <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
@@ -1555,7 +1552,6 @@ DASHBOARD_HTML = """<!doctype html>
     async function runDiscovery({ explicitRepo = null, autoRun = false } = {}) {
       const statusEl = document.getElementById('launchStatus');
       const query = document.getElementById('frontSearchInput').value.trim();
-      const allowUnknown = document.getElementById('allowUnknownChk').checked;
       const includeForks = document.getElementById('includeForksChk').checked;
       const modeVal = document.getElementById('autoMode').value;
       const langVal = document.getElementById('autoLang').value.trim() || 'python';
@@ -1570,7 +1566,6 @@ DASHBOARD_HTML = """<!doctype html>
         language: langVal,
         limit: 8,
         include_existing_forks: includeForks,
-        allow_unknown_ai_policy: allowUnknown,
         auto_run: autoRun,
         mode: modeVal,
         backend: 'auto'
@@ -1624,7 +1619,6 @@ DASHBOARD_HTML = """<!doctype html>
 
     async function launchSpecificRun(repoName, issueNum) {
       const statusEl = document.getElementById('launchStatus');
-      const allowUnknown = document.getElementById('allowUnknownChk').checked;
       const includeForks = document.getElementById('includeForksChk').checked;
       const modeVal = document.getElementById('autoMode').value;
       const langVal = document.getElementById('autoLang').value.trim() || 'python';
@@ -1637,8 +1631,7 @@ DASHBOARD_HTML = """<!doctype html>
         mode: modeVal,
         backend: 'auto',
         async_run: true,
-        include_existing_forks: includeForks,
-        allow_unknown_ai_policy: allowUnknown
+        include_existing_forks: includeForks
       });
       const data = await res.json();
       if (res.ok && data.runs && data.runs[0]) {
@@ -1742,8 +1735,7 @@ DASHBOARD_HTML = """<!doctype html>
               language: document.getElementById('autoLang').value.trim() || 'python',
               search_query: document.getElementById('frontSearchInput').value.trim(),
               max_workers: mwNum > 0 ? mwNum : null,
-              include_existing_forks: document.getElementById('includeForksChk').checked,
-              allow_unknown_ai_policy: document.getElementById('allowUnknownChk').checked
+              include_existing_forks: document.getElementById('includeForksChk').checked
             });
             const data = await res.json();
             if (res.ok) {

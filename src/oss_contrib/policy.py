@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
+from oss_contrib.agent_backends import _extract_json_block, is_quota_or_credit_error
+from oss_contrib.config import normalize_agy_effort
 from oss_contrib.models import AIPolicyStatus, RepoGuidelines
-from oss_contrib.sandbox import split_safe_command
+from oss_contrib.sandbox import build_scrubbed_env, run_popen_with_timeout, split_safe_command
 
 GOVERNANCE_PATHS = [
     "CONTRIBUTING.md",
     ".github/CONTRIBUTING.md",
     "docs/CONTRIBUTING.md",
     "CONTRIBUTING.rst",
+    "CONTRIBUTING.txt",
     "AI_POLICY.md",
     ".github/AI_POLICY.md",
     "GOVERNANCE.md",
@@ -24,6 +34,7 @@ GOVERNANCE_PATHS = [
     "CLAUDE.md",
     ".github/copilot-instructions.md",
     "CODE_OF_CONDUCT.md",
+    ".github/CODE_OF_CONDUCT.md",
     "SECURITY.md",
     ".github/SECURITY.md",
     "ISSUE_TEMPLATE.md",
@@ -37,36 +48,124 @@ PR_TEMPLATE_PATHS = [
     "docs/PULL_REQUEST_TEMPLATE.md",
 ]
 
+_AI_TERMS = (
+    r"(?:generative\s+ai|large\s+language\s+models?|ai\s+coding\s+assistants?"
+    r"|ai\s+tools?|ai\s+assistance|chatgpt|copilot|claude|cursor|gpt\s+models?"
+    r"|automated\s+tools?|machine[-\s]?generated|ai|llms?)"
+)
+
 _AI_BAN_PATTERNS = [
-    re.compile(r"\bno\s+ai[-\s]?generated\b", re.IGNORECASE),
-    re.compile(r"\bno\s+ai\s+(?:prs?|pull\s+requests?|code|contributions?)\b", re.IGNORECASE),
+    re.compile(r"\bno\s+ai[-\s]?(?:generated|assisted)\b", re.IGNORECASE),
+    re.compile(r"\bno\s+ai\s+(?:prs?|pull\s+requests?|code|contributions?|patches?|slop)\b", re.IGNORECASE),
+    re.compile(r"\b(?:strict\s+)?no[-\s]?llms?\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:ai|llm)[-\s]?(?:generated|assisted)\s+(?:prs?|pull\s+requests?|code|contributions?)\s+"
-        r"(?:are|is)\s+(?:not\s+(?:accepted|allowed|permitted|welcome)|prohibited|banned|forbidden|will\s+be\s+(?:closed|rejected))\b",
+        r"\b(?:ai|llms?|machine)[-\s]?(?:generated|assisted|written|authored)\s+"
+        r"(?:prs?|pull\s+requests?|code|contributions?|patches?|submissions?)\s+"
+        r"(?:are|is|will\s+be)\s+(?:(?:strictly|explicitly|completely|totally)\s+)?(?:not\s+(?:accepted|allowed|permitted|welcome)|prohibited|banned|forbidden|disallowed|blocked|closed|rejected)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bdo\s+not\s+(?:submit|accept)\s+(?:any\s+)?(?:ai|llm|automated|bot)[-\s]?(?:generated\s+)?(?:prs?|pull\s+requests?|code|contributions?)?\b",
+        r"\b(?:do\s+not|don't|must\s+not|may\s+not|cannot|never|refrain\s+from|will\s+not)\b"
+        r"[^\n]{0,90}\b(?:accept|use|submit|open|using|submitting|tolerate)\b"
+        rf"[^\n]{{0,90}}\b{_AI_TERMS}\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\bnot\s+accept(?:ing)?\s+(?:any\s+)?(?:ai|llm)[-\s]?(?:generated|assisted)?\b", re.IGNORECASE),
+    re.compile(
+        rf"\bnot\s+accept(?:ing)?\s+(?:any\s+)?{_AI_TERMS}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\buse\s+of\s+{_AI_TERMS}\b[^\n]{{0,70}}\b(?:prohibited|forbidden|banned|disallowed|not\s+(?:allowed|permitted|accepted))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:prs?|pull\s+requests?|contributions?|submissions?|patches?|code)\b[^\n]{{0,80}}"
+        rf"\b(?:generated|written|created|produced|authored)\b[^\n]{{0,60}}"
+        rf"\b(?:bots?|{_AI_TERMS})\b"
+        r"(?:[^\n]{0,80}\b(?:not\s+(?:accepted|allowed|permitted|welcome)|will\s+be\s+(?:closed|rejected)|closed\s+without\s+review|prohibited|forbidden|banned|disallowed|rejected|blocked)\b)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:we\s+)?(?:reject|close|ban|forbid|disallow|block)\b[^\n]{{0,50}}\b{_AI_TERMS}\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bno\s+automated\s+(?:prs?|pull\s+requests?)\b", re.IGNORECASE),
-    re.compile(r"\bhuman[-\s](?:written|only)\s*(?:code|contributions?|prs?)?\s*(?:only)?\b(?=.*\bno\b|\bhuman[-\s]only\b|\bwritten\s+only\b|\bcode\s+only\b)", re.IGNORECASE),
-    re.compile(r"\bhuman[-\s]?written\s+(?:code\s+)?only\b|\bhuman[-\s]only\s+contributions?\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:only\s+human[-\s]?(?:written|authored)|human[-\s]?(?:written|authored)\s+(?:code\s+)?only|hand[-\s]?written\s+by\s+humans|human[-\s]only\s+contributions?)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b(?:no|ban|forbid)\s+(?:vibe[- ]?cod\w*|llm\s+code|ai\s+slop)\b", re.IGNORECASE),
-    re.compile(r"\bai\s+slop\b.*\b(?:ban|block|close|reject)\b", re.IGNORECASE),
+    re.compile(r"\b(?:llm[-\s]?written|vibe[- ]?cod\w*|ai\s+slop)\b[^\n]{0,60}\b(?:not\s+tolerated|tolerated|ban|block|close|reject)\b", re.IGNORECASE),
 ]
 
 _AI_DISCLOSURE_PATTERNS = [
-    re.compile(r"\bdisclos\w*\b.*\b(?:ai|llm|copilot|claude|chatgpt|agent)\b", re.IGNORECASE),
-    re.compile(r"\b(?:ai|llm)[-\s]?assisted\b.*\b(?:disclos\w*|allow\w*|welcome|must)\b", re.IGNORECASE),
+    re.compile(r"\bdisclos\w*\b.*\b(?:ai|llms?|copilot|claude|chatgpt|agent)\b", re.IGNORECASE),
+    re.compile(r"\b(?:ai|llms?)[-\s]?(?:assisted|assistance|tools?)\b.*\b(?:disclos\w*|noted|mention\w*|stated|say\s+so)\b", re.IGNORECASE),
+    re.compile(r"\bif\s+(?:you\s+)?used?\s+an?\s+(?:ai|llms?|copilot|claude|chatgpt)\b[^\n]{0,70}\b(?:say\s+so|disclos\w*|mention|note|state|indicate)\b", re.IGNORECASE),
     re.compile(r"\b(?:ai|llm)[-\s]+(?:prs?|pull\s+requests?|code|contributions?)\b[^\n]{0,60}\bdisclos\w*\b", re.IGNORECASE),
     re.compile(r"\bgenerated[-\s]?by\b.*\b(?:ai|llm)\b", re.IGNORECASE),
 ]
 
 _AI_ALLOWED_PATTERNS = [
-    re.compile(r"\b(?:ai\s+agents?|automated\s+prs?)\s+(?:are\s+)?welcome\b", re.IGNORECASE),
+    re.compile(r"\b(?:ai\s+agents?|ai[-\s]?(?:assisted|generated)\s+(?:prs?|pull\s+requests?|contributions?)|automated\s+prs?)\s+(?:are\s+)?(?:welcome|allowed|permitted|encouraged)\b", re.IGNORECASE),
+    re.compile(r"\bai\s+welcome\b", re.IGNORECASE),
 ]
+
+_AMBIGUOUS_AI_MENTION_RE = re.compile(
+    r"\b(?:ai|llm|llms|chatgpt|copilot|claude|generative\s+ai|large\s+language\s+models?|vibe[- ]?cod\w*|ai[- ]?assisted|ai[- ]?generated|ai\s+tools?)\b",
+    re.IGNORECASE,
+)
+
+_SILENT_NON_POLICY_AI_RE = re.compile(
+    r"\b(?:nothing\s+about\s+(?:ai|llms?)|no\s+specific\s+(?:ai|llm)\s+(?:policy|rules?))\b",
+    re.IGNORECASE,
+)
+
+_POLICY_CACHE_LOCK = threading.Lock()
+_POLICY_CLASSIFICATION_CACHE: dict[
+    tuple[str, str],
+    tuple[AIPolicyStatus, list[str], str, int],
+] = {}
+
+
+def clear_policy_classifier_cache() -> None:
+    """Reset the in-memory governance policy classification cache."""
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CLASSIFICATION_CACHE.clear()
+
+
+def compute_governance_hash(texts: dict[str, str]) -> str:
+    """Compute a stable SHA-256 digest over sorted `(path, content)` governance files."""
+    h = hashlib.sha256()
+    for path in sorted(texts):
+        h.update(path.encode("utf-8", errors="replace"))
+        h.update(b"\x00")
+        h.update((texts[path] or "").encode("utf-8", errors="replace"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _verify_quote_in_texts(
+    quote: str,
+    source_file: str,
+    texts: dict[str, str],
+) -> tuple[bool, str, str]:
+    """Verify `evidence_quote` exists verbatim in `texts` (returns ok, canonical_quote, resolved_file)."""
+    clean_q = quote.strip()
+    if not clean_q:
+        return False, "", source_file
+    if source_file and source_file in texts and clean_q in texts[source_file]:
+        return True, clean_q, source_file
+    for path in sorted(texts):
+        content = texts[path] or ""
+        if clean_q in content:
+            return True, clean_q, path
+    norm_q = re.sub(r"\s+", " ", clean_q)
+    for path in sorted(texts):
+        content = texts[path] or ""
+        if norm_q in re.sub(r"\s+", " ", content):
+            return True, clean_q, path
+    return False, "", source_file
 
 _ASSIGNMENT_PATTERNS = [
     re.compile(r"\bmust\s+be\s+assigned\b", re.IGNORECASE),
@@ -261,14 +360,183 @@ def _extract_candidate_commands(text: str) -> tuple[list[str], list[str], list[s
     return test_cmds, lint_cmds, build_cmds
 
 
-def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> RepoGuidelines:
-    """Analyze governance files, CI workflows, README contribute sections, and PR templates."""
+def _unwrap_policy_llm_response(raw: str) -> dict[str, Any] | None:
+    outer = _extract_json_block(raw)
+    if not outer:
+        return None
+    if str(outer.get("status") or "").strip().upper() in {"ERROR", "FAILED"}:
+        return None
+    inner = outer.get("response") if isinstance(outer.get("response"), str) else outer.get("result")
+    if isinstance(inner, str):
+        parsed = _extract_json_block(inner)
+        if parsed and "status" in parsed:
+            return parsed
+    return outer if "status" in outer else None
+
+
+def build_ai_policy_classifier(
+    *,
+    preferred_backend: str = "auto",
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    agy_model: str | None = None,
+    effort: str = "low",
+    timeout_sec: int = 45,
+) -> Callable[[str, dict[str, str]], dict[str, Any] | None] | None:
+    """Build a read-only LLM classifier over repository governance texts."""
+    agy_bin = shutil.which("agy")
+    claude_bin = shutil.which("claude")
+    codex_bin = shutil.which("codex")
+    chosen = preferred_backend.lower()
+    clean_agy_model = agy_model.strip() if isinstance(agy_model, str) and agy_model.strip() else None
+    normalized_effort = normalize_agy_effort(effort)
+
+    def _classify(repo_full_name: str, texts: dict[str, str]) -> dict[str, Any] | None:
+        if not texts:
+            return None
+        joined = "\n\n".join(
+            f"=== FILE: {path} ===\n{content[:3500]}"
+            for path, content in sorted(texts.items())
+            if not path.lower().endswith((".yml", ".yaml")) or ".github/issue_template" in path.lower()
+        )[:14000]
+        if not joined.strip():
+            return None
+        prompt = (
+            f"Classify repository `{repo_full_name}`'s policy on AI/LLM contributions strictly from these governance files.\n"
+            "Valid statuses: EXPLICIT_BAN, DISCLOSURE_REQUIRED, EXPLICITLY_ALLOWED, SILENT, AMBIGUOUS.\n"
+            "Return ONLY raw JSON matching:\n"
+            '{"status": "EXPLICIT_BAN|DISCLOSURE_REQUIRED|EXPLICITLY_ALLOWED|SILENT|AMBIGUOUS", '
+            '"evidence_quote": "EXACT verbatim substring from the files (empty only if SILENT)", '
+            '"source_file": "exact filename containing evidence_quote", "confidence": 0-100}\n\n'
+            f"{joined}"
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="oss_policy_ro_") as ro_tmp:
+                ro_dir = Path(ro_tmp)
+                if (chosen in ("auto", "agy")) and agy_bin:
+                    agy_cmd = [
+                        agy_bin,
+                        "-p",
+                        prompt if len(prompt) <= 5500 else "",
+                        "--mode",
+                        "plan",
+                        "--sandbox",
+                        "--effort",
+                        normalized_effort,
+                        "--output-format",
+                        "json",
+                    ]
+                    prompt_file: Path | None = None
+                    if len(prompt) > 5500:
+                        prompt_file = ro_dir / ".policy_prompt.md"
+                        prompt_file.write_text(prompt, encoding="utf-8")
+                        os.chmod(prompt_file, 0o444)
+                        agy_cmd[2] = f"Read policy prompt from `{prompt_file}` and respond ONLY with raw JSON."
+                    if clean_agy_model:
+                        agy_cmd.extend(["--model", clean_agy_model])
+                    try:
+                        rc, raw = run_popen_with_timeout(
+                            agy_cmd,
+                            cwd=ro_dir,
+                            env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                            timeout_sec=timeout_sec,
+                            shell=False,
+                        )
+                    finally:
+                        if prompt_file is not None and prompt_file.exists():
+                            os.chmod(prompt_file, 0o644)
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _unwrap_policy_llm_response(raw)
+                        if parsed:
+                            return parsed
+
+                if (chosen in ("auto", "codex")) and codex_bin:
+                    rc, raw = run_popen_with_timeout(
+                        [codex_bin, "exec", "-s", "read-only", "-"],
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
+                        stdin_text=prompt,
+                    )
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _extract_json_block(raw)
+                        if parsed and "status" in parsed:
+                            return parsed
+
+                if (chosen in ("auto", "claude")) and claude_bin:
+                    rc, raw = run_popen_with_timeout(
+                        [claude_bin, "-p", "--output-format", "json", "--permission-mode", "plan", "--tools", ""],
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
+                        stdin_text=prompt,
+                    )
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _unwrap_policy_llm_response(raw)
+                        if parsed:
+                            return parsed
+
+            if (chosen in ("auto", "llm_api")) and api_key:
+                url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+                resp = httpx.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": model or "gpt-4o-mini",
+                        "temperature": 0.0,
+                        "response_format": {"type": "json_object"},
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                    timeout=float(timeout_sec),
+                )
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = _extract_json_block(content)
+                if parsed and "status" in parsed:
+                    return parsed
+        except (OSError, httpx.HTTPError, ValueError, KeyError, subprocess.SubprocessError):
+            return None
+        return None
+
+    if (
+        (chosen in ("auto", "agy") and agy_bin)
+        or (chosen in ("auto", "codex") and codex_bin)
+        or (chosen in ("auto", "claude") and claude_bin)
+        or (chosen in ("auto", "llm_api") and api_key)
+    ):
+        return _classify
+    return None
+
+
+def _map_status_token(raw_status: str) -> AIPolicyStatus | None:
+    cleaned = raw_status.strip().upper()
+    mapping = {
+        "EXPLICIT_BAN": AIPolicyStatus.EXPLICIT_BAN,
+        "DISCLOSURE_REQUIRED": AIPolicyStatus.DISCLOSURE_REQUIRED,
+        "EXPLICITLY_ALLOWED": AIPolicyStatus.EXPLICITLY_ALLOWED,
+        "SILENT": AIPolicyStatus.SILENT,
+        "AMBIGUOUS": AIPolicyStatus.AMBIGUOUS,
+    }
+    return mapping.get(cleaned)
+
+
+def analyze_guidelines_texts(
+    repo_full_name: str,
+    texts: dict[str, str],
+    *,
+    llm_classifier: Callable[[str, dict[str, str]], dict[str, Any] | None] | None = None,
+    force_refresh: bool = False,
+) -> RepoGuidelines:
+    """Analyze governance files, CI workflows, README, and PR/issue templates under 5-state AI policy."""
     found_files = list(texts.keys())
     pr_template: str | None = None
     policy_texts: list[tuple[str, str]] = []
     ci_commands: list[str] = []
 
-    readme_full = ""
+    readme_full: list[tuple[str, str]] = []
     for path, content in texts.items():
         upper = path.upper()
         lower = path.lower()
@@ -280,8 +548,8 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
             for cmd in _extract_ci_workflow_commands(content):
                 if cmd not in ci_commands:
                     ci_commands.append(cmd)
-        elif path.upper() == "README.MD":
-            readme_full = content
+        elif upper in ("README.MD", "README.RST", "README"):
+            readme_full.append((path, content))
             section = _extract_readme_contribute_section(content)
             if section:
                 policy_texts.append((path, section))
@@ -289,32 +557,133 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
             policy_texts.append((path, content))
 
     combined = "\n".join(content for _, content in policy_texts)
-    # Also scan full README.md specifically for AI policy/ban lines outside ## Contributing
-    ai_scan_combined = combined + ("\n" + readme_full if readme_full else "")
+    # Scan every governance file plus full README texts for AI policy rules
+    ai_scan_sources: list[tuple[str, str]] = [*policy_texts]
+    seen_scan_paths = {p for p, _ in policy_texts}
+    for rp, rcontent in readme_full:
+        if rp not in seen_scan_paths:
+            ai_scan_sources.append((rp, rcontent))
+        else:
+            # Ensure full README is scanned even if only ## Contributing was extracted
+            ai_scan_sources = [(p, rcontent if p == rp else c) for p, c in ai_scan_sources]
+
+    gov_hash = compute_governance_hash(texts)
     evidence: list[str] = []
-    ai_policy = AIPolicyStatus.UNKNOWN
+    source_file = ""
+    confidence = 100
+    ai_policy: AIPolicyStatus | None = None
 
-    for line in ai_scan_combined.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if any(pat.search(stripped) for pat in _AI_BAN_PATTERNS):
-            ai_policy = AIPolicyStatus.RESTRICTED_HUMAN_ONLY
-            evidence.append(stripped)
-
-    if ai_policy == AIPolicyStatus.UNKNOWN:
-        for line in ai_scan_combined.splitlines():
+    # 1. Regex ban backstop ALWAYS wins ties -> EXPLICIT_BAN
+    for spath, scontent in ai_scan_sources:
+        for line in scontent.splitlines():
             stripped = line.strip()
-            if any(pat.search(stripped) for pat in _AI_DISCLOSURE_PATTERNS):
-                ai_policy = AIPolicyStatus.ALLOWED_WITH_DISCLOSURE
+            if not stripped:
+                continue
+            if any(pat.search(stripped) for pat in _AI_BAN_PATTERNS):
+                ai_policy = AIPolicyStatus.EXPLICIT_BAN
                 evidence.append(stripped)
+                if not source_file:
+                    source_file = spath
 
-    if ai_policy == AIPolicyStatus.UNKNOWN:
-        for line in ai_scan_combined.splitlines():
-            stripped = line.strip()
-            if any(pat.search(stripped) for pat in _AI_ALLOWED_PATTERNS):
-                ai_policy = AIPolicyStatus.ALLOWED
-                evidence.append(stripped)
+    cache_key = (repo_full_name.strip().lower(), gov_hash)
+    if ai_policy is None and not force_refresh:
+        with _POLICY_CACHE_LOCK:
+            cached = _POLICY_CLASSIFICATION_CACHE.get(cache_key)
+        if cached is not None:
+            ai_policy, cached_ev, source_file, confidence = cached
+            evidence = list(cached_ev)
+
+    # 2. LLM classifier over all governance files with strict verbatim substring verification
+    if ai_policy is None and llm_classifier is not None and ai_scan_sources:
+        llm_texts = {p: c for p, c in texts.items() if p in {sp for sp, _ in ai_scan_sources} or ".github/" in p.lower()}
+        raw_res = llm_classifier(repo_full_name, llm_texts)
+        if isinstance(raw_res, dict):
+            mapped = _map_status_token(str(raw_res.get("status") or ""))
+            raw_conf = raw_res.get("confidence", 0)
+            try:
+                conf_val = max(0, min(100, int(raw_conf)))
+            except (TypeError, ValueError):
+                conf_val = 0
+            quote = str(raw_res.get("evidence_quote") or "").strip()
+            raw_src = str(raw_res.get("source_file") or "").strip()
+
+            if mapped == AIPolicyStatus.SILENT:
+                has_ambig_mention = any(
+                    _AMBIGUOUS_AI_MENTION_RE.search(line)
+                    and not _SILENT_NON_POLICY_AI_RE.search(line)
+                    for _, sc in ai_scan_sources
+                    for line in sc.splitlines()
+                )
+                if conf_val >= 70 and not has_ambig_mention:
+                    ai_policy = AIPolicyStatus.SILENT
+                    confidence = conf_val
+                    source_file = raw_src
+                else:
+                    ai_policy = AIPolicyStatus.AMBIGUOUS
+                    confidence = conf_val
+                    source_file = raw_src
+            elif mapped is not None:
+                quote_ok, verified_quote, resolved_src = _verify_quote_in_texts(
+                    quote, raw_src, llm_texts
+                )
+                if quote_ok:
+                    evidence = [verified_quote]
+                    source_file = resolved_src
+                    confidence = conf_val
+                    if mapped == AIPolicyStatus.EXPLICIT_BAN:
+                        ai_policy = AIPolicyStatus.EXPLICIT_BAN
+                    elif mapped == AIPolicyStatus.AMBIGUOUS or conf_val < 70:
+                        ai_policy = AIPolicyStatus.AMBIGUOUS
+                    else:
+                        ai_policy = mapped
+
+    # 3. Deterministic fallback when regex ban didn't fire and LLM classifier wasn't used or was rejected
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if stripped and any(pat.search(stripped) for pat in _AI_DISCLOSURE_PATTERNS):
+                    ai_policy = AIPolicyStatus.DISCLOSURE_REQUIRED
+                    evidence.append(stripped)
+                    if not source_file:
+                        source_file = spath
+
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if stripped and any(pat.search(stripped) for pat in _AI_ALLOWED_PATTERNS):
+                    ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
+                    evidence.append(stripped)
+                    if not source_file:
+                        source_file = spath
+
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if (
+                    stripped
+                    and _AMBIGUOUS_AI_MENTION_RE.search(stripped)
+                    and not _SILENT_NON_POLICY_AI_RE.search(stripped)
+                ):
+                    ai_policy = AIPolicyStatus.AMBIGUOUS
+                    evidence.append(stripped)
+                    confidence = 50
+                    if not source_file:
+                        source_file = spath
+
+    if ai_policy is None:
+        ai_policy = AIPolicyStatus.SILENT
+
+    if not force_refresh or cache_key not in _POLICY_CLASSIFICATION_CACHE:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CLASSIFICATION_CACHE[cache_key] = (
+                ai_policy,
+                list(evidence[:10]),
+                source_file,
+                confidence,
+            )
 
     requires_assignment = any(pat.search(combined) for pat in _ASSIGNMENT_PATTERNS)
     requires_pre_discussion = any(pat.search(combined) for pat in _PRE_DISCUSSION_PATTERNS)
@@ -335,6 +704,10 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
         repo_full_name=repo_full_name,
         ai_policy=ai_policy,
         ai_policy_evidence=evidence[:10],
+        ai_policy_source_file=source_file,
+        ai_policy_confidence=confidence,
+        governance_hash=gov_hash,
+        needs_human_review=(ai_policy == AIPolicyStatus.AMBIGUOUS),
         requires_issue_assignment=requires_assignment,
         requires_pre_discussion=requires_pre_discussion,
         requires_dco_signoff=requires_dco,
@@ -353,9 +726,14 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
 
 
 def fetch_guidelines_from_github(
-    github: GuidelinesGitHub, repo_full_name: str, *, ref: str | None = None
+    github: GuidelinesGitHub,
+    repo_full_name: str,
+    *,
+    ref: str | None = None,
+    llm_classifier: Callable[[str, dict[str, str]], dict[str, Any] | None] | None = None,
+    force_refresh: bool = False,
 ) -> RepoGuidelines:
-    """Fetch governance, org .github defaults, README contribute section, workflows, and templates."""
+    """Fetch ALL governance, org .github defaults, README, workflows, .github/* files, and templates."""
     texts: dict[str, str] = {}
     owner = repo_full_name.split("/", 1)[0] if "/" in repo_full_name else ""
     org_repo = f"{owner}/.github" if owner else ""
@@ -365,8 +743,38 @@ def fetch_guidelines_from_github(
         if content is not None:
             texts[path] = content
 
+    # Fetch arbitrary markdown/text/policy files directly inside .github/
+    dot_github_entries = github.list_directory(repo_full_name, ".github", ref=ref)
+    for entry in dot_github_entries[:25]:
+        sub_path = f".github/{entry}"
+        if sub_path in texts:
+            continue
+        if entry.lower().endswith((".md", ".rst", ".txt", ".yml", ".yaml")):
+            content = github.get_file_content(repo_full_name, sub_path, ref=ref)
+            if content is not None:
+                texts[sub_path] = content
+
     if org_repo and org_repo.lower() != repo_full_name.lower():
-        for path in ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", ".github/SECURITY.md", "PULL_REQUEST_TEMPLATE.md", ".github/PULL_REQUEST_TEMPLATE.md"):
+        org_paths = [
+            "CONTRIBUTING.md",
+            ".github/CONTRIBUTING.md",
+            "AI_POLICY.md",
+            ".github/AI_POLICY.md",
+            "CODE_OF_CONDUCT.md",
+            "SECURITY.md",
+            ".github/SECURITY.md",
+            "PULL_REQUEST_TEMPLATE.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+        ]
+        try:
+            for e in github.list_directory(org_repo, ""):
+                if e.lower().endswith((".md", ".rst", ".txt")) and e not in org_paths:
+                    org_paths.append(e)
+        except (httpx.HTTPError, RuntimeError, OSError, ValueError, KeyError):
+            pass
+        for path in org_paths[:20]:
             if path in texts:
                 continue
             try:
@@ -376,28 +784,23 @@ def fetch_guidelines_from_github(
             if org_content is not None:
                 texts[f"org/.github:{path}"] = org_content
 
-    readme = github.get_file_content(repo_full_name, "README.md", ref=ref)
-    if readme and (
-        _extract_readme_contribute_section(readme)
-        or any(
-            pat.search(readme)
-            for pat in (*_AI_BAN_PATTERNS, *_AI_DISCLOSURE_PATTERNS, *_AI_ALLOWED_PATTERNS)
-        )
-    ):
-        texts["README.md"] = readme
+    for readme_name in ("README.md", "README.rst", "README"):
+        readme = github.get_file_content(repo_full_name, readme_name, ref=ref)
+        if readme is not None:
+            texts[readme_name] = readme
+            break
 
     if not any("PULL_REQUEST_TEMPLATE" in p.upper() for p in texts):
         entries = github.list_directory(repo_full_name, ".github/PULL_REQUEST_TEMPLATE", ref=ref)
-        for entry in entries:
+        for entry in entries[:10]:
             if entry.lower().endswith(".md"):
                 sub_path = f".github/PULL_REQUEST_TEMPLATE/{entry}"
                 content = github.get_file_content(repo_full_name, sub_path, ref=ref)
                 if content is not None:
                     texts[sub_path] = content
-                    break
 
     issue_tpl_entries = github.list_directory(repo_full_name, ".github/ISSUE_TEMPLATE", ref=ref)
-    for entry in issue_tpl_entries[:5]:
+    for entry in issue_tpl_entries[:15]:
         if entry.lower().endswith((".md", ".yml", ".yaml")):
             sub_path = f".github/ISSUE_TEMPLATE/{entry}"
             content = github.get_file_content(repo_full_name, sub_path, ref=ref)
@@ -405,53 +808,73 @@ def fetch_guidelines_from_github(
                 texts[sub_path] = content
 
     workflow_entries = github.list_directory(repo_full_name, ".github/workflows", ref=ref)
-    for wf in workflow_entries[:5]:
+    for wf in workflow_entries[:10]:
         if wf.lower().endswith((".yml", ".yaml")):
             wf_path = f".github/workflows/{wf}"
             content = github.get_file_content(repo_full_name, wf_path, ref=ref)
             if content is not None:
                 texts[wf_path] = content
 
-    return analyze_guidelines_texts(repo_full_name, texts)
+    return analyze_guidelines_texts(
+        repo_full_name,
+        texts,
+        llm_classifier=llm_classifier,
+        force_refresh=force_refresh,
+    )
 
 
-def load_guidelines_from_directory(repo_full_name: str, repo_dir: Path) -> RepoGuidelines:
-    """Read governance, CI workflows, README contribute section, and PR template from disk."""
+def load_guidelines_from_directory(
+    repo_full_name: str,
+    repo_dir: Path,
+    *,
+    llm_classifier: Callable[[str, dict[str, str]], dict[str, Any] | None] | None = None,
+    force_refresh: bool = False,
+) -> RepoGuidelines:
+    """Read governance, CI workflows, README, .github/* files, and templates from disk."""
     texts: dict[str, str] = {}
     for rel_path in GOVERNANCE_PATHS + PR_TEMPLATE_PATHS:
         candidate = repo_dir / rel_path
         if candidate.is_file():
             texts[rel_path] = candidate.read_text(encoding="utf-8", errors="replace")
 
-    readme_path = repo_dir / "README.md"
-    if readme_path.is_file():
-        readme = readme_path.read_text(encoding="utf-8", errors="replace")
-        if _extract_readme_contribute_section(readme) or any(
-            pat.search(readme)
-            for pat in (*_AI_BAN_PATTERNS, *_AI_DISCLOSURE_PATTERNS, *_AI_ALLOWED_PATTERNS)
-        ):
-            texts["README.md"] = readme
+    dot_github_dir = repo_dir / ".github"
+    if dot_github_dir.is_dir():
+        for child in sorted(dot_github_dir.iterdir())[:25]:
+            if child.is_file() and child.suffix.lower() in (".md", ".rst", ".txt", ".yml", ".yaml"):
+                rel = f".github/{child.name}"
+                if rel not in texts:
+                    texts[rel] = child.read_text(encoding="utf-8", errors="replace")
+
+    for readme_name in ("README.md", "README.rst", "README"):
+        readme_path = repo_dir / readme_name
+        if readme_path.is_file():
+            texts[readme_name] = readme_path.read_text(encoding="utf-8", errors="replace")
+            break
 
     tpl_dir = repo_dir / ".github" / "PULL_REQUEST_TEMPLATE"
     if tpl_dir.is_dir() and not any("PULL_REQUEST_TEMPLATE" in p.upper() for p in texts):
-        for child in sorted(tpl_dir.iterdir()):
+        for child in sorted(tpl_dir.iterdir())[:10]:
             if child.is_file() and child.suffix.lower() == ".md":
                 rel = f".github/PULL_REQUEST_TEMPLATE/{child.name}"
                 texts[rel] = child.read_text(encoding="utf-8", errors="replace")
-                break
 
     issue_tpl_dir = repo_dir / ".github" / "ISSUE_TEMPLATE"
     if issue_tpl_dir.is_dir():
-        for child in sorted(issue_tpl_dir.iterdir())[:5]:
+        for child in sorted(issue_tpl_dir.iterdir())[:15]:
             if child.is_file() and child.suffix.lower() in (".md", ".yml", ".yaml"):
                 rel = f".github/ISSUE_TEMPLATE/{child.name}"
                 texts[rel] = child.read_text(encoding="utf-8", errors="replace")
 
     wf_dir = repo_dir / ".github" / "workflows"
     if wf_dir.is_dir():
-        for child in sorted(wf_dir.iterdir())[:5]:
+        for child in sorted(wf_dir.iterdir())[:10]:
             if child.is_file() and child.suffix.lower() in (".yml", ".yaml"):
                 rel = f".github/workflows/{child.name}"
                 texts[rel] = child.read_text(encoding="utf-8", errors="replace")
 
-    return analyze_guidelines_texts(repo_full_name, texts)
+    return analyze_guidelines_texts(
+        repo_full_name,
+        texts,
+        llm_classifier=llm_classifier,
+        force_refresh=force_refresh,
+    )

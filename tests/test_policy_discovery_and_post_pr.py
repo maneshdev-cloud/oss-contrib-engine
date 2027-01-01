@@ -72,12 +72,12 @@ def test_policy_reads_org_dot_github_security_and_issue_templates() -> None:
             return []
 
     g = fetch_guidelines_from_github(_GH(), "acme/widget")
-    assert g.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
+    assert g.ai_policy == AIPolicyStatus.EXPLICIT_BAN
     assert g.security_policy_present is True
     assert any("SECURITY.md" in p for p in g.found_files)
 
 
-def test_unknown_ai_policy_blocked_by_default_and_dco_never_autosigned(tmp_path) -> None:
+def test_ambiguous_ai_policy_blocked_by_default_and_dco_never_autosigned(tmp_path) -> None:
     up, fk = _make_bare_repo(
         tmp_path,
         {
@@ -88,7 +88,7 @@ def test_unknown_ai_policy_blocked_by_default_and_dco_never_autosigned(tmp_path)
         },
     )
     repo = RepoSummary(
-        full_name="org/unk", owner="org", name="unk", clone_url=str(up), license_spdx="MIT"
+        full_name="org/ambig", owner="org", name="ambig", clone_url=str(up), license_spdx="MIT"
     )
     issue = IssueCandidate(repo=repo, number=1, title="Fix add", body="bug in calc.py", labels=["bug"])
 
@@ -125,18 +125,22 @@ def test_unknown_ai_policy_blocked_by_default_and_dco_never_autosigned(tmp_path)
         artifacts_dir=tmp_path / "art",
         db_path=tmp_path / "db.sqlite",
     )
-    assert cfg.allow_unknown_ai_policy is False
+    assert not hasattr(cfg, "allow_unknown_ai_policy")
     assert cfg.approve_dco_signoff is False
 
-    # 1. Unknown AI policy must block cleanly by default
-    pipe_unk = ContributionPipeline(
-        github=_GH("Use pytest before opening PRs.\n"),
+    # 1. Ambiguous AI policy must hard-skip and add to human review list with evidence
+    store_ambig = RunStore(cfg.db_path)
+    pipe_ambig = ContributionPipeline(
+        github=_GH("We discourage Copilot unless a maintainer approves first.\n"),
         settings=cfg,
-        store=RunStore(cfg.db_path),
+        store=store_ambig,
     )
-    r_unk = pipe_unk.run_issue("org/unk", 1, backend=ScriptedMockBackend(lambda d: "noop"))
-    assert r_unk.status == RunStatus.BLOCKED_POLICY
-    assert "unknown" in (r_unk.error or "").lower()
+    r_ambig = pipe_ambig.run_issue("org/ambig", 1, backend=ScriptedMockBackend(lambda d: "noop"))
+    assert r_ambig.status == RunStatus.BLOCKED_POLICY
+    assert "ambiguous" in (r_ambig.error or "").lower()
+    hr_list = store_ambig.list_human_review_policies()
+    assert len(hr_list) == 1
+    assert "copilot" in hr_list[0]["evidence_quote"].lower()
 
     # 2. DCO Signed-off-by must NOT be added to git commits without approve_dco_signoff=True
     dco_repo = RepoSummary(
@@ -596,4 +600,108 @@ def test_closed_pr_history_and_avoid_beginner_issues() -> None:
         DiscoverFilter(languages=["python"], labels=[], avoid_beginner_issues=True, limit=5),
     )
     assert [c.number for c in res] == [2]
+
+
+def test_respond_to_pr_aborts_when_policy_flips_to_ban_or_ambiguous(tmp_path) -> None:
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.models import RunStatus, SubmissionMode
+    from oss_contrib.pipeline import ContributionPipeline
+    from oss_contrib.store import RunStore
+
+    up, fk = _make_bare_repo(
+        tmp_path,
+        {
+            "CONTRIBUTING.md": "AI-assisted PRs are allowed with disclosure.\n",
+            "pyproject.toml": "[project]\nname='x'\nversion='0.1.0'\n",
+            "calc.py": "def add(a, b):\n    return a - b\n",
+            "test_calc.py": "from calc import add\ndef test_a():\n    assert add(2,3)==5\n",
+        },
+    )
+    repo = RepoSummary(
+        full_name="org/flip-reply",
+        owner="org",
+        name="flip-reply",
+        clone_url=str(up),
+        license_spdx="MIT",
+        has_issues=True,
+    )
+    issue = IssueCandidate(
+        repo=repo,
+        number=22,
+        title="Handle zero divisor",
+        body="Steps to reproduce:\n```python\nassert 1 == 1\n```",
+    )
+
+    class _GH:
+        def __init__(self) -> None:
+            self.policy_text = "AI-assisted PRs are allowed with disclosure.\n"
+
+        def get_authenticated_user(self):
+            return "bot"
+
+        def get_repository(self, r):
+            return repo
+
+        def get_issue(self, r, n):
+            return issue
+
+        def get_issue_comments(self, r, n):
+            return []
+
+        def issue_has_linked_pr(self, r, n):
+            return False
+
+        def get_file_content(self, r, p, *, ref=None):
+            return self.policy_text if p == "CONTRIBUTING.md" else None
+
+        def list_directory(self, r, p="", *, ref=None):
+            return []
+
+        def ensure_fork(self, *a, **kw):
+            return {"full_name": "bot/flip-reply", "clone_url": str(fk), "default_branch": "main"}
+
+        def create_pull_request(self, **kw):
+            return {"number": 88, "html_url": "https://github.com/org/flip-reply/pull/88", "state": "open"}
+
+        def get_pull_request(self, r, n):
+            return {"number": n, "state": "open", "merged": False, "head": {"sha": "abc"}}
+
+        def get_pr_checks(self, r, sha):
+            return []
+
+        def get_pull_request_comments(self, r, n):
+            return [{"id": "c1", "kind": "issue_comment", "author": "maintainer", "author_association": "OWNER", "body": "Update tests"}]
+
+    gh = _GH()
+    cfg = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+    )
+    pipe = ContributionPipeline(github=gh, settings=cfg, store=RunStore(cfg.db_path))
+    run = pipe.run_issue(
+        "org/flip-reply",
+        22,
+        backend=ScriptedMockBackend(
+            lambda d: (d / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8") and "" or "ok"
+        ),
+        mode=SubmissionMode.DRAFT_PR,
+    )
+    assert run.status == RunStatus.PR_OPENED
+
+    gh.policy_text = "Use of generative AI in this project is prohibited.\n"
+    called = False
+
+    class _NoRunBackend:
+        name = "mock-no-run"
+
+        def run(self, task, *, timeout_sec: int = 300):
+            nonlocal called
+            called = True
+            raise AssertionError("respond_to_pr must not invoke backend after policy flips to ban")
+
+    halted = pipe.respond_to_pr(run.run_id, backend=_NoRunBackend(), push_update=True)
+    assert called is False
+    assert halted.status == RunStatus.BLOCKED_POLICY
+    assert "explicit_ban" in (halted.error or "")
 

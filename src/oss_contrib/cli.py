@@ -396,7 +396,6 @@ def run(
     mode: Annotated[SubmissionMode, typer.Option("--mode")] = SubmissionMode.DRY_RUN,
     backend: Annotated[str, typer.Option("--backend", "-b")] = "auto",
     command_template: Annotated[str | None, typer.Option("--command-template")] = None,
-    override_ai_ban: Annotated[bool, typer.Option("--override-ai-ban")] = False,
     force_triage: Annotated[bool, typer.Option("--force-triage")] = False,
     think: Annotated[bool, typer.Option("--think/--no-think")] = True,
     ask_merge: Annotated[bool, typer.Option("--ask-merge/--no-ask-merge")] = True,
@@ -436,7 +435,6 @@ def run(
                         issue,
                         backend=agent,
                         mode=mode,
-                        override_ai_ban=override_ai_ban,
                         ask_for_merge=ask_merge,
                         force_triage=force_triage,
                         llm_triage_evaluator=triage_eval,
@@ -454,7 +452,6 @@ def run(
                     flt,
                     backend=agent,
                     mode=mode,
-                    override_ai_ban=override_ai_ban,
                     ask_for_merge=ask_merge,
                     force_triage=force_triage,
                     llm_triage_evaluator=triage_eval,
@@ -760,7 +757,6 @@ def dashboard(
     issue: Annotated[int | None, typer.Option("--issue")] = None,
     interval_sec: Annotated[int, typer.Option("--interval-sec")] = 300,
     watch_only: Annotated[bool, typer.Option("--watch-only")] = False,
-    allow_unknown: Annotated[bool, typer.Option("--allow-unknown/--no-allow-unknown")] = False,
 ) -> None:
     """Launch the local FastAPI live dashboard (optionally preflight-gated autopilot)."""
     settings = EngineSettings()
@@ -789,7 +785,6 @@ def dashboard(
             watch_only=watch_only,
             explicit_repo=repo,
             issue_number=issue,
-            allow_unknown_ai_policy=allow_unknown,
         )
     allowed = {"127.0.0.1", "localhost", "::1", "[::1]", host.lower()}
     web_app = create_dashboard_app(

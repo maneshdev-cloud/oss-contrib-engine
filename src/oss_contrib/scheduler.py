@@ -378,7 +378,6 @@ def qualify_candidate_item(
     *,
     github: Any,
     store: RunStore,
-    allow_unknown_ai_policy: bool = True,
     max_repo_mb: int = 250,
     on_progress: Any = None,
 ) -> tuple[bool, dict[str, Any] | str]:
@@ -420,9 +419,7 @@ def qualify_candidate_item(
         cand.repo.full_name,
         ref=cand.repo.default_branch,
     )
-    pol_ok, pol_reasons = guidelines.is_eligible_for_automation(
-        allow_unknown=allow_unknown_ai_policy
-    )
+    pol_ok, pol_reasons = guidelines.is_eligible_for_automation()
     if not pol_ok:
         reason_txt = "; ".join(pol_reasons)
         msg = f"Stopped before fork/clone ({cand.repo.full_name}#{cand.number}): {reason_txt}"
@@ -435,6 +432,10 @@ def qualify_candidate_item(
             ai_policy=guidelines.ai_policy.value,
             reason=reason_txt,
             repo_level=True,
+            source_file=guidelines.ai_policy_source_file,
+            evidence_quote=(guidelines.ai_policy_evidence[0] if guidelines.ai_policy_evidence else ""),
+            confidence=guidelines.ai_policy_confidence,
+            needs_human_review=guidelines.needs_human_review,
         )
         emit("policy", msg)
         return False, msg
@@ -527,7 +528,6 @@ def collect_priority_work_items(
     search_query: str = "",
     limit: int = 5,
     include_existing_forks: bool = True,
-    allow_unknown_ai_policy: bool = True,
     max_repo_mb: int = 250,
     on_progress: Any = None,
 ) -> list[dict[str, Any]]:
@@ -555,7 +555,6 @@ def collect_priority_work_items(
             raw_item,
             github=github,
             store=store,
-            allow_unknown_ai_policy=allow_unknown_ai_policy,
             max_repo_mb=max_repo_mb,
             on_progress=on_progress,
         )

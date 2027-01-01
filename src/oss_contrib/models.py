@@ -24,12 +24,13 @@ class SubmissionMode(str, Enum):
 
 
 class AIPolicyStatus(str, Enum):
-    """Classification of a repository's stance on AI/automated contributions."""
+    """Five-state classification of a repository's stance on AI/automated contributions."""
 
-    ALLOWED = "allowed"
-    ALLOWED_WITH_DISCLOSURE = "allowed_with_disclosure"
-    RESTRICTED_HUMAN_ONLY = "restricted_human_only"
-    UNKNOWN = "unknown"
+    EXPLICIT_BAN = "explicit_ban"
+    DISCLOSURE_REQUIRED = "disclosure_required"
+    EXPLICITLY_ALLOWED = "explicitly_allowed"
+    SILENT = "silent"
+    AMBIGUOUS = "ambiguous"
 
 
 class DecisionVerdict(str, Enum):
@@ -189,8 +190,12 @@ class RepoGuidelines(BaseModel):
     """Extracted governance, AI policy, workflow commands, and PR template."""
 
     repo_full_name: str
-    ai_policy: AIPolicyStatus = AIPolicyStatus.UNKNOWN
+    ai_policy: AIPolicyStatus = AIPolicyStatus.SILENT
     ai_policy_evidence: list[str] = Field(default_factory=list)
+    ai_policy_source_file: str = ""
+    ai_policy_confidence: int = 100
+    governance_hash: str = ""
+    needs_human_review: bool = False
     requires_issue_assignment: bool = False
     requires_pre_discussion: bool = False
     requires_dco_signoff: bool = False
@@ -208,18 +213,13 @@ class RepoGuidelines(BaseModel):
     found_files: list[str] = Field(default_factory=list)
     raw_excerpts: dict[str, str] = Field(default_factory=dict)
 
-    def is_eligible_for_automation(
-        self,
-        *,
-        allow_unknown: bool = True,
-        override_ai_ban: bool = False,
-    ) -> tuple[bool, list[str]]:
+    def is_eligible_for_automation(self) -> tuple[bool, list[str]]:
         """Return whether automated contribution is permitted under parsed guidelines."""
         reasons: list[str] = []
-        if self.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY and not override_ai_ban:
+        if self.ai_policy == AIPolicyStatus.EXPLICIT_BAN:
             reasons.append("Repository explicitly restricts AI/automated pull requests.")
-        if self.ai_policy == AIPolicyStatus.UNKNOWN and not allow_unknown:
-            reasons.append("Repository AI contribution policy is unknown.")
+        elif self.ai_policy == AIPolicyStatus.AMBIGUOUS:
+            reasons.append("Repository AI contribution policy is ambiguous; needs human review.")
         if self.requires_issue_assignment:
             reasons.append("Repository requires prior issue assignment before opening a PR.")
         if self.requires_pre_discussion:

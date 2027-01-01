@@ -157,14 +157,20 @@ def evaluate_repo_worthiness(
         cons.append("Missing explicit SPDX open-source license")
 
     if guidelines is not None:
-        if guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
+        if guidelines.ai_policy == AIPolicyStatus.EXPLICIT_BAN:
             cons.append("Explicit AI/automated contribution restriction in governance files")
             return False, 0, pros, cons
-        if guidelines.ai_policy in (AIPolicyStatus.ALLOWED, AIPolicyStatus.ALLOWED_WITH_DISCLOSURE):
+        if guidelines.ai_policy == AIPolicyStatus.AMBIGUOUS:
+            cons.append("Ambiguous AI contribution policy requires human review")
+            return False, 0, pros, cons
+        if guidelines.ai_policy in (
+            AIPolicyStatus.EXPLICITLY_ALLOWED,
+            AIPolicyStatus.DISCLOSURE_REQUIRED,
+        ):
             score += 15
             pros.append(f"Governance documents clear AI policy ({guidelines.ai_policy.value})")
-        elif guidelines.ai_policy == AIPolicyStatus.UNKNOWN and guidelines.found_files:
-            pros.append(f"Governance files parsed ({len(guidelines.found_files)} file(s))")
+        elif guidelines.found_files:
+            pros.append(f"Governance files parsed cleanly ({len(guidelines.found_files)} file(s); silent on AI)")
         else:
             score -= 5
             cons.append("No CONTRIBUTING.md / governance guide found")

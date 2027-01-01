@@ -81,12 +81,28 @@ class RunStore:
                     issue_title TEXT NOT NULL DEFAULT '',
                     issue_url TEXT NOT NULL DEFAULT '',
                     stage TEXT NOT NULL DEFAULT 'policy',
-                    ai_policy TEXT NOT NULL DEFAULT 'unknown',
+                    ai_policy TEXT NOT NULL DEFAULT 'silent',
                     reason TEXT NOT NULL,
-                    repo_level INTEGER NOT NULL DEFAULT 0
+                    repo_level INTEGER NOT NULL DEFAULT 0,
+                    source_file TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL DEFAULT '',
+                    confidence INTEGER NOT NULL DEFAULT 100,
+                    needs_human_review INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            pr_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(policy_rejections)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("source_file", "TEXT NOT NULL DEFAULT ''"),
+                ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+                ("confidence", "INTEGER NOT NULL DEFAULT 100"),
+                ("needs_human_review", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in pr_cols:
+                    conn.execute(f"ALTER TABLE policy_rejections ADD COLUMN {col_name} {col_ddl}")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_policy_rej_repo ON policy_rejections (repo_full_name, issue_number)"
             )
@@ -809,13 +825,24 @@ class RunStore:
         issue_title: str = "",
         issue_url: str = "",
         stage: str = "policy",
-        ai_policy: str = "unknown",
+        ai_policy: str = "silent",
         reason: str = "",
         repo_level: bool = False,
+        source_file: str = "",
+        evidence_quote: str = "",
+        confidence: int = 100,
+        needs_human_review: bool | None = None,
     ) -> None:
-        """Persist a pre-fork policy/triage rejection so banned repos are skipped before forking/cloning."""
+        """Persist a pre-fork policy/triage rejection and flag AMBIGUOUS policies for human review."""
         repo_low = repo_full_name.strip().lower()
         clean_reason = redact_secrets(reason)[:600]
+        clean_quote = redact_secrets(evidence_quote)[:500]
+        clean_source = source_file.strip()[:200]
+        human_flag = (
+            1
+            if (needs_human_review is True or (needs_human_review is None and ai_policy == "ambiguous"))
+            else 0
+        )
         now = utc_now_iso()
         with self._session() as conn:
             if issue_number is not None:
@@ -832,19 +859,32 @@ class RunStore:
                 conn.execute(
                     """
                     UPDATE policy_rejections
-                    SET ts = ?, stage = ?, ai_policy = ?, reason = ?, repo_level = ?
+                    SET ts = ?, stage = ?, ai_policy = ?, reason = ?, repo_level = ?,
+                        source_file = ?, evidence_quote = ?, confidence = ?, needs_human_review = ?
                     WHERE id = ?
                     """,
-                    (now, stage, ai_policy, clean_reason, 1 if repo_level else 0, existing["id"]),
+                    (
+                        now,
+                        stage,
+                        ai_policy,
+                        clean_reason,
+                        1 if repo_level else 0,
+                        clean_source,
+                        clean_quote,
+                        int(confidence),
+                        human_flag,
+                        existing["id"],
+                    ),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO policy_rejections (
                         ts, repo_full_name, issue_number, issue_title, issue_url,
-                        stage, ai_policy, reason, repo_level
+                        stage, ai_policy, reason, repo_level,
+                        source_file, evidence_quote, confidence, needs_human_review
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,
@@ -856,6 +896,10 @@ class RunStore:
                         ai_policy,
                         clean_reason,
                         1 if repo_level else 0,
+                        clean_source,
+                        clean_quote,
+                        int(confidence),
+                        human_flag,
                     ),
                 )
 
@@ -902,6 +946,14 @@ class RunStore:
                 item["issue_url"] = f"https://github.com/{repo}/issues/{item['issue_number']}"
             out.append(item)
         return out
+
+    def list_human_review_policies(self, *, limit: int = 150) -> list[dict[str, Any]]:
+        """List ambiguous AI policies needing human review, complete with source file and evidence quote."""
+        return [
+            row
+            for row in self.list_policy_rejections(limit=limit)
+            if row.get("needs_human_review") or row.get("ai_policy") == "ambiguous"
+        ]
 
     def set_repo_clone_cooldown(
         self, repo_full_name: str, *, minutes: int = 45, reason: str = ""

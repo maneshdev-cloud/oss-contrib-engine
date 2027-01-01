@@ -13,7 +13,7 @@ from oss_contrib.models import (
 def test_build_summary_respects_conventional_commits_pr_template_and_ai_disclosure():
     guidelines = RepoGuidelines(
         repo_full_name="org/demo",
-        ai_policy=AIPolicyStatus.ALLOWED_WITH_DISCLOSURE,
+        ai_policy=AIPolicyStatus.DISCLOSURE_REQUIRED,
         conventional_commits=True,
         pr_template="## Summary\n<!-- describe changes -->\n\n## Verification\n",
     )

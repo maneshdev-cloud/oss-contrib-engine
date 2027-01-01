@@ -410,13 +410,12 @@ async def test_dashboard_search_discover_fork_quota_links_and_local_time(tmp_pat
         assert st_json["forks"]["limit"] == 10
         assert st_json["forks"]["remaining"] == 9
 
-        # Unknown policy allowed when allow_unknown_ai_policy=True passed from UI
+        # Silent policy repo discovered and marked eligible cleanly
         disc = await client.post(
             "/api/discover",
             json={
                 "search_query": "my-forked-lib",
                 "include_existing_forks": True,
-                "allow_unknown_ai_policy": True,
                 "limit": 5,
             },
         )

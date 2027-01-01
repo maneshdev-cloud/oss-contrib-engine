@@ -557,19 +557,19 @@ def test_policy_reads_readme_pr_template_and_ai_policy_files() -> None:
         "org/noai-readme",
         {"README.md": "# Cool Lib\n\n## Usage\nRun app.\n\nNotice: We do not accept AI-generated PRs.\n"},
     )
-    assert g_readme.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
+    assert g_readme.ai_policy == AIPolicyStatus.EXPLICIT_BAN
 
     g_tpl = analyze_guidelines_texts(
         "org/noai-tpl",
         {".github/PULL_REQUEST_TEMPLATE.md": "## Checklist\n- Do not submit AI-generated pull requests.\n"},
     )
-    assert g_tpl.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
+    assert g_tpl.ai_policy == AIPolicyStatus.EXPLICIT_BAN
 
     g_ai_file = analyze_guidelines_texts(
         "org/noai-file",
         {"AI_POLICY.md": "Human-only contributions. No vibe coding or LLM code allowed.\n"},
     )
-    assert g_ai_file.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
+    assert g_ai_file.ai_policy == AIPolicyStatus.EXPLICIT_BAN
 
 
 def test_security_allows_unit_test_fixture_strings_and_still_blocks_conftest_malware(tmp_path: Path) -> None:
@@ -641,7 +641,6 @@ def test_pre_fork_policy_rejection_stops_never_forks_and_records_exact_reason(tm
         {"candidate": iss, "priority_reason": "fresh_discovery"},
         github=gh,
         store=store,
-        allow_unknown_ai_policy=True,
     )
     assert ok is False
     assert "ai" in str(reason).lower()

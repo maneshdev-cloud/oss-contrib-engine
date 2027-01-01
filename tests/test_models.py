@@ -11,7 +11,7 @@ from oss_contrib.models import (
 def test_guidelines_blocks_restricted_ai_policy_by_default():
     guidelines = RepoGuidelines(
         repo_full_name="org/project",
-        ai_policy=AIPolicyStatus.RESTRICTED_HUMAN_ONLY,
+        ai_policy=AIPolicyStatus.EXPLICIT_BAN,
         ai_policy_evidence=["No AI-generated pull requests allowed."],
     )
 
@@ -24,7 +24,7 @@ def test_guidelines_blocks_restricted_ai_policy_by_default():
 def test_guidelines_blocks_when_assignment_or_pre_discussion_required():
     guidelines = RepoGuidelines(
         repo_full_name="org/strict",
-        ai_policy=AIPolicyStatus.ALLOWED_WITH_DISCLOSURE,
+        ai_policy=AIPolicyStatus.DISCLOSURE_REQUIRED,
         requires_issue_assignment=True,
         requires_pre_discussion=True,
     )
@@ -35,16 +35,29 @@ def test_guidelines_blocks_when_assignment_or_pre_discussion_required():
     assert len(reasons) == 2
 
 
-def test_guidelines_allows_override_only_when_explicitly_requested():
-    guidelines = RepoGuidelines(
-        repo_full_name="org/strict",
-        ai_policy=AIPolicyStatus.RESTRICTED_HUMAN_ONLY,
+def test_guidelines_blocks_ambiguous_and_allows_silent_without_override_flags():
+    import inspect
+
+    sig = inspect.signature(RepoGuidelines.is_eligible_for_automation)
+    assert "override_ai_ban" not in sig.parameters
+    assert "allow_unknown" not in sig.parameters
+
+    ambig = RepoGuidelines(
+        repo_full_name="org/ambig",
+        ai_policy=AIPolicyStatus.AMBIGUOUS,
+        ai_policy_evidence=["Copilot rules are undecided."],
     )
+    ok_ambig, reasons_ambig = ambig.is_eligible_for_automation()
+    assert ok_ambig is False
+    assert any("ambiguous" in r.lower() or "human review" in r.lower() for r in reasons_ambig)
 
-    eligible, reasons = guidelines.is_eligible_for_automation(override_ai_ban=True)
-
-    assert eligible is True
-    assert reasons == []
+    silent = RepoGuidelines(
+        repo_full_name="org/silent",
+        ai_policy=AIPolicyStatus.SILENT,
+    )
+    ok_silent, reasons_silent = silent.is_eligible_for_automation()
+    assert ok_silent is True
+    assert reasons_silent == []
 
 
 def test_discover_filter_defaults_are_safe_and_bounded():

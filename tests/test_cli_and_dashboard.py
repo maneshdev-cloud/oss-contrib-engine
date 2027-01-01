@@ -135,8 +135,21 @@ def test_dashboard_discover_endpoint_returns_policy_enriched_candidates(tmp_path
     cands = resp.json()["candidates"]
     assert len(cands) == 1
     assert cands[0]["repo"] == "org/demo"
-    assert cands[0]["ai_policy"] == "restricted_human_only"
+    assert cands[0]["ai_policy"] == "explicit_ban"
     assert cands[0]["eligible"] is False
+
+
+def test_cli_removed_override_ai_ban_and_allow_unknown_flags():
+    runner = CliRunner()
+    for cmd_args in (
+        ["discover", "--allow-unknown"],
+        ["run", "org/demo", "1", "--override-ai-ban"],
+        ["auto", "--override-ai-ban"],
+        ["auto", "--allow-unknown"],
+        ["dashboard", "--allow-unknown"],
+    ):
+        res = runner.invoke(app, cmd_args)
+        assert res.exit_code != 0, f"Expected removed flag to fail for {cmd_args}"
 
 
 @pytest.mark.asyncio

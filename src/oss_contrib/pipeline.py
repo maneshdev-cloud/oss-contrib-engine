@@ -49,7 +49,11 @@ from oss_contrib.models import (
     SubmissionMode,
     utc_now_iso,
 )
-from oss_contrib.policy import fetch_guidelines_from_github, load_guidelines_from_directory
+from oss_contrib.policy import (
+    build_ai_policy_classifier,
+    fetch_guidelines_from_github,
+    load_guidelines_from_directory,
+)
 from oss_contrib.quality_gate import evaluate_contribution_quality
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import select_sandbox
@@ -130,19 +134,36 @@ def _merge_guidelines(remote: RepoGuidelines, local: RepoGuidelines) -> RepoGuid
     merged_forbidden = sorted(set(remote.forbidden_paths + local.forbidden_paths))
 
     if (
-        remote.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
-        or local.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY
+        remote.ai_policy == AIPolicyStatus.EXPLICIT_BAN
+        or local.ai_policy == AIPolicyStatus.EXPLICIT_BAN
     ):
-        ai_policy = AIPolicyStatus.RESTRICTED_HUMAN_ONLY
-    elif local.ai_policy != AIPolicyStatus.UNKNOWN:
+        ai_policy = AIPolicyStatus.EXPLICIT_BAN
+        src_file = local.ai_policy_source_file or remote.ai_policy_source_file
+        conf = max(local.ai_policy_confidence, remote.ai_policy_confidence)
+    elif (
+        remote.ai_policy == AIPolicyStatus.AMBIGUOUS
+        or local.ai_policy == AIPolicyStatus.AMBIGUOUS
+    ):
+        ai_policy = AIPolicyStatus.AMBIGUOUS
+        src_file = local.ai_policy_source_file or remote.ai_policy_source_file
+        conf = min(local.ai_policy_confidence, remote.ai_policy_confidence)
+    elif local.ai_policy != AIPolicyStatus.SILENT:
         ai_policy = local.ai_policy
+        src_file = local.ai_policy_source_file or remote.ai_policy_source_file
+        conf = local.ai_policy_confidence
     else:
         ai_policy = remote.ai_policy
+        src_file = remote.ai_policy_source_file or local.ai_policy_source_file
+        conf = remote.ai_policy_confidence
 
     return RepoGuidelines(
         repo_full_name=local.repo_full_name,
         ai_policy=ai_policy,
         ai_policy_evidence=local.ai_policy_evidence or remote.ai_policy_evidence,
+        ai_policy_source_file=src_file,
+        ai_policy_confidence=conf,
+        governance_hash=local.governance_hash or remote.governance_hash,
+        needs_human_review=(ai_policy == AIPolicyStatus.AMBIGUOUS),
         requires_issue_assignment=remote.requires_issue_assignment or local.requires_issue_assignment,
         requires_pre_discussion=remote.requires_pre_discussion or local.requires_pre_discussion,
         requires_dco_signoff=remote.requires_dco_signoff or local.requires_dco_signoff,
@@ -408,6 +429,32 @@ class ContributionPipeline:
         if self.on_progress is not None:
             self.on_progress(stage, cleaned)
 
+    def _record_guidelines_rejection(
+        self,
+        *,
+        repo_full_name: str,
+        issue_number: int,
+        issue_title: str,
+        issue_url: str,
+        stage: str,
+        guidelines: RepoGuidelines,
+        reason: str,
+    ) -> None:
+        self.store.record_policy_rejection(
+            repo_full_name,
+            issue_number,
+            issue_title=issue_title,
+            issue_url=issue_url,
+            stage=stage,
+            ai_policy=guidelines.ai_policy.value,
+            reason=reason,
+            repo_level=True,
+            source_file=guidelines.ai_policy_source_file,
+            evidence_quote=(guidelines.ai_policy_evidence[0] if guidelines.ai_policy_evidence else ""),
+            confidence=guidelines.ai_policy_confidence,
+            needs_human_review=guidelines.needs_human_review,
+        )
+
     def _assert_not_killed_or_paused(self, repo_full_name: str, *, run_id: str = "") -> None:
         if GLOBAL_CANCELLATION.is_cancelled(run_id):
             raise RuntimeError("Run terminated by operator.")
@@ -469,12 +516,11 @@ class ContributionPipeline:
         *,
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
-        override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         force_triage: bool = False,
         llm_triage_evaluator: Any = None,
+        llm_policy_classifier: Any = None,
     ) -> list[ContributionRun]:
         """Auto-detect eligible repositories/issues and execute the full contribution pipeline."""
         if flt.explicit_repos:
@@ -486,22 +532,16 @@ class ContributionPipeline:
                         candidate,
                         backend=backend,
                         mode=mode,
-                        override_ai_ban=override_ai_ban,
-                        allow_unknown_ai_policy=allow_unknown_ai_policy,
                         ask_for_merge=ask_for_merge,
                         extra_commands=extra_commands,
                         force_triage=force_triage,
                         strict_welcoming=flt.strict_welcoming and not bool(flt.explicit_repos),
                         llm_triage_evaluator=llm_triage_evaluator,
+                        llm_policy_classifier=llm_policy_classifier,
                     )
                 )
             return runs
 
-        effective_allow_unknown = (
-            self.settings.allow_unknown_ai_policy
-            if allow_unknown_ai_policy is None
-            else allow_unknown_ai_policy
-        )
         pool_limit = min(15, max(flt.limit * 6, 8))
         pool_flt = flt.model_copy(update={"limit": pool_limit})
         candidates = self.discover(pool_flt)
@@ -519,13 +559,20 @@ class ContributionPipeline:
                 self.github,
                 candidate.repo.full_name,
                 ref=candidate.repo.default_branch,
+                llm_classifier=llm_policy_classifier,
             )
-            eligible, reasons = guidelines.is_eligible_for_automation(
-                allow_unknown=effective_allow_unknown,
-                override_ai_ban=override_ai_ban,
-            )
+            eligible, reasons = guidelines.is_eligible_for_automation()
             if not eligible:
                 skipped_policy += 1
+                self._record_guidelines_rejection(
+                    repo_full_name=candidate.repo.full_name,
+                    issue_number=candidate.number,
+                    issue_title=candidate.title,
+                    issue_url=candidate.html_url,
+                    stage="policy",
+                    guidelines=guidelines,
+                    reason="; ".join(reasons),
+                )
                 self._emit(
                     "policy",
                     f"Auto-skipping {candidate.repo.full_name}#{candidate.number}: {'; '.join(reasons)}",
@@ -547,13 +594,12 @@ class ContributionPipeline:
                 candidate,
                 backend=backend,
                 mode=mode,
-                override_ai_ban=override_ai_ban,
-                allow_unknown_ai_policy=allow_unknown_ai_policy,
                 ask_for_merge=ask_for_merge,
                 extra_commands=extra_commands,
                 force_triage=force_triage,
                 strict_welcoming=flt.strict_welcoming,
                 llm_triage_evaluator=llm_triage_evaluator,
+                llm_policy_classifier=llm_policy_classifier,
             )
             runs.append(run)
         if not runs and candidates and skipped_policy > 0:
@@ -570,13 +616,12 @@ class ContributionPipeline:
         *,
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
-        override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
         force_triage: bool = False,
         llm_triage_evaluator: Any = None,
+        llm_policy_classifier: Any = None,
         approve_dco_signoff: bool | None = None,
     ) -> ContributionRun:
         """Execute the full pipeline for an explicit owner/repo and issue number."""
@@ -591,14 +636,13 @@ class ContributionPipeline:
             candidate,
             backend=backend,
             mode=mode,
-            override_ai_ban=override_ai_ban,
-            allow_unknown_ai_policy=allow_unknown_ai_policy,
             ask_for_merge=ask_for_merge,
             extra_commands=extra_commands,
             run_id=run_id,
             force_triage=force_triage,
             strict_welcoming=False,
             llm_triage_evaluator=llm_triage_evaluator,
+            llm_policy_classifier=llm_policy_classifier,
             approve_dco_signoff=approve_dco_signoff,
         )
 
@@ -608,14 +652,13 @@ class ContributionPipeline:
         *,
         backend: CodingAgentBackend,
         mode: SubmissionMode | None = None,
-        override_ai_ban: bool = False,
-        allow_unknown_ai_policy: bool | None = None,
         ask_for_merge: bool = True,
         extra_commands: list[tuple[str, str]] | None = None,
         run_id: str | None = None,
         force_triage: bool = False,
         strict_welcoming: bool = False,
         llm_triage_evaluator: Any = None,
+        llm_policy_classifier: Any = None,
         edit_plan: EditPlan | None = None,
         reviewer: Callable[[ContributionRun, str], tuple[bool, str]] | None = None,
         approve_dco_signoff: bool | None = None,
@@ -623,11 +666,6 @@ class ContributionPipeline:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
         effective_mode = mode or self.settings.mode
-        effective_allow_unknown = (
-            self.settings.allow_unknown_ai_policy
-            if allow_unknown_ai_policy is None
-            else allow_unknown_ai_policy
-        )
         effective_approve_dco = (
             self.settings.approve_dco_signoff
             if approve_dco_signoff is None
@@ -747,13 +785,20 @@ class ContributionPipeline:
             self._assert_not_killed_or_paused(candidate.repo.full_name)
             t0 = time.monotonic()
             self._emit("policy", f"Checking CONTRIBUTING.md & CI workflows for {candidate.repo.full_name}...")
+            active_policy_llm = llm_policy_classifier
+            if active_policy_llm is None and getattr(backend, "name", "") != "mock":
+                active_policy_llm = build_ai_policy_classifier(
+                    preferred_backend=backend.name,
+                    agy_model=self.settings.get_agy_triage_model(),
+                    effort=self.settings.agy_triage_effort,
+                )
             remote_guidelines = fetch_guidelines_from_github(
-                self.github, candidate.repo.full_name, ref=candidate.repo.default_branch
+                self.github,
+                candidate.repo.full_name,
+                ref=candidate.repo.default_branch,
+                llm_classifier=active_policy_llm,
             )
-            eligible, reasons = remote_guidelines.is_eligible_for_automation(
-                allow_unknown=effective_allow_unknown,
-                override_ai_ban=override_ai_ban,
-            )
+            eligible, reasons = remote_guidelines.is_eligible_for_automation()
             run.guidelines = remote_guidelines
             run.telemetry.stage_durations_sec["policy"] = round(time.monotonic() - t0, 3)
             if not eligible:
@@ -763,15 +808,14 @@ class ContributionPipeline:
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
                 _record_milestone(run, "policy", "Blocked by repository policy", run.error, outcome="failed")
-                self.store.record_policy_rejection(
-                    candidate.repo.full_name,
-                    candidate.number,
+                self._record_guidelines_rejection(
+                    repo_full_name=candidate.repo.full_name,
+                    issue_number=candidate.number,
                     issue_title=candidate.title,
                     issue_url=candidate.html_url,
                     stage="policy",
-                    ai_policy=remote_guidelines.ai_policy.value,
+                    guidelines=remote_guidelines,
                     reason=run.error,
-                    repo_level=True,
                 )
                 self._emit("policy", f"Blocked by policy: {run.error}")
                 self.store.save_run(run)
@@ -1013,18 +1057,28 @@ class ContributionPipeline:
                 return run
 
             # Re-verify governance files directly from checked-out workspace
-            local_guidelines = load_guidelines_from_directory(candidate.repo.full_name, work_dir)
+            local_guidelines = load_guidelines_from_directory(
+                candidate.repo.full_name,
+                work_dir,
+                llm_classifier=active_policy_llm,
+            )
             guidelines = _merge_guidelines(remote_guidelines, local_guidelines)
             run.guidelines = guidelines
-            eligible, reasons = guidelines.is_eligible_for_automation(
-                allow_unknown=effective_allow_unknown,
-                override_ai_ban=override_ai_ban,
-            )
+            eligible, reasons = guidelines.is_eligible_for_automation()
             if not eligible:
                 run.status = RunStatus.BLOCKED_POLICY
                 run.error = "; ".join(reasons)
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked after local guideline check: {run.error}")
+                self._record_guidelines_rejection(
+                    repo_full_name=candidate.repo.full_name,
+                    issue_number=candidate.number,
+                    issue_title=candidate.title,
+                    issue_url=candidate.html_url,
+                    stage="policy",
+                    guidelines=guidelines,
+                    reason=run.error,
+                )
                 self._emit("policy", f"Blocked after local check: {run.error}")
                 _prune_workspace(run.workspace_path)
                 run.workspace_path = None
@@ -1679,10 +1733,26 @@ class ContributionPipeline:
             if callable(getattr(self.github, "get_file_content", None)) and callable(
                 getattr(self.github, "list_directory", None)
             ):
-                fresh_guidelines = fetch_guidelines_from_github(self.github, run.repo_full_name)
-                if fresh_guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
+                fresh_guidelines = fetch_guidelines_from_github(
+                    self.github,
+                    run.repo_full_name,
+                    force_refresh=True,
+                )
+                if fresh_guidelines.ai_policy in (
+                    AIPolicyStatus.EXPLICIT_BAN,
+                    AIPolicyStatus.AMBIGUOUS,
+                ):
+                    self._record_guidelines_rejection(
+                        repo_full_name=run.repo_full_name,
+                        issue_number=run.issue_number,
+                        issue_title=run.issue_title,
+                        issue_url=run.issue_url,
+                        stage="pre_submit",
+                        guidelines=fresh_guidelines,
+                        reason=f"Pre-submit recheck aborted: AI policy is now {fresh_guidelines.ai_policy.value}.",
+                    )
                     raise ValueError(
-                        f"Pre-submit recheck aborted: repository policy now bans AI PRs in {run.repo_full_name}."
+                        f"Pre-submit recheck aborted: repository policy now blocks AI PRs ({fresh_guidelines.ai_policy.value}) in {run.repo_full_name}."
                     )
 
         fork_owner = (
@@ -2090,6 +2160,34 @@ class ContributionPipeline:
         run: ContributionRun = snapshot["run"]
         if run.status == RunStatus.BLOCKED_POLICY:
             return run
+        if callable(getattr(self.github, "get_file_content", None)) and callable(
+            getattr(self.github, "list_directory", None)
+        ):
+            fresh_guidelines = fetch_guidelines_from_github(
+                self.github,
+                run.repo_full_name,
+                force_refresh=True,
+            )
+            if fresh_guidelines.ai_policy in (
+                AIPolicyStatus.EXPLICIT_BAN,
+                AIPolicyStatus.AMBIGUOUS,
+            ):
+                reason = f"Pre-reply recheck aborted: repository AI policy is now {fresh_guidelines.ai_policy.value} in {run.repo_full_name}."
+                run.status = RunStatus.BLOCKED_POLICY
+                run.error = reason
+                run.pending_summary = f"Blocked: {fresh_guidelines.ai_policy.value}"
+                _record_event(run, "policy", reason)
+                self._record_guidelines_rejection(
+                    repo_full_name=run.repo_full_name,
+                    issue_number=run.issue_number,
+                    issue_title=run.issue_title,
+                    issue_url=run.issue_url,
+                    stage="respond_to_pr",
+                    guidelines=fresh_guidelines,
+                    reason=reason,
+                )
+                self.store.save_run(run)
+                return run
         if not run.workspace_path or not run.branch_name:
             raise ValueError(f"Run {run_id} has no active workspace/branch.")
 

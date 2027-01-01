@@ -408,7 +408,6 @@ def test_respond_to_pr_retries_on_lint_or_test_failure(tmp_path) -> None:
             or "Fixed mul()"
         ),
         mode=SubmissionMode.READY_PR,
-        allow_unknown_ai_policy=True,
         ask_for_merge=False,
     )
     assert run.status == RunStatus.PR_OPENED

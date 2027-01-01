@@ -62,7 +62,6 @@ class EngineSettings(BaseSettings):
     enforce_edit_plan: bool = True
     detect_flaky_baseline: bool = True
     max_repo_mb: int = Field(default=250, ge=1, le=5000)
-    allow_unknown_ai_policy: bool = False
     approve_dco_signoff: bool = False
     require_pr_reply_approval: bool = True
     repo_health_cache_ttl_sec: int = Field(default=21600, ge=0, le=604800)

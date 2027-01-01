@@ -49,7 +49,7 @@ def test_quality_gate_rewards_tested_scoped_fix_and_penalizes_missing_tests_or_d
 
     guidelines = RepoGuidelines(
         repo_full_name="org/demo",
-        ai_policy=AIPolicyStatus.ALLOWED_WITH_DISCLOSURE,
+        ai_policy=AIPolicyStatus.DISCLOSURE_REQUIRED,
     )
     good_diff = DiffCheckResult(
         passed=True,

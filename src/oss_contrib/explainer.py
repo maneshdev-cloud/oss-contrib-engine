@@ -191,7 +191,8 @@ def build_contribution_summary(
     issue_ref = f"Closes #{issue_number}" if issue_number is not None else "Automated improvement"
 
     disclosure_required = bool(
-        guidelines and guidelines.ai_policy == AIPolicyStatus.ALLOWED_WITH_DISCLOSURE
+        guidelines
+        and guidelines.ai_policy in (AIPolicyStatus.DISCLOSURE_REQUIRED, AIPolicyStatus.SILENT)
     )
     disclosure_block = ""
     if include_ai_disclosure or disclosure_required:
@@ -238,7 +239,7 @@ def build_contribution_summary(
     else:
         pr_body = core_sections
 
-    policy_status = guidelines.ai_policy.value if guidelines else "unknown"
+    policy_status = guidelines.ai_policy.value if guidelines else AIPolicyStatus.SILENT.value
     quality_line = (
         f"- **Quality Readiness Score:** `{quality.score}/{quality.max_score}` (passed=`{quality.passed}`)\n"
         if quality is not None

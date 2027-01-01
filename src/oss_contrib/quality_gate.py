@@ -163,9 +163,14 @@ def evaluate_contribution_quality(
 
     # 5. Governance / AI policy & integrity alignment (10 pts)
     policy_ok = True
-    if guidelines and guidelines.ai_policy == AIPolicyStatus.RESTRICTED_HUMAN_ONLY:
+    if guidelines and guidelines.ai_policy in (
+        AIPolicyStatus.EXPLICIT_BAN,
+        AIPolicyStatus.AMBIGUOUS,
+    ):
         policy_ok = False
-        warnings.append("Policy forbids automated AI contributions.")
+        warnings.append(
+            "Policy forbids automated AI contributions or is ambiguous (human review required)."
+        )
     if ast_violations:
         policy_ok = False
         warnings.extend(ast_violations)

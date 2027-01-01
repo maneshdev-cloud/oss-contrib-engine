@@ -359,7 +359,7 @@ def test_cli_preflight_logs_live_events(tmp_path, monkeypatch):
     assert any(e["source"] == "preflight" for e in events)
 
 
-def test_discover_respects_allow_unknown_setting_and_run_auto_skips_unknown_policy_repo(tmp_path):
+def test_discover_blocks_ambiguous_policy_and_run_auto_skips_ambiguous_repo(tmp_path):
     upstream_bare, fork_bare = _create_bare_pair(tmp_path)
     repo_unknown = RepoSummary(
         full_name="org/unknown-policy",
@@ -406,6 +406,8 @@ def test_discover_respects_allow_unknown_setting_and_run_auto_skips_unknown_poli
         def get_file_content(self, repo_full_name: str, path: str, *, ref=None):
             if repo_full_name == "org/calc" and path == "CONTRIBUTING.md":
                 return "PRs welcome. AI-assisted PRs are allowed.\n"
+            if repo_full_name == "org/unknown-policy" and path == "CONTRIBUTING.md":
+                return "Our LLM policy is still under maintainer discussion.\n"
             return None
 
     gh = _MultiRepoGitHub()
@@ -415,7 +417,6 @@ def test_discover_respects_allow_unknown_setting_and_run_auto_skips_unknown_poli
         artifacts_dir=tmp_path / "artifacts",
         sandbox_mode="local",
         detect_flaky_baseline=False,
-        allow_unknown_ai_policy=False,
     )
     store = RunStore(settings.db_path)
 

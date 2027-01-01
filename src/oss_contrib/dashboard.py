@@ -114,7 +114,6 @@ class DiscoverRequest(BaseModel):
     labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
     limit: int = 8
     include_existing_forks: bool = True
-    allow_unknown_ai_policy: bool | None = None
     auto_run: bool = False
     mode: SubmissionMode = SubmissionMode.REVIEW_GATE
     backend: str = "auto"
@@ -131,7 +130,6 @@ class RunRequest(BaseModel):
     limit: int = 1
     async_run: bool = False
     include_existing_forks: bool = True
-    allow_unknown_ai_policy: bool | None = None
 
 
 class KillSwitchRequest(BaseModel):
@@ -168,7 +166,6 @@ class AutopilotStartRequest(BaseModel):
     explicit_repo: str | None = None
     issue_number: int | None = None
     include_existing_forks: bool = True
-    allow_unknown_ai_policy: bool | None = True
 
 
 class AutopilotController:
@@ -227,7 +224,6 @@ class AutopilotController:
             "explicit_repo": None,
             "issue_number": None,
             "include_existing_forks": True,
-            "allow_unknown_ai_policy": True,
             "cycle_count": 0,
             "phase": "idle",
             "phase_detail": "Autopilot idle",
@@ -321,11 +317,6 @@ class AutopilotController:
 
         GLOBAL_CANCELLATION.reset_global()
         GLOBAL_WRITE_PACER.min_interval_sec = self.settings.github_write_cooldown_sec
-        eff_unknown = (
-            True
-            if req.allow_unknown_ai_policy is None
-            else req.allow_unknown_ai_policy
-        )
         req_workers = req.max_workers or self.settings.max_parallel_workers
         with self._lock:
             if any(t.is_alive() for t in self._threads):
@@ -357,7 +348,6 @@ class AutopilotController:
                     "explicit_repo": req.explicit_repo,
                     "issue_number": req.issue_number,
                     "include_existing_forks": req.include_existing_forks,
-                    "allow_unknown_ai_policy": eff_unknown,
                     "phase": "running",
                     "phase_detail": "Continuous 4-stage Antigravity pipeline active...",
                     "started_at": utc_now_iso(),
@@ -375,13 +365,13 @@ class AutopilotController:
                 ),
                 threading.Thread(
                     target=self._qualify_loop,
-                    args=(req, eff_unknown),
+                    args=(req,),
                     name="oss-stage-qualify",
                     daemon=True,
                 ),
                 threading.Thread(
                     target=self._dispatch_loop,
-                    args=(req, eff_unknown),
+                    args=(req,),
                     name="oss-stage-execute",
                     daemon=True,
                 ),
@@ -479,7 +469,6 @@ class AutopilotController:
         item: dict[str, Any],
         *,
         req: AutopilotStartRequest,
-        eff_unknown: bool,
     ) -> ContributionRun | None:
         cand = item["candidate"]
         run_id = uuid.uuid4().hex[:10]
@@ -528,7 +517,6 @@ class AutopilotController:
                     backend=backend_obj,
                     mode=req.mode,
                     run_id=run_id,
-                    allow_unknown_ai_policy=eff_unknown,
                     llm_triage_evaluator=triage_eval,
                 )
                 if result_run.status == RunStatus.PAUSED_CREDITS:
@@ -697,7 +685,7 @@ class AutopilotController:
             if local_gh is not None:
                 local_gh.close()
 
-    def _qualify_loop(self, req: AutopilotStartRequest, eff_unknown: bool) -> None:
+    def _qualify_loop(self, req: AutopilotStartRequest) -> None:
         local_gh: GitHubClient | None = None
         try:
             base_gh = self._github_provider()
@@ -732,7 +720,6 @@ class AutopilotController:
                             raw_item,
                             github=gh,
                             store=self.store,
-                            allow_unknown_ai_policy=eff_unknown,
                             max_repo_mb=self.settings.max_repo_mb,
                         )
                     if ok and isinstance(res, dict):
@@ -779,7 +766,7 @@ class AutopilotController:
             if local_gh is not None:
                 local_gh.close()
 
-    def _dispatch_loop(self, req: AutopilotStartRequest, eff_unknown: bool) -> None:
+    def _dispatch_loop(self, req: AutopilotStartRequest) -> None:
         max_pool = max(1, min(5, req.max_workers or self.settings.max_parallel_workers))
         in_flight: dict[concurrent.futures.Future[ContributionRun | None], tuple[str, str]] = {}
         try:
@@ -839,7 +826,6 @@ class AutopilotController:
                                 self._run_worker_item,
                                 item,
                                 req=req,
-                                eff_unknown=eff_unknown,
                             )
                             in_flight[fut] = (rkey, f"{cand.repo.full_name}#{cand.number}")
 
@@ -1304,6 +1290,7 @@ def create_dashboard_app(
         return {
             "items": run_store.repo_ledger_entries(limit=min(max(1, limit), 500)),
             "rejections": run_store.list_policy_rejections(limit=150),
+            "human_review": run_store.list_human_review_policies(limit=150),
             "metrics": run_store.metrics_summary(),
         }
 
@@ -1478,11 +1465,6 @@ def create_dashboard_app(
         GLOBAL_CANCELLATION.reset_global()
         GLOBAL_CANCELLATION.clear_run(job_id)
         pipe = _pipeline()
-        eff_unknown = (
-            True
-            if req.allow_unknown_ai_policy is None
-            else req.allow_unknown_ai_policy
-        )
         triage_eval = build_ai_triage_evaluator(
             preferred_backend=req.backend,
             agy_model=pipe.settings.get_agy_triage_model(),
@@ -1496,7 +1478,6 @@ def create_dashboard_app(
                     backend=backend_obj,
                     mode=req.mode,
                     run_id=job_id,
-                    allow_unknown_ai_policy=eff_unknown,
                     llm_triage_evaluator=triage_eval,
                 )
                 return
@@ -1513,7 +1494,6 @@ def create_dashboard_app(
                 flt,
                 backend=backend_obj,
                 mode=req.mode,
-                allow_unknown_ai_policy=eff_unknown,
                 llm_triage_evaluator=triage_eval,
             )
             if created_runs:
@@ -1554,11 +1534,6 @@ def create_dashboard_app(
     def discover_endpoint(req: DiscoverRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
         pipe = _pipeline()
         gh = _get_gh()
-        eff_unknown = (
-            cfg.allow_unknown_ai_policy
-            if req.allow_unknown_ai_policy is None
-            else req.allow_unknown_ai_policy
-        )
         flt = DiscoverFilter(
             languages=[req.language] if req.language else [],
             labels=req.labels,
@@ -1577,7 +1552,7 @@ def create_dashboard_app(
         best_target: dict[str, Any] | None = None
         for c in candidates:
             g = pipe.inspect_repo(c.repo.full_name)
-            pol_ok, pol_reasons = g.is_eligible_for_automation(allow_unknown=eff_unknown)
+            pol_ok, pol_reasons = g.is_eligible_for_automation()
             env_fit = check_remote_repo_environment_fit(
                 gh,
                 c.repo,
@@ -1597,6 +1572,7 @@ def create_dashboard_app(
                 "labels": c.labels,
                 "score": c.score,
                 "ai_policy": g.ai_policy.value,
+                "needs_human_review": g.needs_human_review,
                 "env_fit": env_fit.compatible,
                 "env_issues": env_fit.issues,
                 "already_forked": c.already_forked,
@@ -1623,7 +1599,6 @@ def create_dashboard_app(
                     backend=req.backend,
                     async_run=True,
                     include_existing_forks=req.include_existing_forks,
-                    allow_unknown_ai_policy=eff_unknown,
                 )
                 placeholder = ContributionRun(
                     run_id=job_id,
@@ -1650,11 +1625,6 @@ def create_dashboard_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        eff_unknown = (
-            cfg.allow_unknown_ai_policy
-            if req.allow_unknown_ai_policy is None
-            else req.allow_unknown_ai_policy
-        )
         GLOBAL_CANCELLATION.reset_global()
         if req.async_run:
             job_id = uuid.uuid4().hex[:10]
@@ -1684,7 +1654,6 @@ def create_dashboard_app(
                     req.issue_number,
                     backend=backend,
                     mode=req.mode,
-                    allow_unknown_ai_policy=eff_unknown,
                     llm_triage_evaluator=triage_eval,
                 )
             except ValueError as exc:
@@ -1702,7 +1671,6 @@ def create_dashboard_app(
             flt,
             backend=backend,
             mode=req.mode,
-            allow_unknown_ai_policy=eff_unknown,
             llm_triage_evaluator=triage_eval,
         )
         return {"runs": [r.model_dump() for r in runs]}

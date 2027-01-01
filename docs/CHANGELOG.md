@@ -1,5 +1,18 @@
 # Changelog
 
+## 2027-01-01 — Item E / Phase 1.1: Five-state AI policy classifier, verbatim quote grounding, cache, and removal of override flags
+- **What changed:**
+  - Replaced tri-state `AIPolicyStatus` in `src/oss_contrib/models.py` with five explicit states: `EXPLICIT_BAN`, `DISCLOSURE_REQUIRED`, `EXPLICITLY_ALLOWED`, `SILENT`, and `AMBIGUOUS`; removed `override_ai_ban` and `allow_unknown` from `RepoGuidelines.is_eligible_for_automation()`, while adding `ai_policy_source_file`, `ai_policy_confidence`, and `needs_human_review` property.
+  - Updated `src/oss_contrib/policy.py` with `build_ai_policy_classifier` (read-only LLM JSON classifier over `CONTRIBUTING*`, `README*`, `AGENTS.md`, `CLAUDE.md`, `CODE_OF_CONDUCT*`, `PR`/`ISSUE_TEMPLATE*`, `SECURITY*`, `.github/*`, and org `.github` defaults), `_verify_quote_in_texts` substring verification, `(repo, gov_hash)` classification cache (`clear_policy_classifier_cache`, `compute_governance_hash`), and regex ban tie-break priority (`EXPLICIT_BAN` always wins ties).
+  - Hard-skipped `EXPLICIT_BAN` and `AMBIGUOUS` across discovery, qualification, pre-fork, local post-clone, pre-submit, and `respond_to_pr` (`force_refresh=True`), while `SILENT` proceeds with mandatory AI disclosure (`src/oss_contrib/explainer.py`, `src/oss_contrib/quality_gate.py`, `src/oss_contrib/pipeline.py`, `src/oss_contrib/scheduler.py`).
+  - Removed `allow_unknown_ai_policy` / `--allow-unknown` / `--override-ai-ban` across `config.py`, `cli.py`, `dashboard.py`, `dashboard_ui.py`, and `scripts/start-live.ps1`.
+  - Extended `policy_rejections` schema in `src/oss_contrib/store.py` (`source_file`, `evidence_quote`, `confidence`, `needs_human_review`) and added `list_human_review_policies()` surfaced in `/api/ledger`.
+  - Added tests `test_ai_policy_required_table_and_real_world_variants`, `test_llm_policy_classifier_verbatim_quote_tiebreak_cache_and_human_review` (`tests/test_policy.py`), `test_cli_removed_override_ai_ban_and_allow_unknown_flags` (`tests/test_cli_and_dashboard.py`), and `test_respond_to_pr_aborts_when_policy_flips_to_ban_or_ambiguous` (`tests/test_policy_discovery_and_post_pr.py`), and updated existing policy assertions across tests.
+- **Why:**
+  - Eliminate silent misses and false conflation between silent vs. ambiguous repositories, enforce strict respect for repository AI bans without UI/CLI override bypasses, and guarantee re-verification before PR submission and follow-up replies.
+- **How tested:**
+  - Verified TDD RED failures on the new policy/override/flip tests, then ran `ruff check src tests` and full `pytest -q`.
+
 ## 2027-01-01 — Phase 0.2: `agy` token/cost accounting, cache-read pricing, and wall/calls/quota caps
 - **What changed:**
   - Added `extract_agy_usage_metrics` and `check_agy_quota_remaining` in `src/oss_contrib/agent_backends.py` and updated `_estimate_token_cost_usd` to price `cache_read_tokens` at 10% of input token rate and count `thinking_tokens` inside `output_tokens`.
