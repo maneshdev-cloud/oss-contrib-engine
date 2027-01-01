@@ -347,9 +347,60 @@ class ContributionPipeline:
         llm_triage_evaluator: Any = None,
     ) -> list[ContributionRun]:
         """Auto-detect eligible repositories/issues and execute the full contribution pipeline."""
-        candidates = self.discover(flt)
-        runs: list[ContributionRun] = []
+        if flt.explicit_repos:
+            candidates = self.discover(flt)
+            runs: list[ContributionRun] = []
+            for candidate in candidates:
+                runs.append(
+                    self.run_candidate(
+                        candidate,
+                        backend=backend,
+                        mode=mode,
+                        override_ai_ban=override_ai_ban,
+                        allow_unknown_ai_policy=allow_unknown_ai_policy,
+                        ask_for_merge=ask_for_merge,
+                        extra_commands=extra_commands,
+                        force_triage=force_triage,
+                        strict_welcoming=flt.strict_welcoming and not bool(flt.explicit_repos),
+                        llm_triage_evaluator=llm_triage_evaluator,
+                    )
+                )
+            return runs
+
+        effective_allow_unknown = (
+            self.settings.allow_unknown_ai_policy
+            if allow_unknown_ai_policy is None
+            else allow_unknown_ai_policy
+        )
+        pool_limit = min(15, max(flt.limit * 6, 8))
+        pool_flt = flt.model_copy(update={"limit": pool_limit})
+        candidates = self.discover(pool_flt)
+        runs = []
+        skipped_policy = 0
         for candidate in candidates:
+            if len(runs) >= flt.limit:
+                break
+            if self.store.is_repo_blocked(candidate.repo.full_name):
+                continue
+            paused, _ = self.store.get_repo_paused(candidate.repo.full_name)
+            if paused:
+                continue
+            guidelines = fetch_guidelines_from_github(
+                self.github,
+                candidate.repo.full_name,
+                ref=candidate.repo.default_branch,
+            )
+            eligible, reasons = guidelines.is_eligible_for_automation(
+                allow_unknown=effective_allow_unknown,
+                override_ai_ban=override_ai_ban,
+            )
+            if not eligible:
+                skipped_policy += 1
+                self._emit(
+                    "policy",
+                    f"Auto-skipping {candidate.repo.full_name}#{candidate.number}: {'; '.join(reasons)}",
+                )
+                continue
             run = self.run_candidate(
                 candidate,
                 backend=backend,
@@ -359,10 +410,15 @@ class ContributionPipeline:
                 ask_for_merge=ask_for_merge,
                 extra_commands=extra_commands,
                 force_triage=force_triage,
-                strict_welcoming=flt.strict_welcoming and not bool(flt.explicit_repos),
+                strict_welcoming=flt.strict_welcoming,
                 llm_triage_evaluator=llm_triage_evaluator,
             )
             runs.append(run)
+        if not runs and candidates and skipped_policy > 0:
+            self._emit(
+                "policy",
+                f"Auto-discovery skipped {skipped_policy} candidate(s) lacking permissive AI policy; waiting for next scan.",
+            )
         return runs
 
     def run_issue(

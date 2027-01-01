@@ -1,9 +1,11 @@
-"""Unified preflight system verification before activating automated contribution loops."""
+"""Unified preflight system verification with optional short-lived caching for SSE telemetry."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -18,6 +20,9 @@ from oss_contrib.github_client import (
 )
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
+
+_CACHE_LOCK = threading.Lock()
+_PREFLIGHT_CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
 
 
 def _docker_server_version() -> str | None:
@@ -62,9 +67,18 @@ def run_system_preflight(
     github: Any = None,
     verify_github_online: bool = False,
     log_events: bool = False,
+    max_age_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Run readiness checks across git, Docker engine, sandbox image, GitHub auth, backends, and DB."""
     run_store = store or RunStore(settings.db_path)
+    cache_key = (str(settings.db_path), settings.sandbox_mode, verify_github_online)
+    now = time.monotonic()
+    if max_age_sec > 0 and not log_events and github is None:
+        with _CACHE_LOCK:
+            cached = _PREFLIGHT_CACHE.get(cache_key)
+            if cached and (now - cached[0]) <= max_age_sec:
+                return dict(cached[1])
+
     checks: list[dict[str, Any]] = []
 
     git_path = shutil.which("git")
@@ -102,11 +116,21 @@ def run_system_preflight(
     )
 
     gh_path = find_gh_executable()
-    resolved_token = resolve_github_token(settings.get_github_token()) if github is None else (
-        "present" if getattr(github, "has_token", False) else settings.get_github_token()
+    resolved_token = (
+        resolve_github_token(settings.get_github_token())
+        if github is None
+        else (
+            "present"
+            if getattr(github, "has_token", False)
+            else settings.get_github_token()
+        )
     )
     has_token = bool(resolved_token)
-    gh_detail = "Token resolved" if has_token else ("gh CLI present (unauthenticated)" if gh_path else "No GITHUB_TOKEN")
+    gh_detail = (
+        "Token resolved"
+        if has_token
+        else ("gh CLI present (unauthenticated)" if gh_path else "No GITHUB_TOKEN")
+    )
     gh_user: str | None = None
     gh_online_ok = has_token
     if verify_github_online and (has_token or github is not None):
@@ -173,7 +197,7 @@ def run_system_preflight(
             message=summary,
         )
 
-    return {
+    result = {
         "passed": passed,
         "summary": summary,
         "docker_available": DockerSandbox.is_available(),
@@ -183,3 +207,7 @@ def run_system_preflight(
         "backends": backends,
         "checks": checks,
     }
+    if github is None:
+        with _CACHE_LOCK:
+            _PREFLIGHT_CACHE[cache_key] = (now, result)
+    return result

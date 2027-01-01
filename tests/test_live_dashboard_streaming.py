@@ -270,16 +270,24 @@ async def test_dashboard_system_status_preflight_stream_and_autopilot_controls(t
         assert "/api/system/status" in home.text
         assert "EventSource" in home.text
         assert "position: sticky" not in home.text
-        assert "Live Activity" in home.text
-        assert "Runs &amp; Diffs" in home.text
+        assert "leftPane" in home.text
+        assert "rightPane" in home.text
+        assert "syncBarFill" in home.text
 
-        # System readiness status
+        fav = await client.get("/favicon.ico")
+        assert fav.status_code == 204
+
+        # System readiness status includes reliability & sync progress
         st = await client.get("/api/system/status")
         assert st.status_code == 200
         st_data = st.json()
         assert st_data["preflight"]["passed"] is True
         assert st_data["live_cursor"] == eid
         assert st_data["autopilot"]["running"] is False
+        assert "reliability" in st_data
+        assert st_data["reliability"]["overall_ok"] is True
+        assert "active_run_progress" in st_data
+        assert "server_time" in st_data
 
         # One-shot SSE snapshot + initial live events (host check + secret redaction)
         bad_stream = await client.get("/api/stream?once=1", headers={"Host": "evil.example.com"})
@@ -349,3 +357,97 @@ def test_cli_preflight_logs_live_events(tmp_path, monkeypatch):
     store = RunStore(db_path)
     events = store.list_live_events(after_id=0, limit=50)
     assert any(e["source"] == "preflight" for e in events)
+
+
+def test_discover_respects_allow_unknown_setting_and_run_auto_skips_unknown_policy_repo(tmp_path):
+    upstream_bare, fork_bare = _create_bare_pair(tmp_path)
+    repo_unknown = RepoSummary(
+        full_name="org/unknown-policy",
+        owner="org",
+        name="unknown-policy",
+        clone_url=str(upstream_bare),
+        license_spdx="MIT",
+    )
+    repo_allowed = RepoSummary(
+        full_name="org/calc",
+        owner="org",
+        name="calc",
+        clone_url=str(upstream_bare),
+        license_spdx="MIT",
+    )
+    issue_unknown = IssueCandidate(
+        repo=repo_unknown,
+        number=1,
+        title="crash on empty input",
+        body="Steps to reproduce:\n```python\nf()\n```",
+        labels=["good first issue", "help wanted", "bug"],
+    )
+    issue_allowed = IssueCandidate(
+        repo=repo_allowed,
+        number=5,
+        title="add() subtracts instead of adding",
+        body="Steps to reproduce:\n```python\nassert add(2, 3) == 5\n```",
+        labels=["good first issue"],
+    )
+
+    class _MultiRepoGitHub(_FakeLiveGitHub):
+        def __init__(self) -> None:
+            super().__init__(repo=repo_allowed, issue=issue_allowed, fork_url=str(fork_bare))
+
+        def search_repositories(self, query: str, limit: int = 10):
+            return [repo_unknown, repo_allowed]
+
+        def get_repository(self, full_name: str):
+            return repo_unknown if full_name == "org/unknown-policy" else repo_allowed
+
+        def list_issues(self, repo, *, labels=None, limit=20):
+            return [issue_unknown] if repo.full_name == "org/unknown-policy" else [issue_allowed]
+
+        def get_file_content(self, repo_full_name: str, path: str, *, ref=None):
+            if repo_full_name == "org/calc" and path == "CONTRIBUTING.md":
+                return "PRs welcome. AI-assisted PRs are allowed.\n"
+            return None
+
+    gh = _MultiRepoGitHub()
+    settings = EngineSettings(
+        db_path=tmp_path / "multi.db",
+        workspace_dir=tmp_path / "workspaces",
+        artifacts_dir=tmp_path / "artifacts",
+        sandbox_mode="local",
+        detect_flaky_baseline=False,
+        allow_unknown_ai_policy=False,
+    )
+    store = RunStore(settings.db_path)
+
+    # 1. Dashboard /api/discover marks unknown-policy repo as BLOCKED (eligible=False)
+    import asyncio
+
+    app_inst = create_dashboard_app(settings=settings, store=store, github=gh)
+
+    async def _discover_call():
+        transport = httpx.ASGITransport(app=app_inst)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.post("/api/discover", json={"language": "python", "limit": 5})
+
+    disc_resp = asyncio.run(_discover_call())
+    assert disc_resp.status_code == 200
+    by_repo = {c["repo"]: c for c in disc_resp.json()["candidates"]}
+    assert by_repo["org/unknown-policy"]["eligible"] is False
+    assert by_repo["org/calc"]["eligible"] is True
+
+    # 2. run_auto with limit=1 automatically skips unknown-policy and solves org/calc instead!
+    from oss_contrib.models import DiscoverFilter
+
+    def _fix(repo_dir: Path) -> str:
+        (repo_dir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        return "Fixed add()."
+
+    pipe = ContributionPipeline(github=gh, settings=settings, store=store)
+    runs = pipe.run_auto(
+        DiscoverFilter(languages=["python"], limit=1, strict_welcoming=False),
+        backend=ScriptedMockBackend(_fix),
+        mode=SubmissionMode.REVIEW_GATE,
+    )
+    assert len(runs) == 1
+    assert runs[0].repo_full_name == "org/calc"
+    assert runs[0].status == RunStatus.AWAITING_APPROVAL

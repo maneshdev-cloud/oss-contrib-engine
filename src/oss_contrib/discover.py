@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -253,6 +254,12 @@ def discover_candidates(
             if linked_map.get(issue.number, False):
                 continue
             lower_lbls = {lbl.lower() for lbl in issue.labels}
+            if not flt.explicit_repos and re.search(
+                r"\b(?:assigned\s+to|claimed\s+by)\b",
+                f"{issue.title}\n{issue.body or ''}",
+                re.IGNORECASE,
+            ):
+                continue
             if flt.avoid_beginner_issues and not flt.explicit_issues and (
                 lower_lbls & {"good first issue", "first-timers-only", "up-for-grabs"}
             ):

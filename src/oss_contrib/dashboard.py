@@ -1,4 +1,4 @@
-"""FastAPI live mission control dashboard, SSE stream, preflight checks, and autopilot controller."""
+"""FastAPI live mission control dashboard, SSE stream, reliability telemetry, and autopilot."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -38,6 +39,28 @@ from oss_contrib.store import RunStore
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
 _DASHBOARD_HTML = DASHBOARD_HTML
+
+_STAGE_PROGRESS: dict[str, int] = {
+    "init": 5,
+    "preflight": 8,
+    "discover": 15,
+    "policy": 25,
+    "triage": 35,
+    "fork": 45,
+    "clone": 55,
+    "baseline": 65,
+    "plan": 72,
+    "solve": 80,
+    "diff_guard": 86,
+    "verify": 92,
+    "quality": 95,
+    "commit": 97,
+    "gate": 98,
+    "push": 99,
+    "pr": 100,
+    "done": 100,
+    "watch": 100,
+}
 
 
 class RejectRequest(BaseModel):
@@ -107,6 +130,7 @@ class AutopilotController:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._next_cycle_mono: float | None = None
         self._state: dict[str, Any] = {
             "running": False,
             "mode": SubmissionMode.REVIEW_GATE.value,
@@ -118,15 +142,39 @@ class AutopilotController:
             "explicit_repo": None,
             "issue_number": None,
             "cycle_count": 0,
+            "phase": "idle",
+            "phase_detail": "Autopilot idle",
             "started_at": None,
             "last_cycle_at": None,
             "next_cycle_at": None,
             "last_error": None,
+            "consecutive_errors": 0,
         }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._state)
+            snap = dict(self._state)
+            if self._next_cycle_mono is not None and snap["running"]:
+                snap["seconds_until_next_cycle"] = max(
+                    0,
+                    round(self._next_cycle_mono - time.monotonic()),
+                )
+            else:
+                snap["seconds_until_next_cycle"] = None
+            return snap
+
+    def _set_phase(self, phase: str, detail: str, *, next_sec: float | None = None) -> None:
+        with self._lock:
+            self._state["phase"] = phase
+            self._state["phase_detail"] = detail
+            if next_sec is not None:
+                self._next_cycle_mono = time.monotonic() + next_sec
+                self._state["next_cycle_at"] = (
+                    datetime.now(UTC) + timedelta(seconds=next_sec)
+                ).replace(microsecond=0).isoformat()
+            else:
+                self._next_cycle_mono = None
+                self._state["next_cycle_at"] = None
 
     def start(self, req: AutopilotStartRequest) -> dict[str, Any]:
         preflight = self._preflight_fn(True)
@@ -144,6 +192,7 @@ class AutopilotController:
             if self._thread is not None and self._thread.is_alive():
                 return dict(self._state)
             self._stop_event.clear()
+            self._next_cycle_mono = None
             self._state.update(
                 {
                     "running": True,
@@ -155,8 +204,11 @@ class AutopilotController:
                     "watch_only": req.watch_only,
                     "explicit_repo": req.explicit_repo,
                     "issue_number": req.issue_number,
+                    "phase": "starting",
+                    "phase_detail": "Starting automated cycle...",
                     "started_at": utc_now_iso(),
                     "last_error": None,
+                    "consecutive_errors": 0,
                 }
             )
             self._thread = threading.Thread(
@@ -166,7 +218,6 @@ class AutopilotController:
                 daemon=True,
             )
             self._thread.start()
-            snapshot = dict(self._state)
 
         self.store.append_live_event(
             source="autopilot",
@@ -177,7 +228,7 @@ class AutopilotController:
                 f"watch_only={req.watch_only}, interval={req.interval_sec}s)."
             ),
         )
-        return snapshot
+        return self.status()
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -185,7 +236,10 @@ class AutopilotController:
             worker = self._thread
             was_running = bool(self._state["running"])
             self._state["running"] = False
+            self._state["phase"] = "idle"
+            self._state["phase_detail"] = "Autopilot paused"
             self._state["next_cycle_at"] = None
+            self._next_cycle_mono = None
         if worker is not None and worker.is_alive():
             worker.join(timeout=3.0)
         if was_running:
@@ -198,7 +252,6 @@ class AutopilotController:
         return self.status()
 
     def _run_loop(self, req: AutopilotStartRequest) -> None:
-        # Short settle delay so immediate control transitions do not block cleanly.
         if self._stop_event.wait(0.15):
             return
         while not self._stop_event.is_set():
@@ -212,14 +265,16 @@ class AutopilotController:
                 )
                 with self._lock:
                     self._state["running"] = False
+                    self._state["phase"] = "halted"
+                    self._state["phase_detail"] = f"Kill switch armed: {kill_reason}"
                     self._state["last_error"] = kill_reason
+                    self._next_cycle_mono = None
                 break
 
             with self._lock:
                 self._state["cycle_count"] += 1
                 cycle_num = self._state["cycle_count"]
                 self._state["last_cycle_at"] = utc_now_iso()
-                self._state["next_cycle_at"] = None
 
             open_runs = self.store.list_runs(status=RunStatus.PR_OPENED, limit=25)
             should_log_cycle = (cycle_num == 1) or bool(open_runs) or (not req.watch_only)
@@ -233,6 +288,8 @@ class AutopilotController:
             try:
                 pipe = self._pipeline_factory()
                 with bind_live_sink(self.store):
+                    if open_runs:
+                        self._set_phase("watching", f"Watching {len(open_runs)} open PR(s)...")
                     for open_run in open_runs:
                         if self._stop_event.is_set():
                             break
@@ -241,6 +298,10 @@ class AutopilotController:
                     if not req.watch_only and not self._stop_event.is_set():
                         backend_obj = resolve_backend(req.backend, settings=self.settings)
                         if req.explicit_repo and req.issue_number:
+                            self._set_phase(
+                                "solving",
+                                f"Running {req.explicit_repo}#{req.issue_number} ({req.mode.value})",
+                            )
                             pipe.run_issue(
                                 req.explicit_repo,
                                 req.issue_number,
@@ -248,6 +309,10 @@ class AutopilotController:
                                 mode=req.mode,
                             )
                         else:
+                            self._set_phase(
+                                "discovering",
+                                f"Scanning {req.language} repositories with permissive AI policy...",
+                            )
                             flt = DiscoverFilter(
                                 languages=[req.language] if req.language else ["python"],
                                 explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
@@ -256,6 +321,7 @@ class AutopilotController:
                             pipe.run_auto(flt, backend=backend_obj, mode=req.mode)
                 with self._lock:
                     self._state["last_error"] = None
+                    self._state["consecutive_errors"] = 0
             except (
                 GitHubAPIError,
                 GitCommandError,
@@ -270,6 +336,9 @@ class AutopilotController:
                 clean_err = redact_secrets(str(exc))
                 with self._lock:
                     self._state["last_error"] = clean_err
+                    self._state["consecutive_errors"] += 1
+                    self._state["phase"] = "error"
+                    self._state["phase_detail"] = clean_err[:140]
                 self.store.append_live_event(
                     source="autopilot",
                     stage="error",
@@ -279,6 +348,12 @@ class AutopilotController:
 
             if self._stop_event.is_set():
                 break
+            mode_note = "watching PRs" if req.watch_only else f"auto-discovery ({req.mode.value})"
+            self._set_phase(
+                "waiting",
+                f"Synced · {mode_note} ready",
+                next_sec=float(req.interval_sec),
+            )
             if should_log_cycle:
                 self.store.append_live_event(
                     source="autopilot",
@@ -291,7 +366,10 @@ class AutopilotController:
 
         with self._lock:
             self._state["running"] = False
+            self._state["phase"] = "idle"
+            self._state["phase_detail"] = "Autopilot idle"
             self._state["next_cycle_at"] = None
+            self._next_cycle_mono = None
 
 
 def _format_sse(event: str, payload: Any, *, event_id: int | None = None) -> str:
@@ -326,7 +404,7 @@ def create_dashboard_app(
             shared_state["github"] = gh
         return ContributionPipeline(github=gh, settings=cfg, store=run_store)
 
-    def _run_preflight(log_events: bool = False) -> dict[str, Any]:
+    def _run_preflight(log_events: bool = False, *, max_age_sec: float = 0.0) -> dict[str, Any]:
         if preflight_probe is not None:
             report = dict(preflight_probe())
             if log_events:
@@ -350,6 +428,7 @@ def create_dashboard_app(
             github=shared_state.get("github"),
             verify_github_online=log_events,
             log_events=log_events,
+            max_age_sec=0.0 if log_events else max_age_sec,
         )
 
     autopilot_ctrl = AutopilotController(
@@ -359,27 +438,82 @@ def create_dashboard_app(
         preflight_fn=_run_preflight,
     )
 
-    def _build_system_status(*, log_events: bool = False) -> dict[str, Any]:
-        preflight = _run_preflight(log_events)
-        killed, kill_reason = run_store.get_global_kill()
+    def _active_run_progress(runs: list[ContributionRun]) -> dict[str, Any]:
+        active = next((r for r in runs if r.status == RunStatus.RUNNING), None)
+        if active is None:
+            ap = autopilot_ctrl.status()
+            return {
+                "active": ap["running"] and ap["phase"] in ("starting", "watching", "discovering", "solving"),
+                "run_id": None,
+                "repo_full_name": "",
+                "issue_number": None,
+                "stage": ap.get("phase") or "idle",
+                "percent": 10 if ap.get("phase") in ("watching", "discovering") else 0,
+                "message": ap.get("phase_detail") or "Synced",
+                "started_at": None,
+            }
+
+        recent = run_store.list_live_events(run_id=active.run_id, after_id=0, limit=5)
+        latest = recent[-1] if recent else None
+        stage = (latest or {}).get("stage") or "discover"
+        msg = (latest or {}).get("message") or active.issue_title or "Executing pipeline..."
+        pct = _STAGE_PROGRESS.get(stage, 20)
         return {
+            "active": True,
+            "run_id": active.run_id,
+            "repo_full_name": active.repo_full_name,
+            "issue_number": active.issue_number,
+            "stage": stage,
+            "percent": pct,
+            "message": msg,
+            "started_at": active.created_at,
+        }
+
+    def _build_system_status(*, log_events: bool = False, runs: list[ContributionRun] | None = None) -> dict[str, Any]:
+        preflight = _run_preflight(log_events, max_age_sec=0.0 if log_events else 15.0)
+        killed, kill_reason = run_store.get_global_kill()
+        ap = autopilot_ctrl.status()
+        run_list = runs if runs is not None else run_store.list_runs(limit=100)
+        checks_by_name = {c.get("name"): bool(c.get("ok")) for c in preflight.get("checks", [])}
+        daily_spend = run_store.daily_spend_usd()
+        open_prs = run_store.count_open_prs()
+        reliability = {
+            "overall_ok": bool(preflight.get("passed")) and not killed,
+            "git_ok": checks_by_name.get("Git CLI", False),
+            "docker_ok": checks_by_name.get("Docker Engine", False),
+            "docker_version": preflight.get("docker_version"),
+            "sandbox_image_ok": checks_by_name.get("Sandbox Image", False),
+            "github_ok": checks_by_name.get("GitHub Auth", False),
+            "github_user": preflight.get("github_user"),
+            "kill_switch": killed,
+            "daily_spend_usd": daily_spend,
+            "max_daily_cost_usd": cfg.max_daily_cost_usd,
+            "open_prs": open_prs,
+            "max_open_prs": cfg.max_total_open_prs,
+            "consecutive_errors": ap.get("consecutive_errors", 0),
+        }
+        return {
+            "server_time": utc_now_iso(),
             "preflight": preflight,
             "backends": preflight.get("backends") or detect_available_backends(cfg),
-            "autopilot": autopilot_ctrl.status(),
+            "autopilot": ap,
+            "reliability": reliability,
+            "active_run_progress": _active_run_progress(run_list),
             "global_kill": killed,
             "global_kill_reason": kill_reason,
             "sandbox_mode": cfg.sandbox_mode,
             "require_container_for_untrusted": cfg.require_container_for_untrusted,
-            "daily_spend_usd": run_store.daily_spend_usd(),
+            "daily_spend_usd": daily_spend,
             "max_daily_cost_usd": cfg.max_daily_cost_usd,
             "live_cursor": run_store.latest_live_event_id(),
         }
 
     def _build_snapshot_payload() -> dict[str, Any]:
+        runs = run_store.list_runs(limit=100)
         return {
-            "runs": [r.model_dump() for r in run_store.list_runs(limit=100)],
+            "runs": [r.model_dump() for r in runs],
             "metrics": run_store.metrics_summary(),
-            "system": _build_system_status(log_events=False),
+            "system": _build_system_status(log_events=False, runs=runs),
         }
 
     @contextlib.asynccontextmanager
@@ -403,7 +537,7 @@ def create_dashboard_app(
             if github is None and gh is not None and hasattr(gh, "close"):
                 gh.close()
 
-    app = FastAPI(title="OSS Contrib Engine", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="OSS Contrib Engine", version="0.4.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Any:
@@ -436,6 +570,10 @@ def create_dashboard_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return DASHBOARD_HTML
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -491,7 +629,7 @@ def create_dashboard_app(
                     yield _format_sse("live_event", ev, event_id=int(ev["id"]))
 
                 now = time.monotonic()
-                if had_new or (now - last_snapshot) >= 2.5:
+                if had_new or (now - last_snapshot) >= 1.5:
                     last_snapshot = now
                     yield _format_sse("snapshot", _build_snapshot_payload())
                 elif (now - last_heartbeat) >= 15.0:
@@ -579,7 +717,9 @@ def create_dashboard_app(
         enriched = []
         for c in candidates:
             g = pipe.inspect_repo(c.repo.full_name)
-            eligible, reasons = g.is_eligible_for_automation()
+            eligible, reasons = g.is_eligible_for_automation(
+                allow_unknown=cfg.allow_unknown_ai_policy
+            )
             enriched.append(
                 {
                     "repo": c.repo.full_name,
@@ -621,7 +761,7 @@ def create_dashboard_app(
                 placeholder = run_store.get_run(job_id)
                 if placeholder:
                     placeholder.status = RunStatus.CLOSED
-                    placeholder.error = "No eligible candidates matched discovery filters."
+                    placeholder.error = "No eligible candidates matched discovery & policy filters."
                     run_store.save_run(placeholder)
         except (
             GitHubAPIError,
@@ -665,7 +805,7 @@ def create_dashboard_app(
                 backend=backend.name,
                 repo_full_name=req.explicit_repo or f"auto:{req.language}",
                 issue_number=req.issue_number,
-                issue_title="Background automated run in progress...",
+                issue_title="Automated pipeline running...",
             )
             run_store.save_run(placeholder)
             background_tasks.add_task(_run_background_task, req, job_id, backend)

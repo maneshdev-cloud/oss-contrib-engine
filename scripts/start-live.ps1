@@ -5,7 +5,7 @@ One-command preflight-verified live mission control & hands-off autopilot launch
 1. Runs ensure-docker.ps1 (starts dockerDesktopLinuxEngine, builds oss-contrib-sandbox:py312, runs doctor).
 2. Executes `oss-contrib preflight --strict` to verify git, Docker, sandbox image, GitHub auth, and backends BEFORE starting.
 3. Opens http://127.0.0.1:<Port> cleanly once listening (unless -NoBrowser).
-4. Starts `oss-contrib dashboard --autopilot` so live Docker/git/agent actions stream straight into both terminal & UI.
+4. Starts `oss-contrib dashboard --autopilot` (review-gate by default: automatically discovers eligible repos, solves in Docker sandbox, commits, and holds for 1-click PR approval).
 #>
 [CmdletBinding()]
 param(
@@ -85,7 +85,7 @@ try {
         } -ArgumentList $url | Out-Null
     }
 
-    Write-LauncherLog "Step 3/3: Starting Live Mission Control at $url (autopilot=$(-not $NoAutopilot), mode=$Mode)..."
+    Write-LauncherLog "Step 3/3: Starting Live Mission Control at $url (autopilot=$(-not $NoAutopilot), mode=$Mode, watch_only=$WatchOnly)..."
     & $CliExe @dashArgs
     exit $LASTEXITCODE
 }
