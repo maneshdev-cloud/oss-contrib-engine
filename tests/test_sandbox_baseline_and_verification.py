@@ -56,7 +56,7 @@ def _make_bare_repo(tmp_path: Path, files: dict[str, str]) -> tuple[Path, Path]:
 
 def test_docker_sandbox_hardened_flags_and_fail_closed_untrusted(tmp_path, monkeypatch) -> None:
     ds = DockerSandbox(image="python:3.12-slim")
-    args = ds.build_docker_args("pytest -q", cwd=tmp_path)
+    args = ds.build_docker_args("python -m pytest -q", cwd=tmp_path)
     joined = " ".join(args)
 
     for required_flag in (
@@ -68,8 +68,18 @@ def test_docker_sandbox_hardened_flags_and_fail_closed_untrusted(tmp_path, monke
         "--tmpfs /tmp:rw,noexec,nosuid,size=256m",
         "--pids-limit 128",
         "--user 65534:65534",
+        "-e HOME=/tmp",
+        "-e TMPDIR=/tmp",
     ):
         assert required_flag in joined, f"Missing hardened flag: {required_flag}"
+    assert args[-4:] == ["python", "-m", "pytest", "-q"]
+
+    from oss_contrib.verifier import _resolve_execution_command
+
+    assert (
+        _resolve_execution_command(r'"C:\Users\demo\python.exe" -m pytest -q', tmp_path, portable=True)
+        == "python -m pytest -q"
+    )
 
     monkeypatch.setattr(DockerSandbox, "is_available", staticmethod(lambda: False))
     with pytest.raises(RuntimeError, match="container|Docker"):

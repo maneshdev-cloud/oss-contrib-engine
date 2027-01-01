@@ -45,7 +45,7 @@ def _detect_stack(repo_dir: Path) -> str:
 
 def _local_pytest_command(repo_dir: Path, *, portable: bool = False) -> str:
     if portable:
-        return "pytest -q"
+        return "python -m pytest -q"
     for candidate in (
         repo_dir / ".venv" / "Scripts" / "pytest.exe",
         repo_dir / ".venv" / "bin" / "pytest",
@@ -187,11 +187,23 @@ def detect_verification_commands(
 _PYTHON_MODULE_TOOLS = ("pytest", "ruff", "mypy", "flake8", "black")
 
 
+_PORTABLE_HOST_TOOL_RE = re.compile(
+    r'^(?:["\']?[^"\']*?[\\/])?(python(?:3(?:\.\d+)?)?|pytest|ruff|mypy)(?:\.exe)?["\']?(?:\s+(.*))?$',
+    re.IGNORECASE,
+)
+
+
 def _resolve_execution_command(cmd: str, repo_dir: Path, *, portable: bool) -> str:
-    """Resolve bare Python tooling (`pytest`, `ruff`, etc.) to target .venv or active Python -m."""
-    if portable:
-        return cmd
+    """Resolve bare Python tooling or strip host absolute paths for portable container runs."""
     stripped = cmd.strip()
+    if portable:
+        match = _PORTABLE_HOST_TOOL_RE.match(stripped)
+        if match:
+            exe_name = match.group(1).lower()
+            base = "python" if exe_name.startswith("python") else exe_name
+            rest = (match.group(2) or "").strip()
+            return f"{base} {rest}".strip()
+        return cmd
     parts = stripped.split(None, 1)
     if not parts:
         return cmd

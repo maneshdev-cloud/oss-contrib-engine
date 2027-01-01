@@ -9,6 +9,7 @@ build/
 .env
 workspaces/
 artifacts/
+logs/
 .tools/
 .bench_tmp/
 backups/

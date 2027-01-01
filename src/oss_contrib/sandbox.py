@@ -75,7 +75,7 @@ def build_scrubbed_env(
     return cleaned
 
 
-def split_safe_command(command: str) -> list[str]:
+def split_safe_command(command: str, *, resolve_host_bin: bool = True) -> list[str]:
     """Parse a command string into argv tokens while rejecting shell chaining/redirection."""
     stripped = command.strip()
     if not stripped:
@@ -97,9 +97,10 @@ def split_safe_command(command: str) -> list[str]:
 
     if not argv:
         raise ValueError("Command produced no arguments.")
-    resolved = shutil.which(argv[0])
-    if resolved:
-        argv[0] = resolved
+    if resolve_host_bin:
+        resolved = shutil.which(argv[0])
+        if resolved:
+            argv[0] = resolved
     return argv
 
 
@@ -298,9 +299,30 @@ class LocalSandbox:
         )
 
 
+def _has_local_docker_image(tag: str) -> bool:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [docker_bin, "image", "inspect", tag],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
 def _image_for_stack(stack: str) -> str:
+    if stack == "python":
+        return (
+            "oss-contrib-sandbox:py312"
+            if _has_local_docker_image("oss-contrib-sandbox:py312")
+            else "python:3.12-slim"
+        )
     return {
-        "python": "python:3.12-slim",
         "node": "node:22-slim",
         "rust": "rust:1.83-slim",
         "go": "golang:1.23-alpine",
@@ -333,7 +355,7 @@ class DockerSandbox:
             return False
 
     def build_docker_args(self, command: str, *, cwd: Path) -> list[str]:
-        argv = split_safe_command(command)
+        argv = split_safe_command(command, resolve_host_bin=False)
         return [
             "docker",
             "run",
@@ -350,6 +372,16 @@ class DockerSandbox:
             "65534:65534",
             "--memory=1g",
             "--cpus=2",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
+            "-e",
+            "RUFF_CACHE_DIR=/tmp/.ruff_cache",
+            "-e",
+            "MYPY_CACHE_DIR=/tmp/.mypy_cache",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
             "-v",
             f"{cwd.resolve()}:/workspace",
             "-w",
