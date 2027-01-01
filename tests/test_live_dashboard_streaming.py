@@ -269,6 +269,9 @@ async def test_dashboard_system_status_preflight_stream_and_autopilot_controls(t
         assert "/api/stream" in home.text
         assert "/api/system/status" in home.text
         assert "EventSource" in home.text
+        assert "position: sticky" not in home.text
+        assert "Live Activity" in home.text
+        assert "Runs &amp; Diffs" in home.text
 
         # System readiness status
         st = await client.get("/api/system/status")
