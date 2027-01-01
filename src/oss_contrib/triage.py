@@ -547,6 +547,25 @@ def _extract_triage_json(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_cli_triage_response(raw: str) -> dict[str, Any] | None:
+    """Unwrap an agy (`response`) or Claude (`result`) CLI envelope into a triage verdict dict."""
+    outer = _extract_triage_json(raw)
+    if not outer:
+        return None
+    if str(outer.get("status") or "").strip().upper() in {"ERROR", "FAILED"}:
+        return None
+    inner = outer.get("response")
+    if not isinstance(inner, str):
+        inner = outer.get("result")
+    if isinstance(inner, str):
+        parsed = _extract_triage_json(inner)
+    elif "verdict" in outer:
+        parsed = outer
+    else:
+        parsed = None
+    return parsed if parsed and "verdict" in parsed else None
+
+
 def build_ai_triage_evaluator(
     *,
     preferred_backend: str = "auto",
@@ -613,12 +632,7 @@ def build_ai_triage_evaluator(
                     if tmp_path is not None:
                         tmp_path.unlink(missing_ok=True)
                 if rc == 0 and not is_quota_or_credit_error(raw):
-                    outer = _extract_triage_json(raw)
-                    parsed = (
-                        _extract_triage_json(outer["result"])
-                        if outer and isinstance(outer.get("result"), str)
-                        else outer
-                    )
+                    parsed = _parse_cli_triage_response(raw)
                     if parsed:
                         return parsed
 
@@ -646,12 +660,7 @@ def build_ai_triage_evaluator(
                     stdin_text=prompt,
                 )
                 if rc == 0 and not is_quota_or_credit_error(raw):
-                    outer = _extract_triage_json(raw)
-                    parsed = (
-                        _extract_triage_json(outer["result"])
-                        if outer and isinstance(outer.get("result"), str)
-                        else outer
-                    )
+                    parsed = _parse_cli_triage_response(raw)
                     if parsed:
                         return parsed
 

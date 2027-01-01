@@ -39,34 +39,43 @@ def test_agy_is_primary_coordinator_and_triage_evaluator(monkeypatch):
     )
     calls: list[list[str]] = []
 
-    class _FakeCompleted:
-        returncode = 0
-        stdout = json.dumps(
-            {
-                "result": json.dumps(
-                    {
-                        "verdict": "proceed",
-                        "confidence": 88,
-                        "pros": ["Clear bug repro"],
-                        "cons": [],
-                        "risks": [],
-                        "rationale": "Strong candidate",
-                    }
-                )
-            }
-        )
-        stderr = ""
+    payload_json = json.dumps(
+        {
+            "conversation_id": "0215971f-aa5c-4559-9944-105c5e144408",
+            "status": "SUCCESS",
+            "response": json.dumps(
+                {
+                    "verdict": "proceed",
+                    "confidence": 88,
+                    "pros": ["Clear bug repro"],
+                    "cons": [],
+                    "risks": [],
+                    "rationale": "Strong candidate",
+                }
+            ),
+            "duration_seconds": 42.2757066,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 2525,
+                "output_tokens": 457,
+                "thinking_tokens": 451,
+                "cache_read_tokens": 24648,
+                "total_tokens": 2982,
+            },
+        }
+    )
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_popen(cmd, **kwargs):
         calls.append(cmd)
-        return _FakeCompleted()
+        return 0, f"warning: sample pre-line\n{payload_json}"
 
-    monkeypatch.setattr("oss_contrib.triage.subprocess.run", _fake_run)
+    monkeypatch.setattr("oss_contrib.triage.run_popen_with_timeout", _fake_popen)
     evaluator = build_ai_triage_evaluator(preferred_backend="auto")
     assert evaluator is not None
     verdict = evaluator({"repo": "org/demo", "issue": 1, "title": "Fix bug"})
     assert verdict is not None
     assert verdict["verdict"] == "proceed"
+    assert verdict["confidence"] == 88
     assert calls and "agy" in calls[0][0].lower()
     assert "--mode" in calls[0] and "plan" in calls[0]
 

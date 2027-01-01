@@ -236,3 +236,70 @@ def test_aci_blocks_git_directory_writes_and_scrubs_cli_backend_env(tmp_path, mo
     assert "True" in res.summary
     assert "ghp_should_be_scrubbed" not in res.summary
     assert os.environ["GITHUB_TOKEN"] == "ghp_should_be_scrubbed"
+
+
+def test_agy_backend_parses_real_response_envelope_for_run_plan_and_stream(tmp_path, monkeypatch):
+    from oss_contrib.agent_backends import AgyCliBackend, _summarize_agy_line
+
+    real_plan_envelope = (
+        "warning: --mode plan has no effect while slash command expansion is disabled.\n"
+        + json.dumps(
+            {
+                "conversation_id": "0215971f-aa5c-4559-9944-105c5e144408",
+                "status": "SUCCESS",
+                "response": json.dumps(
+                    {
+                        "root_cause": "Null pointer on empty input string",
+                        "planned_files": ["src/parser.py", "tests/test_parser.py"],
+                        "test_approach": "Assert empty string returns empty list",
+                    }
+                ),
+                "duration_seconds": 42.2757066,
+                "num_turns": 1,
+                "usage": {
+                    "input_tokens": 2525,
+                    "output_tokens": 457,
+                    "thinking_tokens": 451,
+                    "cache_read_tokens": 24648,
+                    "total_tokens": 2982,
+                },
+            }
+        )
+    )
+    real_run_envelope = json.dumps(
+        {
+            "conversation_id": "2fa9111e-839f-4e5a-8925-949894ca8a4c",
+            "status": "SUCCESS",
+            "response": "Applied minimal fix in src/parser.py and added unit test.",
+            "duration_seconds": 33.5275281,
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 30153,
+                "output_tokens": 272,
+                "thinking_tokens": 168,
+                "cache_read_tokens": 25881,
+                "total_tokens": 30425,
+            },
+        }
+    )
+
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends.run_popen_with_timeout",
+        lambda *args, **kwargs: (0, real_plan_envelope),
+    )
+    backend = AgyCliBackend(executable="agy")
+    plan = backend.plan_issue(_sample_task(tmp_path))
+    assert plan.source == "agy_planner"
+    assert plan.root_cause == "Null pointer on empty input string"
+    assert plan.planned_files == ["src/parser.py", "tests/test_parser.py"]
+
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends.run_popen_with_timeout",
+        lambda *args, **kwargs: (0, real_run_envelope),
+    )
+    res = backend.run(_sample_task(tmp_path))
+    assert res.success is True
+    assert res.summary == "Applied minimal fix in src/parser.py and added unit test."
+
+    line_summary = _summarize_agy_line(real_run_envelope)
+    assert line_summary == "agy: Applied minimal fix in src/parser.py and added unit test."

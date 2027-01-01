@@ -356,6 +356,24 @@ class CodexCliBackend:
             last_msg_path.unlink(missing_ok=True)
 
 
+def _extract_agy_response_text(payload: dict[str, Any] | None) -> str | None:
+    """Extract the text body from an Antigravity (`agy`) JSON envelope (`response` key)."""
+    if not isinstance(payload, dict):
+        return None
+    for key in ("response", "result"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            return val
+    return None
+
+
+def _is_agy_error_envelope(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    status = str(payload.get("status") or "").strip().upper()
+    return bool(payload.get("is_error")) or status in {"ERROR", "FAILED", "CANCELLED"}
+
+
 def _summarize_agy_line(line: str) -> str | None:
     stripped = line.strip()
     if not stripped:
@@ -368,8 +386,9 @@ def _summarize_agy_line(line: str) -> str | None:
         return f"agy: {stripped[:120]}"
     if not isinstance(ev, dict):
         return None
-    if isinstance(ev.get("result"), str) and ev["result"].strip():
-        first_ln = ev["result"].strip().splitlines()[0]
+    resp_txt = _extract_agy_response_text(ev)
+    if resp_txt and resp_txt.strip():
+        first_ln = resp_txt.strip().splitlines()[0]
         return f"agy: {first_ln[:110]}"
     msg = ev.get("message")
     if isinstance(msg, dict):
@@ -438,11 +457,10 @@ class AgyCliBackend:
             )
             if rc == 0:
                 outer = _extract_json_block(raw)
-                inner_raw = (
-                    str(outer["result"])
-                    if outer and isinstance(outer.get("result"), str)
-                    else raw
-                )
+                if outer and _is_agy_error_envelope(outer):
+                    outer = None
+                resp_text = _extract_agy_response_text(outer)
+                inner_raw = resp_text if resp_text is not None else raw
                 parsed = _extract_json_block(inner_raw)
                 if parsed and parsed.get("root_cause"):
                     raw_files = parsed.get("planned_files") or []
@@ -501,8 +519,9 @@ class AgyCliBackend:
                 on_line=_handle_agy_line if on_progress is not None else None,
             )
             parsed = _extract_json_block(raw)
-            is_error = bool(parsed and parsed.get("is_error"))
-            summary = str(parsed.get("result", raw)) if parsed else raw
+            is_error = _is_agy_error_envelope(parsed)
+            resp_text = _extract_agy_response_text(parsed)
+            summary = resp_text if resp_text is not None else raw
             ok = rc == 0 and not is_error
             return AgentResult(
                 backend_name=self.name,
