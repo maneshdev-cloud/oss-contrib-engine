@@ -27,7 +27,11 @@ from oss_contrib.agent_backends import (
 )
 from oss_contrib.config import EngineSettings
 from oss_contrib.dashboard import AutopilotStartRequest, create_dashboard_app
-from oss_contrib.eval_bench import run_benchmark_suite
+from oss_contrib.eval_bench import (
+    load_replay_manifest,
+    run_plumbing_tests,
+    run_replay_benchmark,
+)
 from oss_contrib.git_ops import GitCommandError
 from oss_contrib.github_client import GitHubAPIError, GitHubClient, find_gh_executable
 from oss_contrib.models import DiscoverFilter, RepoGuidelines, RunStatus, SubmissionMode
@@ -35,6 +39,7 @@ from oss_contrib.pipeline import ContributionPipeline, reset_all_engine_state
 from oss_contrib.preflight import run_system_preflight
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
+from oss_contrib.swebench_runner import load_swebench_instances, run_swebench_subset
 from oss_contrib.triage import build_ai_triage_evaluator, format_decision_markdown
 
 app = typer.Typer(
@@ -605,42 +610,163 @@ def respond(
     console.print(f"[green]Updated PR:[/green] {run_obj.pr_url} (status={run_obj.status.value})")
 
 
-@app.command()
-def benchmark() -> None:
-    """Run the reproducible real-git + pytest pipeline benchmark suite."""
+@app.command("plumbing-tests")
+def plumbing_tests() -> None:
+    """Run mock/local git plumbing checks (verify wiring only — never report as quality)."""
     with (
-        CliProgressDisplay("Running Pipeline Benchmark Suite") as progress,
+        CliProgressDisplay("Running Plumbing Verification Checks") as progress,
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir,
     ):
-        report = run_benchmark_suite(
+        report = run_plumbing_tests(
             work_root=Path(tmp_dir),
             on_progress=progress.update,
         )
 
     table = Table(
         title=(
-            f"Pipeline Benchmark ({report.passed_scenarios}/{report.total_scenarios} passed | "
-            f"Pass Rate {report.pass_rate * 100:.0f}% | "
-            f"Policy Compliance {report.policy_compliance_rate * 100:.0f}% | "
-            f"Secret Guard {report.secret_guard_catch_rate * 100:.0f}%)"
+            f"Plumbing Tests ({report.passed_scenarios}/{report.total_scenarios} checks | "
+            f"Policy Gate {report.policy_compliance_rate * 100:.0f}% | "
+            f"Secret Guard {report.secret_guard_catch_rate * 100:.0f}% | "
+            "Not a quality metric)"
         )
     )
     table.add_column("Scenario")
     table.add_column("Result")
     table.add_column("Status (Actual / Expected)")
-    table.add_column("Quality")
     table.add_column("Duration")
     for s in report.scenarios:
         table.add_row(
             s.name,
             "PASS" if s.passed else "FAIL",
             f"{s.actual_status} / {s.expected_status}",
-            f"{s.quality_score}/100" if s.quality_score is not None else "-",
             f"{s.duration_sec:.2f}s",
         )
     console.print(table)
+    console.print(f"[dim]{report.quality_disclaimer}[/dim]")
     if report.passed_scenarios < report.total_scenarios:
         raise typer.Exit(code=1)
+
+
+@app.command("swebench")
+def swebench_command(
+    subset: Annotated[int, typer.Option("--subset", min=1, help="Number of SWE-bench instances to evaluate")] = 5,
+    backend: Annotated[str, typer.Option("--backend")] = "auto",
+    dataset: Annotated[str, typer.Option("--dataset")] = "princeton-nlp/SWE-bench_Lite",
+    split: Annotated[str, typer.Option("--split")] = "test",
+    manifest: Annotated[Path | None, typer.Option("--manifest", help="Optional local JSON/JSONL SWE-bench manifest")] = None,
+    work_root: Annotated[Path, typer.Option("--work-root")] = Path(".swebench_work"),
+    results_dir: Annotated[Path, typer.Option("--results-dir")] = Path("benchmarks/results"),
+    max_cost_usd: Annotated[float, typer.Option("--max-cost-usd")] = 3.0,
+    timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 180,
+    local_sandbox: Annotated[bool, typer.Option("--local-sandbox", help="Offline unit-test override only")] = False,
+) -> None:
+    """Run leak-free SWE-bench subset evaluation via `swebench_runner.run_swebench_subset`."""
+    settings = EngineSettings()
+    backend_obj = resolve_backend(backend, settings=settings)
+    instances = load_swebench_instances(subset=subset, dataset_name=dataset, split=split, manifest_path=manifest)
+    with CliProgressDisplay(f"Running SWE-bench Subset (n={len(instances)})") as progress:
+        report = run_swebench_subset(
+            instances,
+            backend=backend_obj,
+            work_root=work_root,
+            results_dir=results_dir,
+            max_bench_cost_usd=max_cost_usd,
+            per_instance_timeout_sec=timeout_sec,
+            sandbox_mode="local" if local_sandbox else "docker",
+            require_container=not local_sandbox,
+            on_progress=progress.update,
+        )
+
+    table = Table(
+        title=(
+            f"SWE-bench Results ({report.resolved_instances}/{report.evaluated_instances} resolved | "
+            f"Resolve Rate {report.solve_rate * 100:.1f}% | "
+            f"False Confidence {report.false_confidence_rate * 100:.1f}% | "
+            f"Median Time {report.median_time_sec:.2f}s | Median Cost ${report.median_cost_usd:.4f})"
+        )
+    )
+    table.add_column("Instance")
+    table.add_column("Resolved")
+    table.add_column("Patch")
+    table.add_column("Attempts")
+    table.add_column("Time")
+    table.add_column("Cost")
+    table.add_column("Failure Reason")
+    for r in report.results:
+        table.add_row(
+            r.instance_id,
+            "PASS" if r.resolved else "FAIL",
+            "yes" if r.patch_applied else "no",
+            str(r.attempts),
+            f"{r.duration_sec:.2f}s",
+            f"${r.cost_usd:.4f}",
+            r.failure_reason[:60] or "-",
+        )
+    console.print(table)
+    if report.results_path:
+        console.print(f"[dim]Saved JSON report: {report.results_path}[/dim]")
+
+
+@app.command("replay")
+def replay_command(
+    manifest: Annotated[Path | None, typer.Option("--manifest", help="Path to replay manifest (default benchmarks/replay_30.json)")] = None,
+    subset: Annotated[int | None, typer.Option("--subset", min=1, help="Evaluate first N replay instances")] = None,
+    backend: Annotated[str, typer.Option("--backend")] = "auto",
+    work_root: Annotated[Path, typer.Option("--work-root")] = Path(".replay_work"),
+    results_dir: Annotated[Path, typer.Option("--results-dir")] = Path("benchmarks/results"),
+    max_cost_usd: Annotated[float, typer.Option("--max-cost-usd")] = 5.0,
+    timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 240,
+    max_attempts: Annotated[int, typer.Option("--max-attempts")] = 2,
+    local_sandbox: Annotated[bool, typer.Option("--local-sandbox", help="Offline unit-test override only")] = False,
+) -> None:
+    """Replay closed merged GitHub issues up to patch stage and grade against hidden tests."""
+    settings = EngineSettings()
+    backend_obj = resolve_backend(backend, settings=settings)
+    specs = load_replay_manifest(manifest_path=manifest, subset=subset)
+    with CliProgressDisplay(f"Running Replay Benchmark (n={len(specs)})") as progress:
+        report = run_replay_benchmark(
+            specs,
+            backend=backend_obj,
+            work_root=work_root,
+            results_dir=results_dir,
+            max_bench_cost_usd=max_cost_usd,
+            per_instance_timeout_sec=timeout_sec,
+            max_attempts=max_attempts,
+            sandbox_mode="local" if local_sandbox else "docker",
+            require_container=not local_sandbox,
+            on_progress=progress.update,
+        )
+
+    table = Table(
+        title=(
+            f"Replay Summary ({report.resolved_instances}/{report.evaluated_instances} resolved | "
+            f"Resolve Rate {report.resolve_rate * 100:.1f}% | "
+            f"False Confidence {report.false_confidence_rate * 100:.1f}% | "
+            f"Median Time {report.median_time_sec:.2f}s | Median Cost ${report.median_cost_usd:.4f})"
+        )
+    )
+    table.add_column("Instance")
+    table.add_column("Lang")
+    table.add_column("Resolved")
+    table.add_column("Patch")
+    table.add_column("Attempts")
+    table.add_column("Wall Time")
+    table.add_column("Est. Cost")
+    table.add_column("Failure Reason")
+    for r in report.results:
+        table.add_row(
+            r.instance_id,
+            r.language,
+            "PASS" if r.resolved else "FAIL",
+            "yes" if r.patch_applied else "no",
+            str(r.attempts),
+            f"{r.wall_time_sec:.2f}s",
+            f"${r.estimated_cost_usd:.4f}",
+            r.failure_reason[:60] or "-",
+        )
+    console.print(table)
+    if report.results_path:
+        console.print(f"[dim]Saved JSON report: {report.results_path}[/dim]")
 
 
 @app.command("kill-switch")

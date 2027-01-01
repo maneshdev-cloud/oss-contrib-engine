@@ -323,11 +323,11 @@ def _has_local_docker_image(tag: str) -> bool:
         res = subprocess.run(
             [docker_bin, "image", "inspect", tag],
             capture_output=True,
-            timeout=5,
+            timeout=15,
             check=False,
         )
         return res.returncode == 0
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -340,9 +340,13 @@ def _image_for_stack(stack: str) -> str:
         )
     return {
         "node": "node:22-slim",
+        "javascript": "node:22-slim",
+        "js": "node:22-slim",
+        "typescript": "node:22-slim",
+        "ts": "node:22-slim",
         "rust": "rust:1.83-slim",
         "go": "golang:1.23-alpine",
-    }.get(stack, "python:3.12-slim")
+    }.get(stack.lower(), "python:3.12-slim")
 
 
 class DockerSandbox:
@@ -363,11 +367,11 @@ class DockerSandbox:
                 [docker_bin, "version", "--format", "{{.Server.Version}}"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
                 check=False,
             )
             return res.returncode == 0
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def build_docker_args(
@@ -379,6 +383,17 @@ class DockerSandbox:
     ) -> list[str]:
         argv = split_safe_command(command, resolve_host_bin=False)
         name_args = ["--name", container_name] if container_name else []
+        is_go_runtime = self.image.startswith("golang") or bool(argv and argv[0] == "go")
+        go_args = (
+            [
+                "--tmpfs",
+                "/var/tmp/gotmp:rw,exec,nosuid,nodev,mode=1777,size=128m",
+                "-e",
+                "GOTMPDIR=/var/tmp/gotmp",
+            ]
+            if is_go_runtime
+            else []
+        )
         return [
             "docker",
             "run",
@@ -390,6 +405,7 @@ class DockerSandbox:
             "--read-only",
             "--tmpfs",
             "/tmp:rw,noexec,nosuid,size=256m",
+            *go_args,
             "--pids-limit",
             "128",
             "--user",
@@ -406,6 +422,12 @@ class DockerSandbox:
             "MYPY_CACHE_DIR=/tmp/.mypy_cache",
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "GOCACHE=/tmp/.gocache",
+            "-e",
+            "GOPATH=/tmp/go",
+            "-e",
+            "npm_config_cache=/tmp/.npm",
             "-v",
             f"{cwd.resolve()}:/workspace",
             "-w",

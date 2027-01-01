@@ -1,5 +1,18 @@
 # Changelog
 
+## 2027-01-01 — Phase 0.1 (harness & fast/slow test split): `swebench` CLI, `replay` harness, `plumbing-tests` rename, `benchmarks/validated/`, and pytest markers
+- **What changed:**
+  - Wired `load_swebench_instances` and `run_swebench_subset` into `oss-contrib swebench --subset N --backend auto` (`src/oss_contrib/swebench_runner.py`, `src/oss_contrib/cli.py`), adding multi-language (`python`, `javascript`, `go`) Docker grading and headline metrics (`resolve_rate`, `false_confidence_rate`, `median_time_sec`, `median_cost_usd`).
+  - Renamed `benchmark` / `run_benchmark_suite` to `oss-contrib plumbing-tests` / `run_plumbing_tests` (`src/oss_contrib/eval_bench.py`, `src/oss_contrib/cli.py`, `tests/test_eval_bench.py`, `tests/test_progress_and_streaming.py`), removing quality/pass-rate framing.
+  - Added `ReplayInstanceSpec`, `ReplayInstanceResult`, `ReplaySuiteReport`, `load_replay_manifest`, and `run_replay_benchmark` (`oss-contrib replay`), saving JSON reports to `benchmarks/results/<date>.json`.
+  - Updated `src/oss_contrib/sandbox.py` for JavaScript/Go stack images, read-only Go `GOTMPDIR`/`GOCACHE` tmpfs handling, and resilient `docker image inspect` / `docker version` timeouts (`15s`, catching `subprocess.SubprocessError`).
+  - Saved 8 Docker-validated replay instances (`base -> FAIL`, `gold -> PASS`, policy eligible) to `benchmarks/validated/verified_instances.json` and per-instance cache files.
+  - Split pytest into `fast` (`-m fast` default in `pyproject.toml`, auto-assigned in `tests/conftest.py`) and `slow` (Docker/integration tests).
+- **Why:**
+  - Establish leak-free real-issue measurement (`swebench` and `replay`), separate plumbing checks from quality metrics, cache validated replay tasks, and keep default test feedback under 60s.
+- **How tested:**
+  - Verified TDD RED -> GREEN on `tests/test_eval_bench.py` (`3/3`), `tests/test_progress_and_streaming.py`, and `tests/test_swebench_anti_leakage.py` (`ruff check src tests` clean); verified `pytest` (`-m fast` default) passes in `<60s` (`73 passed, 84 deselected in 42.30s`), and ran a 1-instance `oss-contrib replay` end-to-end check on `pallets__flask-4992`.
+
 ## 2027-01-01 — Item E / Phase 1.1: Five-state AI policy classifier, verbatim quote grounding, cache, and removal of override flags
 - **What changed:**
   - Replaced tri-state `AIPolicyStatus` in `src/oss_contrib/models.py` with five explicit states: `EXPLICIT_BAN`, `DISCLOSURE_REQUIRED`, `EXPLICITLY_ALLOWED`, `SILENT`, and `AMBIGUOUS`; removed `override_ai_ban` and `allow_unknown` from `RepoGuidelines.is_eligible_for_automation()`, while adding `ai_policy_source_file`, `ai_policy_confidence`, and `needs_human_review` property.

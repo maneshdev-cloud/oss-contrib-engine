@@ -6,15 +6,19 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
+import statistics
 import subprocess
 import tarfile
 import tempfile
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field
 
 from oss_contrib.agent_backends import AgentTask, CodingAgentBackend
@@ -70,16 +74,22 @@ class SWEBenchInstanceSpec(BaseModel):
 
 
 class SWEBenchInstanceResult(BaseModel):
-    """Outcome, spend, and failure classification for one SWE-bench instance."""
+    """Outcome, spend, latency, and failure classification for one SWE-bench instance."""
 
     instance_id: str
     repo: str
     resolved: bool = False
+    patch_applied: bool = False
+    engine_ready: bool = False
+    false_confidence: bool = False
+    attempts: int = 1
     abandoned_cleanly: bool = False
     grading_mode: str = "local_pytest"
     failure_reason: str = ""
+    stage_durations_sec: dict[str, float] = Field(default_factory=dict)
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
     cost_usd: float = 0.0
     duration_sec: float = 0.0
     patch_chars: int = 0
@@ -87,19 +97,106 @@ class SWEBenchInstanceResult(BaseModel):
 
 
 class SWEBenchSubsetReport(BaseModel):
-    """Aggregated solve rate, token/USD spend, and failure breakdown."""
+    """Aggregated solve rate, false confidence, median latency/cost, and failure breakdown."""
 
     total_instances: int
     evaluated_instances: int
     resolved_instances: int
+    patch_applied_count: int = 0
+    engine_ready_count: int = 0
+    false_confidence_count: int = 0
     abandoned_instances: int
     solve_rate: float
+    false_confidence_rate: float = 0.0
+    median_time_sec: float = 0.0
+    median_cost_usd: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    total_cache_read_tokens: int = 0
     total_cost_usd: float = 0.0
     failure_reasons: dict[str, int] = Field(default_factory=dict)
     predictions_path: str = ""
+    results_path: str = ""
     results: list[SWEBenchInstanceResult] = Field(default_factory=list)
+
+
+def load_swebench_instances(
+    subset: int = 5,
+    *,
+    dataset_name: str = "princeton-nlp/SWE-bench_Lite",
+    split: str = "test",
+    manifest_path: Path | None = None,
+    instance_ids: list[str] | None = None,
+) -> list[SWEBenchInstanceSpec]:
+    """Load SWE-bench specs from a local JSON/JSONL manifest, HF datasets, or HF datasets-server API."""
+    limit = max(1, int(subset))
+    wanted = {iid.strip() for iid in (instance_ids or []) if iid.strip()}
+    specs: list[SWEBenchInstanceSpec] = []
+
+    def _row_to_spec(row: dict[str, Any]) -> SWEBenchInstanceSpec:
+        if "FAIL_TO_PASS" in row or "patch" in row:
+            return SWEBenchInstanceSpec.from_hf_row(row)
+        return SWEBenchInstanceSpec.model_validate(row)
+
+    if manifest_path is not None:
+        raw_text = Path(manifest_path).read_text(encoding="utf-8").strip()
+        if raw_text.startswith("["):
+            rows = json.loads(raw_text)
+        else:
+            rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+        for row in rows:
+            spec = _row_to_spec(row)
+            if wanted and spec.instance_id not in wanted:
+                continue
+            specs.append(spec)
+            if not wanted and len(specs) >= limit:
+                break
+        return specs[:limit] if wanted else specs
+
+    try:
+        from datasets import load_dataset  # type: ignore[import-not-found]
+
+        ds = load_dataset(dataset_name, split=split, streaming=True)
+        for row in ds:
+            spec = _row_to_spec(dict(row))
+            if wanted and spec.instance_id not in wanted:
+                continue
+            specs.append(spec)
+            if len(specs) >= limit:
+                return specs
+        return specs
+    except ImportError:
+        pass
+
+    offset = 0
+    while len(specs) < limit:
+        batch_len = 100 if wanted else min(100, limit - len(specs))
+        resp = httpx.get(
+            "https://datasets-server.huggingface.co/rows",
+            params={
+                "dataset": dataset_name,
+                "config": "default",
+                "split": split,
+                "offset": offset,
+                "length": batch_len,
+            },
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("rows") or []
+        if not rows:
+            break
+        for item in rows:
+            spec = _row_to_spec(item.get("row") or {})
+            if wanted and spec.instance_id not in wanted:
+                continue
+            specs.append(spec)
+            if len(specs) >= limit:
+                break
+        offset += len(rows)
+        if len(rows) < batch_len:
+            break
+    return specs
 
 
 def _safe_git(
@@ -278,6 +375,8 @@ def _grade_instance_locally(
     timeout_sec: int,
     allow_uv_eval_venv: bool = False,
     instance_id: str = "",
+    language: str = "python",
+    test_command: str | None = None,
     sandbox_mode: str = "docker",
     require_container: bool = True,
     docker_image: str | None = None,
@@ -287,6 +386,7 @@ def _grade_instance_locally(
     if grade_dir.exists():
         shutil.rmtree(grade_dir, onexc=_handle_remove_readonly)
     shutil.copytree(work_dir, grade_dir)
+    norm_lang = (language or "python").strip().lower()
     try:
         if test_patch.strip():
             patch_input = test_patch if test_patch.endswith("\n") else test_patch + "\n"
@@ -315,7 +415,7 @@ def _grade_instance_locally(
             )
             if apply_res.returncode != 0:
                 err_txt = apply_res.stderr.decode("utf-8", errors="replace").strip()
-                return False, "docker_pytest", f"test_patch_apply_failed: {err_txt[:160]}"
+                return False, f"{sandbox_mode}_{norm_lang}", f"test_patch_apply_failed: {err_txt[:160]}"
 
         chosen_image, is_swebench_img = _resolve_swebench_docker_image(
             instance_id=instance_id,
@@ -323,33 +423,63 @@ def _grade_instance_locally(
         )
         sandbox = select_sandbox(
             sandbox_mode,
-            stack="python",
+            stack=norm_lang,
             image=chosen_image,
             require_container=require_container,
         )
-        extra_opts = ["-o", "pythonpath=src"] if (grade_dir / "src").is_dir() else []
         f2p_targets = [t for t in fail_to_pass if t][:30]
         p2p_targets = [t for t in pass_to_pass if t][:25]
-        initial_targets = f2p_targets or p2p_targets
 
-        if sandbox.kind == "docker-isolated":
-            active_mode = "docker_swebench" if is_swebench_img else "docker_pytest"
-            py_bin = (
-                "/opt/miniconda3/envs/testbed/bin/python"
-                if is_swebench_img
-                else "python"
+        def _exec_lang_tests(targets: list[str]) -> tuple[Any, str]:
+            if test_command and test_command.strip():
+                base_argv = shlex.split(test_command.strip())
+                argv = [*base_argv, *targets] if targets else base_argv
+                mode_tag = "docker_custom" if sandbox.kind == "docker-isolated" else "local_custom"
+                return sandbox.run(argv, cwd=grade_dir, timeout_sec=min(timeout_sec, 120)), mode_tag
+
+            if norm_lang == "go":
+                go_bin = "go"
+                mode_tag = "docker_go" if sandbox.kind == "docker-isolated" else "local_go"
+                if targets:
+                    if all(t.endswith("_test.go") or "/" in t or t.startswith("./") for t in targets):
+                        argv = [go_bin, "test", *targets]
+                    else:
+                        run_pat = "^(" + "|".join(targets) + ")$"
+                        argv = [go_bin, "test", "-run", run_pat, "./..."]
+                else:
+                    argv = [go_bin, "test", "./..."]
+                return sandbox.run(argv, cwd=grade_dir, timeout_sec=min(timeout_sec, 120)), mode_tag
+
+            if norm_lang in ("javascript", "js", "node", "typescript", "ts"):
+                node_bin = "node"
+                mode_tag = "docker_node" if sandbox.kind == "docker-isolated" else "local_node"
+                argv = [node_bin, "--test", *(targets or ["test.js"])]
+                return sandbox.run(argv, cwd=grade_dir, timeout_sec=min(timeout_sec, 120)), mode_tag
+
+            extra_opts = ["-o", "pythonpath=src"] if (grade_dir / "src").is_dir() else []
+            if sandbox.kind == "docker-isolated":
+                mode_tag = "docker_swebench" if is_swebench_img else "docker_pytest"
+                py_bin = (
+                    "/opt/miniconda3/envs/testbed/bin/python"
+                    if is_swebench_img
+                    else "python"
+                )
+            else:
+                mode_tag = "local_pytest"
+                py_bin = str(Path(os.sys.executable))
+            res_run = sandbox.run(
+                [py_bin, "-m", "pytest", "-q", *extra_opts, *targets],
+                cwd=grade_dir,
+                timeout_sec=min(timeout_sec, 120),
             )
-        else:
-            active_mode = "local_pytest"
-            py_bin = str(Path(os.sys.executable))
+            return res_run, mode_tag
 
-        res = sandbox.run(
-            [py_bin, "-m", "pytest", "-q", *extra_opts, *initial_targets],
-            cwd=grade_dir,
-            timeout_sec=min(timeout_sec, 120),
-        )
+        initial_targets = f2p_targets or p2p_targets
+        res, active_mode = _exec_lang_tests(initial_targets)
         if (
-            res.exit_code != 0
+            norm_lang == "python"
+            and not test_command
+            and res.exit_code != 0
             and sandbox.kind != "docker-isolated"
             and allow_uv_eval_venv
             and shutil.which("uv")
@@ -367,21 +497,15 @@ def _grade_instance_locally(
                     )
                     venv_py = venv_dir / "Scripts" / "python.exe"
                     if ir.exit_code == 0 and venv_py.is_file():
-                        py_bin = str(venv_py)
                         active_mode = "isolated_uv_venv"
                         res = sandbox.run(
-                            [py_bin, "-m", "pytest", "-q", *initial_targets],
+                            [str(venv_py), "-m", "pytest", "-q", *initial_targets],
                             cwd=grade_dir,
                             timeout_sec=min(timeout_sec, 120),
                         )
 
         if res.exit_code == 0 and f2p_targets and p2p_targets:
-            p2p_extra = extra_opts if active_mode != "isolated_uv_venv" else []
-            res_p2p = sandbox.run(
-                [py_bin, "-m", "pytest", "-q", *p2p_extra, *p2p_targets],
-                cwd=grade_dir,
-                timeout_sec=min(timeout_sec, 120),
-            )
+            res_p2p, _ = _exec_lang_tests(p2p_targets)
             if res_p2p.exit_code != 0:
                 return False, active_mode, f"pass_to_pass_regressed_exit_{res_p2p.exit_code}: {res_p2p.output_tail.strip()[-180:]}"
         if res.exit_code == 0:
@@ -404,9 +528,12 @@ def run_swebench_subset(
     *,
     backend: CodingAgentBackend,
     work_root: Path,
+    results_dir: Path | None = None,
     max_bench_cost_usd: float = 1.0,
     per_instance_timeout_sec: int = 180,
     allow_uv_eval_venv: bool = False,
+    sandbox_mode: str = "docker",
+    require_container: bool = True,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> SWEBenchSubsetReport:
     """Execute a spend-capped anti-leakage SWE-bench evaluation and report solve rate, cost, and failures."""
@@ -421,9 +548,13 @@ def run_swebench_subset(
     total_cost = 0.0
     total_in = 0
     total_out = 0
+    total_cached = 0
     evaluated = 0
     resolved = 0
     abandoned = 0
+    patch_applied_cnt = 0
+    engine_ready_cnt = 0
+    false_conf_cnt = 0
 
     def _add_failure(reason: str) -> None:
         failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
@@ -496,12 +627,16 @@ def run_swebench_subset(
             prompt=prompt,
             repo_map_text=repo_map.map_text,
         )
+        t_solve0 = time.monotonic()
         agent_res = backend.run(task, timeout_sec=per_instance_timeout_sec)
+        solve_sec = round(time.monotonic() - t_solve0, 3)
         in_tok = int(getattr(agent_res, "input_tokens", 0) or 0)
         out_tok = int(getattr(agent_res, "output_tokens", 0) or 0)
+        cached_tok = int(getattr(agent_res, "cache_read_tokens", 0) or 0)
         cost = float(getattr(agent_res, "cost_usd", 0.0) or 0.0)
         total_in += in_tok
         total_out += out_tok
+        total_cached += cached_tok
         total_cost = round(total_cost + cost, 6)
 
         stats = GitWorkspace(inst_ws).diff_stats()
@@ -579,6 +714,12 @@ def run_swebench_subset(
             )
             continue
 
+        patch_applied_cnt += 1
+        engine_ready = bool(agent_res.success and patch_text.strip())
+        if engine_ready:
+            engine_ready_cnt += 1
+
+        t_grade0 = time.monotonic()
         ok, grading_mode, fail_reason = _grade_instance_locally(
             inst_ws,
             test_patch=spec.test_patch,
@@ -587,7 +728,13 @@ def run_swebench_subset(
             timeout_sec=per_instance_timeout_sec,
             allow_uv_eval_venv=allow_uv_eval_venv,
             instance_id=spec.instance_id,
+            sandbox_mode=sandbox_mode,
+            require_container=require_container,
         )
+        grade_sec = round(time.monotonic() - t_grade0, 3)
+        is_false_conf = bool(engine_ready and not ok)
+        if is_false_conf:
+            false_conf_cnt += 1
         if ok:
             resolved += 1
         else:
@@ -599,10 +746,16 @@ def run_swebench_subset(
                 instance_id=spec.instance_id,
                 repo=spec.repo,
                 resolved=ok,
+                patch_applied=True,
+                engine_ready=engine_ready,
+                false_confidence=is_false_conf,
+                attempts=1,
                 grading_mode=grading_mode,
                 failure_reason=fail_reason,
+                stage_durations_sec={"solve": solve_sec, "grade": grade_sec},
                 input_tokens=in_tok,
                 output_tokens=out_tok,
+                cache_read_tokens=cached_tok,
                 cost_usd=cost,
                 duration_sec=round(time.monotonic() - t0, 2),
                 patch_chars=len(patch_text),
@@ -614,18 +767,42 @@ def run_swebench_subset(
         encoding="utf-8",
     )
     solve_rate = round(resolved / max(1, evaluated), 4)
+    false_conf_rate = round(false_conf_cnt / max(1, engine_ready_cnt), 4) if engine_ready_cnt else 0.0
+    durations = [r.duration_sec for r in results if r.duration_sec > 0]
+    costs = [r.cost_usd for r in results]
+    med_time = round(float(statistics.median(durations)), 3) if durations else 0.0
+    med_cost = round(float(statistics.median(costs)), 6) if costs else 0.0
+
+    saved_results_path = str(work_root / "swebench_report.json")
+    if results_dir is not None:
+        rdir = Path(results_dir).resolve()
+        rdir.mkdir(parents=True, exist_ok=True)
+        date_file = rdir / f"{datetime.now(UTC).strftime('%Y-%m-%d')}-swebench.json"
+        saved_results_path = str(date_file)
+
     report = SWEBenchSubsetReport(
         total_instances=len(instances),
         evaluated_instances=evaluated,
         resolved_instances=resolved,
+        patch_applied_count=patch_applied_cnt,
+        engine_ready_count=engine_ready_cnt,
+        false_confidence_count=false_conf_cnt,
         abandoned_instances=abandoned,
         solve_rate=solve_rate,
+        false_confidence_rate=false_conf_rate,
+        median_time_sec=med_time,
+        median_cost_usd=med_cost,
         total_input_tokens=total_in,
         total_output_tokens=total_out,
+        total_cache_read_tokens=total_cached,
         total_cost_usd=total_cost,
         failure_reasons=failure_reasons,
         predictions_path=str(preds_path),
+        results_path=saved_results_path,
         results=results,
     )
-    (work_root / "swebench_report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    report_json = report.model_dump_json(indent=2)
+    (work_root / "swebench_report.json").write_text(report_json, encoding="utf-8")
+    if results_dir is not None:
+        Path(saved_results_path).write_text(report_json, encoding="utf-8")
     return report

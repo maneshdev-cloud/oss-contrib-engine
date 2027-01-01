@@ -1,0 +1,20 @@
+{
+  "instance_id": "lepture__mistune-494",
+  "repo": "lepture/mistune",
+  "repo_clone_url": "https://github.com/lepture/mistune.git",
+  "language": "python",
+  "base_commit": "26e544f9d3a28735ce6c3a58732b35829a470990",
+  "issue_number": 494,
+  "issue_title": "list: require a digit on an ordered list marker",
+  "problem_statement": "list: require a digit on an ordered list marker\n\n## Summary\n`mistune.html(\"1. a\\n. b\\n\")` returned two list items. An ordered marker is 1 to 9 digits, so `. b` is not a marker. `) b` after `1) a` was a second item too. Both stay in the first item. `2. b` is still a second item, and a 9-digit marker still is too.\n\n## Test plan\n- [x] `pytest tests/test_misc.py::TestMiscCases::test_ordered_marker_needs_a_digit` (passed)\n- [x] `pytest tests/test_commonmark.py` (652 passed)\n",
+  "gold_patch": "diff --git a/src/mistune/list_parser.py b/src/mistune/list_parser.py\nindex 6d07703e..c0194223 100644\n--- a/src/mistune/list_parser.py\n+++ b/src/mistune/list_parser.py\n@@ -281,9 +281,9 @@ def _match_list_item_break(\n \n def _get_list_bullet(c: str) -> str:\n     if c == \".\":\n-        bullet = r\"\\d{0,9}\\.\"\n+        bullet = r\"\\d{1,9}\\.\"\n     elif c == \")\":\n-        bullet = r\"\\d{0,9}\\)\"\n+        bullet = r\"\\d{1,9}\\)\"\n     elif c == \"*\":\n         bullet = r\"\\*\"\n     elif c == \"+\":\n",
+  "test_patch": "diff --git a/tests/test_misc.py b/tests/test_misc.py\nindex 918d5793..d4b72c29 100644\n--- a/tests/test_misc.py\n+++ b/tests/test_misc.py\n@@ -42,6 +42,24 @@ def test_hard_wrap(self):\n         result = md(\"foo\\nbar\")\n         self.assertEqual(result.strip(), expected)\n \n+    def test_ordered_marker_needs_a_digit(self):\n+        self.assertEqual(\n+            mistune.html(\"1. a\\n. b\\n\"),\n+            \"<ol>\\n<li>a\\n. b</li>\\n</ol>\\n\",\n+        )\n+        self.assertEqual(\n+            mistune.html(\"1) a\\n) b\\n\"),\n+            \"<ol>\\n<li>a\\n) b</li>\\n</ol>\\n\",\n+        )\n+        self.assertEqual(\n+            mistune.html(\"1. a\\n2. b\\n\"),\n+            \"<ol>\\n<li>a</li>\\n<li>b</li>\\n</ol>\\n\",\n+        )\n+        self.assertEqual(\n+            mistune.html(\"1. a\\n123456789. b\\n\"),\n+            \"<ol>\\n<li>a</li>\\n<li>b</li>\\n</ol>\\n\",\n+        )\n+\n     def test_speedup_plugin_is_compat_noop(self):\n         base = mistune.create_markdown(escape=False)\n         compat = mistune.create_markdown(escape=False, plugins=[\"speedup\"])\n",
+  "fail_to_pass": [
+    "tests/test_misc.py"
+  ],
+  "pass_to_pass": [],
+  "test_command": null,
+  "docker_image": null,
+  "source_pr_url": "https://github.com/lepture/mistune/pull/494",
+  "merged_at": "2026-10-19T09:43:47Z"
+}

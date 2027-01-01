@@ -1,0 +1,20 @@
+{
+  "instance_id": "keleshev__schema-253",
+  "repo": "keleshev/schema",
+  "repo_clone_url": "https://github.com/keleshev/schema.git",
+  "language": "python",
+  "base_commit": "340d3f0596b985db9e7c81a1233f784648d7c101",
+  "issue_number": 253,
+  "issue_title": "Bug: TypeError: not enough arguments for format string",
+  "problem_statement": "Bug: TypeError: not enough arguments for format string\n\nI am finding a bug when validating the schema `{(): [(str,)]}`. \r\n\r\nHere's the repro:\r\n\r\n```python\r\nfrom schema import Schema\r\n\r\nschema = Schema({\r\n    (): [(str,)]\r\n})\r\ndata = {(): ['foo', ('bar',)]}\r\nschema.is_valid(data)\r\n```\r\n\r\nwhich produces the following error:\r\n\r\n```\r\nTraceback (most recent call last):\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 396, in validate\r\n    nvalue = Schema(svalue, error=e, ignore_extra_keys=i).validate(value)\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 357, in validate\r\n    return type(data)(o.validate(d) for d in data)\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 357, in <genexpr>\r\n    return type(data)(o.validate(d) for d in data)\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 167, in validate\r\n    [self._error.format(data) if self._error else None] + errors,\r\nschema.SchemaError: Or((<class 'str'>,)) did not validate 'foo'\r\n'foo' should be instance of 'tuple'\r\n\r\nDuring handling of the above exception, another exception occurred:\r\n\r\nTraceback (most recent call last):\r\n  File \"main.py\", line 7, in <module>\r\n    schema.is_valid(data)\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 329, in is_valid\r\n    self.validate(data)\r\n  File \"/Users/.../python3.7/site-packages/schema.py\", line 398, in validate\r\n    k = \"Key '%s' error:\" % nkey\r\nTypeError: not enough arguments for format string\r\n```\r\n\r\nSeems like some sort of string substitution error, so should probably be pretty easy to fix.",
+  "gold_patch": "diff --git a/schema/__init__.py b/schema/__init__.py\nindex 3a918d0..287d958 100644\n--- a/schema/__init__.py\n+++ b/schema/__init__.py\n@@ -494,7 +494,7 @@ def validate(self, data: Any, **kwargs: Dict[str, Any]) -> Any:\n                                         svalue, error=e, ignore_extra_keys=i\n                                     ).validate(value, **kwargs)\n                                 except SchemaError as x:\n-                                    k = \"Key '%s' error:\" % nkey\n+                                    k = \"Key '%s' error:\" % (nkey,)\n                                     message = self._prepend_schema_name(k)\n                                     raise SchemaError(\n                                         [message] + x.autos,\n",
+  "test_patch": "diff --git a/test_schema.py b/test_schema.py\nindex 8936e53..e45d51f 100644\n--- a/test_schema.py\n+++ b/test_schema.py\n@@ -2059,3 +2059,13 @@ def test_callable_error():\n     except SchemaError as ex:\n         e = ex\n     assert e.errors == [\"This is the error message\"]\n+\n+\n+def test_tuple_key_error_message_does_not_crash():\n+    # Regression test for #253: a tuple dict key (including the empty tuple) must not raise\n+    # \"TypeError: not enough arguments for format string\" when building the key error message.\n+    assert Schema({(): [(str,)]}).is_valid({(): [\"foo\", (\"bar\",)]}) is False\n+\n+    with raises(SchemaError) as exc_info:\n+        Schema({(\"a\", \"b\"): int}).validate({(\"a\", \"b\"): \"not-an-int\"})\n+    assert \"Key '('a', 'b')' error:\" in exc_info.value.code\n",
+  "fail_to_pass": [
+    "test_schema.py"
+  ],
+  "pass_to_pass": [],
+  "test_command": null,
+  "docker_image": null,
+  "source_pr_url": "https://github.com/keleshev/schema/pull/347",
+  "merged_at": "2026-06-13T10:19:05Z"
+}

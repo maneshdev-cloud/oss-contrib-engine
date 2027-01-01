@@ -160,7 +160,7 @@ def test_cli_progress_display_and_benchmark_emit_live_updates():
     assert "[verify] Running pytest..." in rendered
 
     runner = CliRunner()
-    bench = runner.invoke(app, ["benchmark"])
+    bench = runner.invoke(app, ["plumbing-tests"])
     assert bench.exit_code == 0
-    assert "[benchmark]" in bench.stdout
-    assert "Pass Rate 100%" in bench.stdout
+    assert "[plumbing]" in bench.stdout
+    assert "not a quality metric" in " ".join(bench.stdout.lower().split())

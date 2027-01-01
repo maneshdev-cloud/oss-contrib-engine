@@ -1,0 +1,20 @@
+{
+  "instance_id": "lepture__mistune-484",
+  "repo": "lepture/mistune",
+  "repo_clone_url": "https://github.com/lepture/mistune.git",
+  "language": "python",
+  "base_commit": "5569f20ae7f16690377ff6d1d5c1a667643f850a",
+  "issue_number": 484,
+  "issue_title": "Preserve meaningful edge spaces when rendering code spans",
+  "problem_statement": "Preserve meaningful edge spaces when rendering code spans\n\nReformatting `` `  x  ` `` currently emits `` ` x ` ``, so parsing the result removes meaningful spaces from the code text. Add delimiter padding when nonblank code starts and ends with a space, while keeping all-space spans unchanged.\n\nFound during round-trip testing. Three regression inputs fail against the original renderer. Full suite: **1,159 passed, 13 subtests passed** on Python 3.12/macOS; Ruff lint/format and strict Mypy pass.\n\nImplemented and tested using Codex under the submitting account's authorization.\n",
+  "gold_patch": "diff --git a/src/mistune/renderers/markdown.py b/src/mistune/renderers/markdown.py\nindex 34b8a509..951e8afc 100644\n--- a/src/mistune/renderers/markdown.py\n+++ b/src/mistune/renderers/markdown.py\n@@ -107,9 +107,14 @@ def codespan(self, token: Dict[str, Any], state: BlockState) -> str:\n         # inside the content, otherwise the content would close the span early.\n         longest = max((len(run) for run in _backtick_run_re.findall(code)), default=0)\n         fence = \"`\" * (longest + 1)\n-        # A space on each side keeps the delimiter from merging with a leading or\n-        # trailing backtick; the parser strips this padding back off.\n-        if code.startswith(\"`\") or code.endswith(\"`\"):\n+        # Padding separates edge backticks from the delimiter and protects\n+        # meaningful spaces at both ends from the parser's space normalization.\n+        # All-space content is exempt from that normalization.\n+        if (\n+            code.startswith(\"`\")\n+            or code.endswith(\"`\")\n+            or (code.startswith(\" \") and code.endswith(\" \") and code.strip(\" \"))\n+        ):\n             return fence + \" \" + code + \" \" + fence\n         return fence + code + fence\n \n",
+  "test_patch": "diff --git a/tests/test_renderers.py b/tests/test_renderers.py\nindex d2abc48c..bbf7ce55 100644\n--- a/tests/test_renderers.py\n+++ b/tests/test_renderers.py\n@@ -124,6 +124,19 @@ def test_codespan_containing_backticks(self):\n         ):\n             self.assert_round_trip(text)\n \n+    def test_codespan_edge_spaces(self):\n+        for text in (\n+            \"`  x  `\",\n+            \"`   x   `\",\n+            \"`  x `\",\n+            \"` x  `\",\n+            \"` `\",\n+            \"`   `\",\n+            \"``  a ` b  ``\",\n+        ):\n+            with self.subTest(text=text):\n+                self.assert_round_trip(text)\n+\n     def test_image_alt_matching_url_stays_an_image(self):\n         for text in (\n             \"![https://example.com](https://example.com)\",\n",
+  "fail_to_pass": [
+    "tests/test_renderers.py"
+  ],
+  "pass_to_pass": [],
+  "test_command": null,
+  "docker_image": null,
+  "source_pr_url": "https://github.com/lepture/mistune/pull/484",
+  "merged_at": "2026-10-19T09:45:22Z"
+}
