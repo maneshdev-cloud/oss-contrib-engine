@@ -53,8 +53,12 @@ try {
     }
 
     if ($Dashboard) {
-        Write-Log "Starting local FastAPI dashboard on 127.0.0.1:8765..."
-        & $CliExe dashboard --host 127.0.0.1 --port 8765
+        Write-Log "Starting preflight-verified Live Mission Control on 127.0.0.1:8765..."
+        $dashArgs = @("dashboard", "--host", "127.0.0.1", "--port", "8765", "--autopilot", "--mode", $Mode, "--interval-sec", "$IntervalSec")
+        if ($WatchOnly) { $dashArgs += "--watch-only" }
+        if ($Repo) { $dashArgs += @("--repo", $Repo) }
+        if ($Issue -gt 0) { $dashArgs += @("--issue", "$Issue") }
+        & $CliExe @dashArgs
         exit $LASTEXITCODE
     }
 

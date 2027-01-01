@@ -108,6 +108,23 @@ class RunStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_run ON audit_events (run_id, id)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    run_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'engine',
+                    stage TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT 'info',
+                    repo_full_name TEXT NOT NULL DEFAULT '',
+                    message TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_events_run ON live_events (run_id, id)"
+            )
 
     def set_global_kill(self, enabled: bool, reason: str = "") -> None:
         """Enable or clear the global emergency kill switch."""
@@ -538,3 +555,99 @@ class RunStore:
                 (cutoff, *terminal),
             )
             return cur.rowcount
+
+    def append_live_event(
+        self,
+        *,
+        run_id: str = "",
+        source: str = "engine",
+        stage: str = "",
+        level: str = "info",
+        repo_full_name: str = "",
+        message: str,
+    ) -> int:
+        """Append a secret-redacted real-time telemetry event and return its sequential ID."""
+        cleaned = redact_secrets(message)[:2000]
+        with self._session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO live_events (ts, run_id, source, stage, level, repo_full_name, message)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    utc_now_iso(),
+                    run_id,
+                    source,
+                    stage,
+                    level,
+                    repo_full_name,
+                    cleaned,
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+            if row_id > 5000 and row_id % 500 == 0:
+                conn.execute(
+                    "DELETE FROM live_events WHERE id <= ?",
+                    (row_id - 4000,),
+                )
+            return row_id
+
+    def list_live_events(
+        self,
+        *,
+        after_id: int = 0,
+        run_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Fetch real-time telemetry events chronologically after after_id."""
+        safe_limit = min(max(1, limit), 1000)
+        with self._session() as conn:
+            if after_id > 0:
+                if run_id:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM live_events
+                        WHERE id > ? AND run_id = ?
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (after_id, run_id, safe_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM live_events
+                        WHERE id > ?
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (after_id, safe_limit),
+                    ).fetchall()
+                return [dict(r) for r in rows]
+
+            if run_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM live_events
+                        WHERE run_id = ?
+                        ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
+                    (run_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM live_events
+                        ORDER BY id DESC LIMIT ?
+                    ) ORDER BY id ASC
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def latest_live_event_id(self) -> int:
+        """Return the latest sequential live_events cursor ID."""
+        with self._session() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM live_events").fetchone()
+        return int(row["max_id"]) if row else 0

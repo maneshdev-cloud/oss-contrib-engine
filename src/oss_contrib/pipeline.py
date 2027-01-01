@@ -29,6 +29,7 @@ from oss_contrib.git_ops import (
     slugify_branch,
 )
 from oss_contrib.github_client import GitHubAPIError
+from oss_contrib.live_log import bind_live_sink, emit_live
 from oss_contrib.models import (
     AIPolicyStatus,
     ContributionRun,
@@ -235,8 +236,49 @@ class ContributionPipeline:
         self.on_progress = on_progress
 
     def _emit(self, stage: str, message: str) -> None:
+        cleaned = redact_secrets(message)
+        lower = cleaned.lower()
+        if stage in ("verify_cmd",):
+            source = "docker" if "[docker" in lower else "sandbox"
+            level = "cmd"
+            norm_stage = "verify"
+        elif stage == "verify_stream":
+            source = "docker" if "[docker]" in lower else "sandbox"
+            level = "output"
+            norm_stage = "verify"
+        elif stage == "solve_stream":
+            source = "agent"
+            level = "output"
+            norm_stage = "solve"
+        elif stage in ("fork", "clone", "commit", "push"):
+            source = "git" if stage in ("clone", "commit", "push") else "github"
+            level = "info"
+            norm_stage = stage
+        elif stage in ("pr", "watch"):
+            source = "github"
+            level = "ok"
+            norm_stage = stage
+        else:
+            source = "pipeline"
+            norm_stage = stage
+            if any(tok in lower for tok in ("error", "failed", "blocked", "halted", "voided", "refusing")):
+                level = "error"
+            elif any(tok in lower for tok in ("warning", "skipped", "paused")):
+                level = "warn"
+            elif any(tok in lower for tok in ("passed", "cleared", "complete", "staged", "opened pr")):
+                level = "ok"
+            else:
+                level = "info"
+
+        emit_live(
+            source,
+            norm_stage,
+            cleaned,
+            level=level,
+            fallback_store=self.store,
+        )
         if self.on_progress is not None:
-            self.on_progress(stage, redact_secrets(message))
+            self.on_progress(stage, cleaned)
 
     def _assert_not_killed_or_paused(self, repo_full_name: str) -> None:
         killed, kill_reason = self.store.get_global_kill()
@@ -413,11 +455,17 @@ class ContributionPipeline:
             issue_url=candidate.html_url,
         )
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
-        self._emit("discover", f"Selected {candidate.repo.full_name}#{candidate.number}: {candidate.title[:70]}")
         self.store.save_run(run)
         lock_acquired = False
 
+        live_ctx = bind_live_sink(
+            self.store,
+            run_id=assigned_run_id,
+            repo_full_name=candidate.repo.full_name,
+        )
+        live_ctx.__enter__()
         try:
+            self._emit("discover", f"Selected {candidate.repo.full_name}#{candidate.number}: {candidate.title[:70]}")
             sandbox = select_sandbox(self.settings.sandbox_mode, require_container=require_container)
             run.telemetry.sandbox_kind = sandbox.kind
             self._assert_not_killed_or_paused(candidate.repo.full_name)
@@ -644,7 +692,7 @@ class ContributionPipeline:
                 timeout_sec=self.settings.command_timeout_sec,
                 extra_commands=extra_commands,
                 sandbox_mode=self.settings.sandbox_mode,
-                on_progress=self.on_progress,
+                on_progress=self._emit,
             )
             if self.settings.detect_flaky_baseline:
                 baseline = detect_baseline_flakiness(
@@ -653,7 +701,7 @@ class ContributionPipeline:
                     guidelines=guidelines,
                     timeout_sec=self.settings.command_timeout_sec,
                     sandbox_mode=self.settings.sandbox_mode,
-                    on_progress=self.on_progress,
+                    on_progress=self._emit,
                 )
             for b_chk in baseline.checks:
                 b_chk.output_tail = redact_secrets(b_chk.output_tail)
@@ -706,6 +754,10 @@ class ContributionPipeline:
                 "plan",
                 f"Plan ({active_plan.source}): root_cause={active_plan.root_cause[:100]}; files={active_plan.planned_files}",
             )
+            self._emit(
+                "plan",
+                f"Plan ({active_plan.source}): root_cause={active_plan.root_cause[:100]}; files={active_plan.planned_files}",
+            )
 
             previous_error: str | None = None
             agent_summary = ""
@@ -755,7 +807,7 @@ class ContributionPipeline:
                     backend,
                     task,
                     timeout_sec=self.settings.agent_timeout_sec,
-                    on_progress=self.on_progress,
+                    on_progress=self._emit,
                 )
                 run.telemetry.input_tokens += int(getattr(agent_res, "input_tokens", 0) or 0)
                 run.telemetry.output_tokens += int(getattr(agent_res, "output_tokens", 0) or 0)
@@ -883,7 +935,7 @@ class ContributionPipeline:
                     extra_commands=extra_commands,
                     sandbox_mode=self.settings.sandbox_mode,
                     changed_files=diff_check.files_changed,
-                    on_progress=self.on_progress,
+                    on_progress=self._emit,
                 )
                 for chk in verification.checks:
                     chk.output_tail = redact_secrets(chk.output_tail)
@@ -900,7 +952,7 @@ class ContributionPipeline:
                         diff_check.files_changed,
                         timeout_sec=self.settings.command_timeout_sec,
                         sandbox_mode=self.settings.sandbox_mode,
-                        on_progress=self.on_progress,
+                        on_progress=self._emit,
                     )
                     if scoped.passed:
                         non_regression_ok = True
@@ -1068,6 +1120,7 @@ class ContributionPipeline:
             run.staged_summary_hash = _summary_hash(summary)
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "commit", f"Committed {commit_sha[:8]} on {branch_name}")
+            self._emit("commit", f"Committed {commit_sha[:8]} on {branch_name}")
             self._write_artifacts(run)
 
             # Stage 7: Gate or raise PR
@@ -1091,6 +1144,7 @@ class ContributionPipeline:
                     gate_reasons.append("DCO Signed-off-by / CLA requires explicit human approval (`D05`)")
                 gate_msg = "; ".join(gate_reasons) if gate_reasons else "Staged for human approval before pushing/PR."
                 _record_event(run, "gate", gate_msg)
+                self._emit("gate", gate_msg)
                 self._emit("done", f"Staged for review approval (run_id={run.run_id}).")
                 self.store.save_run(run)
                 return run
@@ -1106,6 +1160,7 @@ class ContributionPipeline:
             run.error = redact_secrets(str(exc))
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "paused", run.error)
+            self._emit("policy", run.error)
             self.store.save_run(run)
             return run
         except (
@@ -1123,13 +1178,17 @@ class ContributionPipeline:
             run.error = redact_secrets(str(exc))
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "error", run.error)
+            self._emit("error", run.error)
             self.store.save_run(run)
             return run
         finally:
-            if lock_acquired:
-                self.store.release_issue_lock(
-                    candidate.repo.full_name, candidate.number, assigned_run_id
-                )
+            try:
+                if lock_acquired:
+                    self.store.release_issue_lock(
+                        candidate.repo.full_name, candidate.number, assigned_run_id
+                    )
+            finally:
+                live_ctx.__exit__(None, None, None)
 
     def _write_artifacts(self, run: ContributionRun) -> None:
         out_dir = self.settings.artifacts_dir / run.run_id
@@ -1233,45 +1292,50 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-        self._assert_not_killed_or_paused(run.repo_full_name)
-        ws.push_branch(
-            run.branch_name,
-            protected_branches={base_branch, "main", "master"},
-        )
-        self.store.append_audit_event(
-            run_id=run.run_id,
-            action="push",
-            repo_full_name=run.repo_full_name,
-            input_summary=f"branch={run.branch_name} head={run.staged_commit_sha or ''}",
-            approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
-        )
-        self._assert_not_killed_or_paused(run.repo_full_name)
-        if existing_pr is not None:
-            pr = existing_pr
-            _record_event(run, "pr_reconciled", f"Reused existing PR #{pr['number']} idempotently.")
-        else:
-            pr = self.github.create_pull_request(
-                upstream_repo=run.repo_full_name,
-                title=run.summary.pr_title,
-                body=run.summary.pr_body,
-                head=head_ref,
-                base=base_branch,
-                draft=draft,
+        with bind_live_sink(self.store, run_id=run.run_id, repo_full_name=run.repo_full_name):
+            self._assert_not_killed_or_paused(run.repo_full_name)
+            self._emit("push", f"Pushing branch {run.branch_name} to fork remote...")
+            ws.push_branch(
+                run.branch_name,
+                protected_branches={base_branch, "main", "master"},
             )
             self.store.append_audit_event(
                 run_id=run.run_id,
-                action="create_pr",
+                action="push",
                 repo_full_name=run.repo_full_name,
-                input_summary=run.summary.pr_title,
-                model_output_summary=run.summary.pr_body[:600],
+                input_summary=f"branch={run.branch_name} head={run.staged_commit_sha or ''}",
                 approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
-                metadata={"pr_number": pr.get("number"), "draft": draft},
             )
-        run.pr_number = int(pr["number"])
-        run.pr_url = pr["html_url"]
-        run.pr_state = pr.get("state", "open")
-        run.status = RunStatus.PR_OPENED
-        _record_event(run, "pr", f"Opened PR #{run.pr_number}: {run.pr_url}")
+            self._assert_not_killed_or_paused(run.repo_full_name)
+            if existing_pr is not None:
+                pr = existing_pr
+                _record_event(run, "pr_reconciled", f"Reused existing PR #{pr['number']} idempotently.")
+                self._emit("pr", f"Reused existing PR #{pr['number']} idempotently.")
+            else:
+                self._emit("pr", f"Creating {'draft ' if draft else ''}pull request on {run.repo_full_name} ({head_ref} -> {base_branch})...")
+                pr = self.github.create_pull_request(
+                    upstream_repo=run.repo_full_name,
+                    title=run.summary.pr_title,
+                    body=run.summary.pr_body,
+                    head=head_ref,
+                    base=base_branch,
+                    draft=draft,
+                )
+                self.store.append_audit_event(
+                    run_id=run.run_id,
+                    action="create_pr",
+                    repo_full_name=run.repo_full_name,
+                    input_summary=run.summary.pr_title,
+                    model_output_summary=run.summary.pr_body[:600],
+                    approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
+                    metadata={"pr_number": pr.get("number"), "draft": draft},
+                )
+            run.pr_number = int(pr["number"])
+            run.pr_url = pr["html_url"]
+            run.pr_state = pr.get("state", "open")
+            run.status = RunStatus.PR_OPENED
+            _record_event(run, "pr", f"Opened PR #{run.pr_number}: {run.pr_url}")
+            self._emit("pr", f"Opened PR #{run.pr_number}: {run.pr_url}")
         self._write_artifacts(run)
         self.store.save_run(run)
 
@@ -1449,6 +1513,11 @@ class ContributionPipeline:
             "watch",
             f"PR state={run.pr_state}, merged={bool(pr.get('merged'))}, new_comments={len(new_comments)}, awaiting_ci_approval={awaiting_ci_approval}",
         )
+        with bind_live_sink(self.store, run_id=run.run_id, repo_full_name=run.repo_full_name):
+            self._emit(
+                "watch",
+                f"PR #{run.pr_number} state={run.pr_state} merged={bool(pr.get('merged'))} checks={len(checks)} new_comments={len(new_comments)}",
+            )
         self.store.save_run(run)
         return {
             "run": run,

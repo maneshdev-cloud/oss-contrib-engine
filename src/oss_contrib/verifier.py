@@ -246,13 +246,21 @@ def _exec_commands(
             target_cwd = repo_dir
         exec_cmd = _resolve_execution_command(cmd, repo_dir, portable=portable)
         if on_progress is not None:
-            on_progress("verify", f"Running {kind} check [{idx}/{len(commands)}]: {cmd}")
+            on_progress("verify", f"Running {kind} check [{idx}/{len(commands)}] ({sandbox.kind}): {cmd}")
+            if hasattr(sandbox, "build_docker_args"):
+                docker_preview = " ".join(
+                    shlex.quote(a) if " " in a else a
+                    for a in sandbox.build_docker_args(exec_cmd, cwd=target_cwd)
+                )
+                on_progress("verify_cmd", f"[docker] {docker_preview}")
+            else:
+                on_progress("verify_cmd", f"[local] {exec_cmd}")
         res = sandbox.run(
             exec_cmd,
             cwd=target_cwd,
             timeout_sec=timeout_sec,
             on_line=(
-                (lambda ln: on_progress("verify_stream", ln[:140]))
+                (lambda ln: on_progress("verify_stream", f"[{'docker' if portable else 'local'}] {ln[:360]}"))
                 if on_progress is not None
                 else None
             ),

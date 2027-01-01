@@ -26,12 +26,13 @@ from oss_contrib.agent_backends import (
     resolve_backend,
 )
 from oss_contrib.config import EngineSettings
-from oss_contrib.dashboard import create_dashboard_app
+from oss_contrib.dashboard import AutopilotStartRequest, create_dashboard_app
 from oss_contrib.eval_bench import run_benchmark_suite
 from oss_contrib.git_ops import GitCommandError
 from oss_contrib.github_client import GitHubAPIError, GitHubClient, find_gh_executable
 from oss_contrib.models import DiscoverFilter, RepoGuidelines, RunStatus, SubmissionMode
 from oss_contrib.pipeline import ContributionPipeline
+from oss_contrib.preflight import run_system_preflight
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
 from oss_contrib.triage import build_ai_triage_evaluator, format_decision_markdown
@@ -143,7 +144,7 @@ class CliProgressDisplay:
         if not clean:
             return
         with self._lock:
-            if stage.endswith("_stream"):
+            if stage.endswith(("_stream", "_cmd")):
                 self._stream_line = clean
             else:
                 if (
@@ -717,17 +718,79 @@ def restore_db(backup_path: Annotated[Path, typer.Argument(help="Backup SQLite f
 
 
 @app.command()
+def preflight(
+    strict: Annotated[bool, typer.Option("--strict/--no-strict")] = False,
+    online: Annotated[bool, typer.Option("--online/--no-online")] = True,
+) -> None:
+    """Verify git, Docker engine, sandbox image, GitHub auth, backends, and log results to live stream."""
+    settings = EngineSettings()
+    store = RunStore(settings.db_path)
+    report = run_system_preflight(
+        settings,
+        store=store,
+        verify_github_online=online,
+        log_events=True,
+    )
+    table = Table(title="OSS Contrib Engine Preflight")
+    table.add_column("Check", style="bold")
+    table.add_column("Required")
+    table.add_column("Status")
+    table.add_column("Details")
+    for chk in report["checks"]:
+        badge = "[green]PASS[/green]" if chk["ok"] else ("[red]FAIL[/red]" if chk["required"] else "[yellow]WARN[/yellow]")
+        table.add_row(chk["name"], "yes" if chk["required"] else "optional", badge, chk["detail"])
+    console.print(table)
+    console.print(f"[bold]{report['summary']}[/bold]")
+    if strict and not report["passed"]:
+        raise typer.Exit(code=1)
+
+
+@app.command()
 def dashboard(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8765,
+    autopilot: Annotated[bool, typer.Option("--autopilot/--no-autopilot")] = False,
+    mode: Annotated[SubmissionMode, typer.Option("--mode")] = SubmissionMode.REVIEW_GATE,
+    language: Annotated[str, typer.Option("--language")] = "python",
+    repo: Annotated[str | None, typer.Option("--repo")] = None,
+    issue: Annotated[int | None, typer.Option("--issue")] = None,
+    interval_sec: Annotated[int, typer.Option("--interval-sec")] = 300,
+    watch_only: Annotated[bool, typer.Option("--watch-only")] = False,
 ) -> None:
-    """Launch the local FastAPI web dashboard to monitor and approve contributions."""
+    """Launch the local FastAPI live dashboard (optionally preflight-gated autopilot)."""
     settings = EngineSettings()
     if host not in ("127.0.0.1", "localhost", "::1") and not settings.get_dashboard_token():
         console.print(
             "[red]Refusing to bind non-loopback host without OSS_CONTRIB_DASHBOARD_TOKEN set.[/red]"
         )
         raise typer.Exit(code=2)
+    store = RunStore(settings.db_path)
+    ap_defaults: AutopilotStartRequest | None = None
+    if autopilot:
+        report = run_system_preflight(
+            settings,
+            store=store,
+            verify_github_online=True,
+            log_events=True,
+        )
+        console.print(f"[bold]Preflight:[/bold] {report['summary']}")
+        if not report["passed"]:
+            console.print("[red]Refusing to start autopilot because required preflight checks failed.[/red]")
+            raise typer.Exit(code=1)
+        ap_defaults = AutopilotStartRequest(
+            mode=mode,
+            language=language,
+            interval_sec=interval_sec,
+            watch_only=watch_only,
+            explicit_repo=repo,
+            issue_number=issue,
+        )
     allowed = {"127.0.0.1", "localhost", "::1", "[::1]", host.lower()}
-    web_app = create_dashboard_app(settings=settings, allowed_hosts=allowed)
+    web_app = create_dashboard_app(
+        settings=settings,
+        store=store,
+        allowed_hosts=allowed,
+        auto_start_autopilot=autopilot,
+        autopilot_defaults=ap_defaults,
+    )
     uvicorn.run(web_app, host=host, port=port)

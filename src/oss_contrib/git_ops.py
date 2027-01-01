@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from oss_contrib.diff_guard import redact_secrets
+from oss_contrib.live_log import emit_live
 
 
 class GitCommandError(RuntimeError):
@@ -69,6 +73,24 @@ def _auth_git_env(url: str, token: str | None) -> dict[str, str]:
     return env
 
 
+_LOGGED_GIT_VERBS = {"clone", "fetch", "checkout", "commit", "push", "reset", "clean"}
+
+
+def _infer_git_verb(args: list[str]) -> str | None:
+    skip_next = False
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "-c":
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        return tok.lower()
+    return None
+
+
 def _run_git(
     args: list[str],
     *,
@@ -80,6 +102,11 @@ def _run_git(
     empty_hooks.mkdir(parents=True, exist_ok=True)
     safe_flags = ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={empty_hooks}"]
     cmd = ["git", *safe_flags, *args]
+    verb = _infer_git_verb(args)
+    if verb in _LOGGED_GIT_VERBS:
+        safe_arg_text = redact_secrets(" ".join(shlex.quote(a) if " " in a else a for a in args))
+        stage = "clone" if verb == "clone" else ("push" if verb == "push" else ("commit" if verb == "commit" else "fork"))
+        emit_live("git", stage, f"git {safe_arg_text}", level="cmd")
     res = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -91,10 +118,17 @@ def _run_git(
         check=False,
     )
     if res.returncode != 0:
+        err_msg = redact_secrets(res.stderr.strip() or res.stdout.strip())
+        if verb in _LOGGED_GIT_VERBS:
+            emit_live("git", verb, f"git {verb} failed ({res.returncode}): {err_msg[:300]}", level="error")
         raise GitCommandError(
             f"git failed ({res.returncode}) running `{' '.join(cmd)}`:\n"
             f"{res.stderr.strip() or res.stdout.strip()}"
         )
+    if verb in _LOGGED_GIT_VERBS:
+        out_hint = redact_secrets((res.stdout or res.stderr or "").strip())
+        if out_hint:
+            emit_live("git", verb, out_hint.splitlines()[-1][:300], level="output")
     return res.stdout.strip() if strip_output else res.stdout.rstrip("\r\n\0")
 
 
