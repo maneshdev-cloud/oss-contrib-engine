@@ -1,8 +1,9 @@
-"""FastAPI live mission control dashboard, SSE stream, fork quota telemetry, and Antigravity autopilot."""
+"""FastAPI autonomous multitask dashboard, SSE stream, anti-ban rate guard, and termination control."""
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import hmac
 import json
@@ -28,8 +29,8 @@ from oss_contrib.config import EngineSettings
 from oss_contrib.dashboard_ui import DASHBOARD_HTML
 from oss_contrib.diff_guard import redact_secrets
 from oss_contrib.git_ops import GitCommandError
-from oss_contrib.github_client import GitHubAPIError, GitHubClient
-from oss_contrib.live_log import bind_live_sink
+from oss_contrib.github_client import GitHubAPIError, GitHubClient, GitHubRateLimitError
+from oss_contrib.live_log import GLOBAL_CANCELLATION, bind_live_sink
 from oss_contrib.models import (
     ContributionRun,
     DiscoverFilter,
@@ -39,6 +40,11 @@ from oss_contrib.models import (
 )
 from oss_contrib.pipeline import ContributionPipeline
 from oss_contrib.preflight import run_system_preflight
+from oss_contrib.scheduler import (
+    GLOBAL_WRITE_PACER,
+    assess_parallel_capacity,
+    collect_priority_work_items,
+)
 from oss_contrib.store import RunStore
 from oss_contrib.triage import build_ai_triage_evaluator
 from oss_contrib.verifier import check_remote_repo_environment_fit
@@ -140,47 +146,55 @@ class AutopilotStartRequest(BaseModel):
     language: str = "python"
     search_query: str = ""
     backend: str = "auto"
-    limit: int = Field(default=1, ge=1, le=10)
+    limit: int = Field(default=3, ge=1, le=10)
+    max_workers: int | None = Field(default=None, ge=1, le=5)
     interval_sec: int = Field(default=300, ge=5, le=86400)
     watch_only: bool = False
     explicit_repo: str | None = None
     issue_number: int | None = None
     include_existing_forks: bool = True
-    allow_unknown_ai_policy: bool | None = None
+    allow_unknown_ai_policy: bool | None = True
 
 
 class AutopilotController:
-    """Thread-safe background autopilot loop gated by system preflight verification."""
+    """Thread-safe multitask autopilot loop with GitHub anti-ban rate pacing and instant termination."""
 
     def __init__(
         self,
         *,
         settings: EngineSettings,
         store: RunStore,
-        pipeline_factory: Callable[[], ContributionPipeline],
+        github_provider: Callable[[], Any],
+        pipeline_factory: Callable[[Any | None], ContributionPipeline],
         preflight_fn: Callable[[bool], dict[str, Any]],
+        rate_limit_fn: Callable[[bool], dict[str, int]],
     ) -> None:
         self.settings = settings
         self.store = store
+        self._github_provider = github_provider
         self._pipeline_factory = pipeline_factory
         self._preflight_fn = preflight_fn
+        self._rate_limit_fn = rate_limit_fn
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._next_cycle_mono: float | None = None
+        self._recent_rate_limit_hit = False
+        self._active_workers: dict[str, dict[str, Any]] = {}
         self._state: dict[str, Any] = {
             "running": False,
             "mode": SubmissionMode.REVIEW_GATE.value,
             "language": "python",
             "search_query": "",
             "backend": "auto",
-            "limit": 1,
+            "limit": 3,
+            "max_workers": settings.max_parallel_workers,
             "interval_sec": 300,
             "watch_only": False,
             "explicit_repo": None,
             "issue_number": None,
             "include_existing_forks": True,
-            "allow_unknown_ai_policy": False,
+            "allow_unknown_ai_policy": True,
             "cycle_count": 0,
             "phase": "idle",
             "phase_detail": "Autopilot idle",
@@ -194,6 +208,7 @@ class AutopilotController:
     def status(self) -> dict[str, Any]:
         with self._lock:
             snap = dict(self._state)
+            snap["active_workers"] = list(self._active_workers.values())
             if self._next_cycle_mono is not None and snap["running"]:
                 snap["seconds_until_next_cycle"] = max(
                     0,
@@ -202,6 +217,18 @@ class AutopilotController:
             else:
                 snap["seconds_until_next_cycle"] = None
             return snap
+
+    def active_workers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._active_workers.values())
+
+    def _register_worker(self, info: dict[str, Any]) -> None:
+        with self._lock:
+            self._active_workers[info["run_id"]] = info
+
+    def _unregister_worker(self, run_id: str) -> None:
+        with self._lock:
+            self._active_workers.pop(run_id, None)
 
     def _set_phase(self, phase: str, detail: str, *, next_sec: float | None = None) -> None:
         with self._lock:
@@ -228,16 +255,20 @@ class AutopilotController:
             )
             raise HTTPException(status_code=412, detail=detail)
 
+        GLOBAL_CANCELLATION.reset_global()
+        GLOBAL_WRITE_PACER.min_interval_sec = self.settings.github_write_cooldown_sec
         eff_unknown = (
-            self.settings.allow_unknown_ai_policy
+            True
             if req.allow_unknown_ai_policy is None
             else req.allow_unknown_ai_policy
         )
+        req_workers = req.max_workers or self.settings.max_parallel_workers
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                return dict(self._state)
+                return self.status()
             self._stop_event.clear()
             self._next_cycle_mono = None
+            self._recent_rate_limit_hit = False
             self._state.update(
                 {
                     "running": True,
@@ -246,6 +277,7 @@ class AutopilotController:
                     "search_query": req.search_query,
                     "backend": req.backend,
                     "limit": req.limit,
+                    "max_workers": req_workers,
                     "interval_sec": req.interval_sec,
                     "watch_only": req.watch_only,
                     "explicit_repo": req.explicit_repo,
@@ -253,7 +285,7 @@ class AutopilotController:
                     "include_existing_forks": req.include_existing_forks,
                     "allow_unknown_ai_policy": eff_unknown,
                     "phase": "starting",
-                    "phase_detail": "Starting Antigravity coordinator loop...",
+                    "phase_detail": "Starting Antigravity multitask coordinator...",
                     "started_at": utc_now_iso(),
                     "last_error": None,
                     "consecutive_errors": 0,
@@ -272,50 +304,154 @@ class AutopilotController:
             stage="init",
             level="ok",
             message=(
-                f"Autopilot activated (mode={req.mode.value}, lang={req.language}, "
-                f"forks={'on' if req.include_existing_forks else 'off'}, "
-                f"unknown_policy={'allowed' if eff_unknown else 'blocked'}, interval={req.interval_sec}s)."
+                f"Automation started (mode={req.mode.value}, lang={req.language}, "
+                f"max_workers={req_workers}, forks={'on' if req.include_existing_forks else 'off'})."
             ),
         )
         return self.status()
 
     def stop(self) -> dict[str, Any]:
+        """Gracefully stop scheduler without crashing active work."""
         with self._lock:
             self._stop_event.set()
             worker = self._thread
             was_running = bool(self._state["running"])
             self._state["running"] = False
             self._state["phase"] = "idle"
-            self._state["phase_detail"] = "Autopilot paused"
+            self._state["phase_detail"] = "Automation stopped gracefully"
             self._state["next_cycle_at"] = None
             self._next_cycle_mono = None
         if worker is not None and worker.is_alive():
-            worker.join(timeout=3.0)
+            worker.join(timeout=2.0)
         if was_running:
             self.store.append_live_event(
                 source="autopilot",
                 stage="init",
                 level="warn",
-                message="Autopilot loop stopped.",
+                message="Automation stopped (existing steps saved).",
             )
         return self.status()
+
+    def terminate(self) -> dict[str, Any]:
+        """Immediately halt automation AND kill all active worker subprocesses & Docker containers."""
+        with self._lock:
+            self._stop_event.set()
+            self._state["running"] = False
+            self._state["phase"] = "terminated"
+            self._state["phase_detail"] = "Terminated active tasks by operator"
+            self._state["next_cycle_at"] = None
+            self._next_cycle_mono = None
+            self._active_workers.clear()
+            worker = self._thread
+
+        counts = GLOBAL_CANCELLATION.terminate_all(
+            store=self.store,
+            reason="Terminated by operator.",
+        )
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        self.store.append_live_event(
+            source="autopilot",
+            stage="gate",
+            level="error",
+            message=(
+                f"TERMINATED active automation: stopped {counts['runs']} run(s), "
+                f"killed {counts['processes']} process(es) & {counts['containers']} container(s)."
+            ),
+        )
+        return {
+            "terminated": True,
+            **counts,
+            "autopilot": self.status(),
+        }
+
+    def _run_worker_item(
+        self,
+        item: dict[str, Any],
+        *,
+        req: AutopilotStartRequest,
+        eff_unknown: bool,
+    ) -> ContributionRun | None:
+        cand = item["candidate"]
+        run_id = uuid.uuid4().hex[:10]
+        GLOBAL_CANCELLATION.clear_run(run_id)
+        if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled(run_id):
+            return None
+
+        repo_url = cand.repo.html_url or f"https://github.com/{cand.repo.full_name}"
+        issue_url = cand.html_url or f"{repo_url}/issues/{cand.number}"
+        self._register_worker(
+            {
+                "run_id": run_id,
+                "repo_full_name": cand.repo.full_name,
+                "issue_number": cand.number,
+                "issue_title": cand.title,
+                "issue_url": issue_url,
+                "priority_reason": item.get("priority_reason") or "fresh_discovery",
+                "fork_full_name": cand.fork_full_name,
+                "started_at": utc_now_iso(),
+            }
+        )
+        local_gh: GitHubClient | None = None
+        try:
+            # Give parallel threads their own httpx client instance when creating real clients
+            base_gh = self._github_provider()
+            if isinstance(base_gh, GitHubClient):
+                local_gh = GitHubClient(
+                    token=self.settings.get_github_token(),
+                    max_retries=self.settings.github_retries,
+                )
+                pipe = self._pipeline_factory(local_gh)
+            else:
+                pipe = self._pipeline_factory(base_gh)
+            backend_obj = resolve_backend(req.backend, settings=self.settings)
+            triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
+            with bind_live_sink(self.store, run_id=run_id, repo_full_name=cand.repo.full_name):
+                pipe._emit(
+                    "discover",
+                    f"[{item.get('priority_reason', 'auto')}] Starting {cand.repo.full_name}#{cand.number} (branching & solving)...",
+                )
+                return pipe.run_candidate(
+                    cand,
+                    backend=backend_obj,
+                    mode=req.mode,
+                    run_id=run_id,
+                    allow_unknown_ai_policy=eff_unknown,
+                    llm_triage_evaluator=triage_eval,
+                )
+        except GitHubRateLimitError as exc:
+            self._recent_rate_limit_hit = True
+            GLOBAL_WRITE_PACER.trigger_rate_backoff(90.0)
+            self.store.append_live_event(
+                run_id=run_id,
+                source="autopilot",
+                stage="error",
+                level="error",
+                repo_full_name=cand.repo.full_name,
+                message=f"GitHub rate limit triggered auto-throttle: {redact_secrets(str(exc))}",
+            )
+            return None
+        finally:
+            self._unregister_worker(run_id)
+            if local_gh is not None:
+                local_gh.close()
 
     def _run_loop(self, req: AutopilotStartRequest) -> None:
         if self._stop_event.wait(0.15):
             return
         eff_unknown = (
-            self.settings.allow_unknown_ai_policy
+            True
             if req.allow_unknown_ai_policy is None
             else req.allow_unknown_ai_policy
         )
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not GLOBAL_CANCELLATION.is_cancelled():
             killed, kill_reason = self.store.get_global_kill()
             if killed:
                 self.store.append_live_event(
                     source="autopilot",
                     stage="gate",
                     level="error",
-                    message=f"Autopilot paused by global kill switch: {kill_reason}",
+                    message=f"Automation paused by Emergency Stop: {kill_reason}",
                 )
                 with self._lock:
                     self._state["running"] = False
@@ -337,56 +473,118 @@ class AutopilotController:
                     source="autopilot",
                     stage="init",
                     level="info",
-                    message=f"Coordinator cycle #{cycle_num} started (mode={req.mode.value}, open_prs={len(open_runs)}).",
+                    message=f"Cycle #{cycle_num} started (mode={req.mode.value}, open_prs={len(open_runs)}).",
                 )
             try:
-                pipe = self._pipeline_factory()
+                base_pipe = self._pipeline_factory(None)
                 with bind_live_sink(self.store):
                     if open_runs:
                         self._set_phase("watching", f"Watching {len(open_runs)} open PR(s)...")
                     for open_run in open_runs:
-                        if self._stop_event.is_set():
+                        if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
                             break
-                        pipe.watch_run(open_run.run_id)
+                        base_pipe.watch_run(open_run.run_id)
 
-                    if not req.watch_only and not self._stop_event.is_set():
-                        backend_obj = resolve_backend(req.backend, settings=self.settings)
-                        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
+                    if not req.watch_only and not self._stop_event.is_set() and not GLOBAL_CANCELLATION.is_cancelled():
+                        rl = self._rate_limit_fn(True)
+                        pf = self._preflight_fn(False)
+                        cap = assess_parallel_capacity(
+                            requested_max=req.max_workers or self.settings.max_parallel_workers,
+                            docker_available=bool(pf.get("docker_available", True)),
+                            core_remaining=rl.get("core_remaining"),
+                            search_remaining=rl.get("search_remaining"),
+                            graphql_remaining=rl.get("graphql_remaining"),
+                            recent_rate_limit_hit=self._recent_rate_limit_hit,
+                        )
+                        safe_workers = int(cap["safe_workers"])
+                        self.store.append_live_event(
+                            source="autopilot",
+                            stage="init",
+                            level="info",
+                            message=f"Concurrency plan: {cap['reason']}",
+                        )
+
                         if req.explicit_repo and req.issue_number:
-                            self._set_phase(
-                                "solving",
-                                f"Running {req.explicit_repo}#{req.issue_number} via {backend_obj.name}",
-                            )
-                            pipe.run_issue(
-                                req.explicit_repo,
-                                req.issue_number,
-                                backend=backend_obj,
-                                mode=req.mode,
-                                allow_unknown_ai_policy=eff_unknown,
-                                llm_triage_evaluator=triage_eval,
-                            )
+                            cand = self._github_provider().get_issue(req.explicit_repo, req.issue_number)
+                            work_items = [{"candidate": cand, "priority_reason": "explicit_target"}]
                         else:
                             self._set_phase(
                                 "discovering",
-                                f"Agent 1 (Scout): checking existing forks & {req.language} repos...",
+                                "Checking incomplete runs, existing forks & GitHub repositories...",
                             )
-                            flt = DiscoverFilter(
+                            work_items = collect_priority_work_items(
+                                github=self._github_provider(),
+                                store=self.store,
                                 languages=[req.language] if req.language else ["python"],
-                                explicit_repos=[req.explicit_repo] if req.explicit_repo else [],
                                 search_query=req.search_query,
+                                limit=max(safe_workers, min(req.limit, 5)),
                                 include_existing_forks=req.include_existing_forks,
-                                limit=req.limit,
-                            )
-                            pipe.run_auto(
-                                flt,
-                                backend=backend_obj,
-                                mode=req.mode,
                                 allow_unknown_ai_policy=eff_unknown,
-                                llm_triage_evaluator=triage_eval,
+                                max_repo_mb=self.settings.max_repo_mb,
+                                on_progress=base_pipe._emit,
+                            )
+
+                        batch = work_items[:safe_workers]
+                        if batch and not self._stop_event.is_set():
+                            repos_preview = ", ".join(
+                                f"{it['candidate'].repo.full_name}#{it['candidate'].number}"
+                                for it in batch
+                            )
+                            self._set_phase(
+                                "solving",
+                                f"Running {len(batch)} pipeline(s): {repos_preview}",
+                            )
+                            self.store.append_live_event(
+                                source="autopilot",
+                                stage="discover",
+                                level="ok",
+                                message=f"Dispatching {len(batch)} pipeline(s) across {safe_workers} worker(s): {repos_preview}",
+                            )
+                            if len(batch) == 1 or safe_workers == 1:
+                                for item in batch:
+                                    if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
+                                        break
+                                    self._run_worker_item(item, req=req, eff_unknown=eff_unknown)
+                            else:
+                                with concurrent.futures.ThreadPoolExecutor(
+                                    max_workers=min(safe_workers, len(batch))
+                                ) as pool:
+                                    futs = [
+                                        pool.submit(
+                                            self._run_worker_item,
+                                            item,
+                                            req=req,
+                                            eff_unknown=eff_unknown,
+                                        )
+                                        for item in batch
+                                    ]
+                                    for fut in concurrent.futures.as_completed(futs):
+                                        fut.result()
+                        else:
+                            self.store.append_live_event(
+                                source="autopilot",
+                                stage="discover",
+                                level="info",
+                                message="No new eligible issues found in this scan; will check next cycle.",
                             )
                 with self._lock:
                     self._state["last_error"] = None
                     self._state["consecutive_errors"] = 0
+                    self._recent_rate_limit_hit = False
+            except GitHubRateLimitError as exc:
+                self._recent_rate_limit_hit = True
+                clean_err = redact_secrets(str(exc))
+                with self._lock:
+                    self._state["last_error"] = clean_err
+                    self._state["consecutive_errors"] += 1
+                    self._state["phase"] = "throttled"
+                    self._state["phase_detail"] = "Rate limited — cooling down safely"
+                self.store.append_live_event(
+                    source="autopilot",
+                    stage="error",
+                    level="warn",
+                    message=f"GitHub rate limit reached; throttling cleanly: {clean_err}",
+                )
             except (
                 GitHubAPIError,
                 GitCommandError,
@@ -408,10 +606,10 @@ class AutopilotController:
                     source="autopilot",
                     stage="error",
                     level="error",
-                    message=f"Coordinator cycle #{cycle_num} error: {clean_err}",
+                    message=f"Cycle #{cycle_num} error: {clean_err}",
                 )
 
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
                 break
             mode_note = "watching PRs" if req.watch_only else f"autonomous ({req.mode.value})"
             self._set_phase(
@@ -424,15 +622,16 @@ class AutopilotController:
                     source="autopilot",
                     stage="init",
                     level="info",
-                    message=f"Coordinator cycle #{cycle_num} complete; next check in {req.interval_sec}s.",
+                    message=f"Cycle #{cycle_num} complete; next check in {req.interval_sec}s.",
                 )
             if self._stop_event.wait(float(req.interval_sec)):
                 break
 
         with self._lock:
             self._state["running"] = False
-            self._state["phase"] = "idle"
-            self._state["phase_detail"] = "Autopilot idle"
+            if self._state["phase"] not in ("terminated", "halted"):
+                self._state["phase"] = "idle"
+                self._state["phase_detail"] = "Autopilot idle"
             self._state["next_cycle_at"] = None
             self._next_cycle_mono = None
 
@@ -456,13 +655,26 @@ def create_dashboard_app(
     auto_start_autopilot: bool = False,
     autopilot_defaults: AutopilotStartRequest | None = None,
 ) -> FastAPI:
-    """Create the FastAPI application with Host/CSRF protection, SSE streaming, and fork telemetry."""
+    """Create FastAPI Mission Control with startup orphan recovery, multitask autopilot, and SSE."""
     cfg = settings or EngineSettings()
     run_store = store or RunStore(cfg.db_path)
     valid_hosts = allowed_hosts or _LOOPBACK_HOSTS
     shared_state: dict[str, Any] = {"github": github}
     forks_cache: dict[str, Any] = {"ts": 0.0, "data": None}
     forks_lock = threading.Lock()
+    rate_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+    rate_lock = threading.Lock()
+
+    # Reset in-memory transient cancellation state on app startup & recover crashed runs
+    GLOBAL_CANCELLATION.reset_global()
+    recovered_cnt = run_store.recover_interrupted_runs()
+    if recovered_cnt > 0:
+        run_store.append_live_event(
+            source="engine",
+            stage="init",
+            level="warn",
+            message=f"Recovered {recovered_cnt} interrupted run(s) from previous session; ready to resume automatically.",
+        )
 
     def _get_gh() -> Any:
         gh = shared_state["github"]
@@ -471,8 +683,40 @@ def create_dashboard_app(
             shared_state["github"] = gh
         return gh
 
-    def _pipeline() -> ContributionPipeline:
-        return ContributionPipeline(github=_get_gh(), settings=cfg, store=run_store)
+    def _pipeline(gh_override: Any | None = None) -> ContributionPipeline:
+        return ContributionPipeline(
+            github=gh_override or _get_gh(),
+            settings=cfg,
+            store=run_store,
+        )
+
+    def _cached_rate_limit(force: bool = False) -> dict[str, int]:
+        now = time.monotonic()
+        with rate_lock:
+            cached = rate_cache["data"]
+            if cached is not None and not force and (now - rate_cache["ts"]) < 20.0:
+                return dict(cached)
+        gh = shared_state.get("github") or (_get_gh() if github is None else None)
+        rl_fn = getattr(gh, "get_rate_limit", None)
+        data = {
+            "core_limit": 5000,
+            "core_remaining": 5000,
+            "search_limit": 30,
+            "search_remaining": 30,
+            "graphql_limit": 5000,
+            "graphql_remaining": 5000,
+        }
+        if callable(rl_fn):
+            try:
+                live = rl_fn()
+                if isinstance(live, dict):
+                    data.update({k: int(v) for k, v in live.items() if isinstance(v, (int, float))})
+            except (GitHubAPIError, httpx.HTTPError, OSError, ValueError):
+                pass
+        with rate_lock:
+            rate_cache["ts"] = now
+            rate_cache["data"] = data
+        return dict(data)
 
     def _cached_forks(*, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -490,7 +734,7 @@ def create_dashboard_app(
                 raw_forks = list_forks_fn(limit=50)
                 if raw_forks:
                     used = int(raw_forks[0].get("total_forks") or len(raw_forks))
-                for fk in raw_forks[:15]:
+                for fk in raw_forks[:20]:
                     parent = fk.get("parent")
                     p_name = getattr(parent, "full_name", None) if parent else None
                     items.append(
@@ -499,6 +743,7 @@ def create_dashboard_app(
                             "fork_url": fk.get("fork_url") or "",
                             "parent_full_name": p_name or "",
                             "parent_url": f"https://github.com/{p_name}" if p_name else "",
+                            "language": getattr(parent, "language", "") if parent else "",
                         }
                     )
             except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError):
@@ -545,17 +790,21 @@ def create_dashboard_app(
     autopilot_ctrl = AutopilotController(
         settings=cfg,
         store=run_store,
+        github_provider=_get_gh,
         pipeline_factory=_pipeline,
         preflight_fn=_run_preflight,
+        rate_limit_fn=_cached_rate_limit,
     )
 
     def _active_run_progress(runs: list[ContributionRun]) -> dict[str, Any]:
+        ap = autopilot_ctrl.status()
+        workers = ap.get("active_workers") or []
         active = next((r for r in runs if r.status == RunStatus.RUNNING), None)
-        if active is None:
-            ap = autopilot_ctrl.status()
+        if active is None and not workers:
             phase = ap.get("phase") or "idle"
             return {
                 "active": bool(ap["running"] and phase in ("starting", "watching", "discovering", "solving")),
+                "worker_count": 0,
                 "run_id": None,
                 "repo_full_name": "",
                 "issue_number": None,
@@ -570,25 +819,34 @@ def create_dashboard_app(
                 "pr_url": "",
             }
 
-        recent = run_store.list_live_events(run_id=active.run_id, after_id=0, limit=5)
+        target_run_id = active.run_id if active is not None else workers[0]["run_id"]
+        recent = run_store.list_live_events(run_id=target_run_id, after_id=0, limit=5)
         latest = recent[-1] if recent else None
         stage = (latest or {}).get("stage") or "discover"
-        msg = (latest or {}).get("message") or active.issue_title or "Executing pipeline..."
-        pct = _STAGE_PROGRESS.get(stage, 20)
+        repo_name = active.repo_full_name if active is not None else workers[0]["repo_full_name"]
+        issue_num = active.issue_number if active is not None else workers[0]["issue_number"]
+        msg = (latest or {}).get("message") or (
+            active.issue_title if active is not None else workers[0]["issue_title"]
+        )
+        pct = _STAGE_PROGRESS.get(stage, 25)
         return {
             "active": True,
-            "run_id": active.run_id,
-            "repo_full_name": active.repo_full_name,
-            "issue_number": active.issue_number,
+            "worker_count": max(len(workers), 1 if active else 0),
+            "run_id": target_run_id,
+            "repo_full_name": repo_name,
+            "issue_number": issue_num,
             "stage": stage,
-            "agent_role": _STAGE_AGENT_ROLE.get(stage, "Agent"),
+            "agent_role": _STAGE_AGENT_ROLE.get(stage, "Antigravity Agent"),
             "percent": pct,
             "message": msg,
-            "started_at": active.created_at,
-            "repo_url": f"https://github.com/{active.repo_full_name}" if active.repo_full_name else "",
-            "issue_url": active.issue_url or (f"https://github.com/{active.repo_full_name}/issues/{active.issue_number}" if active.issue_number else ""),
-            "fork_url": f"https://github.com/{active.fork_full_name}" if active.fork_full_name else "",
-            "pr_url": active.pr_url or "",
+            "started_at": active.created_at if active is not None else workers[0].get("started_at"),
+            "repo_url": f"https://github.com/{repo_name}" if repo_name else "",
+            "issue_url": (
+                (active.issue_url if active is not None else "")
+                or (f"https://github.com/{repo_name}/issues/{issue_num}" if repo_name and issue_num else "")
+            ),
+            "fork_url": f"https://github.com/{active.fork_full_name}" if active and active.fork_full_name else "",
+            "pr_url": (active.pr_url if active else "") or "",
         }
 
     def _build_system_status(*, log_events: bool = False, runs: list[ContributionRun] | None = None) -> dict[str, Any]:
@@ -601,6 +859,15 @@ def create_dashboard_app(
         daily_spend = run_store.daily_spend_usd()
         open_prs = run_store.count_open_prs()
         forks_info = _cached_forks(force=log_events)
+        rate_limit = _cached_rate_limit(force=log_events)
+        capacity = assess_parallel_capacity(
+            requested_max=ap.get("max_workers") or cfg.max_parallel_workers,
+            docker_available=bool(checks_by_name.get("Docker Engine", False)),
+            core_remaining=rate_limit.get("core_remaining"),
+            search_remaining=rate_limit.get("search_remaining"),
+            graphql_remaining=rate_limit.get("graphql_remaining"),
+        )
+        resumable = run_store.list_resumable_runs(limit=25)
         reliability = {
             "overall_ok": bool(preflight.get("passed")) and not killed,
             "git_ok": checks_by_name.get("Git CLI", False),
@@ -615,6 +882,7 @@ def create_dashboard_app(
             "open_prs": open_prs,
             "max_open_prs": cfg.max_total_open_prs,
             "consecutive_errors": ap.get("consecutive_errors", 0),
+            "write_cooldown_sec": GLOBAL_WRITE_PACER.remaining_cooldown_sec(),
         }
         coordinator = {
             "brain": "Antigravity (agy)" if backends.get("agy") else ("Codex CLI" if backends.get("codex") else "Fallback"),
@@ -627,7 +895,11 @@ def create_dashboard_app(
             "backends": backends,
             "coordinator": coordinator,
             "forks": forks_info,
+            "github_rate_limit": rate_limit,
+            "capacity": capacity,
+            "resumable_count": len(resumable),
             "autopilot": ap,
+            "active_workers": ap.get("active_workers") or [],
             "reliability": reliability,
             "active_run_progress": _active_run_progress(run_list),
             "global_kill": killed,
@@ -668,7 +940,7 @@ def create_dashboard_app(
             if github is None and gh is not None and hasattr(gh, "close"):
                 gh.close()
 
-    app = FastAPI(title="OSS Contrib Engine", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="OSS Contrib Engine", version="0.6.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Any:
@@ -720,6 +992,36 @@ def create_dashboard_app(
     @app.post("/api/preflight")
     def trigger_preflight() -> dict[str, Any]:
         return _run_preflight(True)
+
+    @app.get("/api/history")
+    def history(limit: int = 200) -> dict[str, Any]:
+        return {
+            "items": run_store.history_entries(limit=min(max(1, limit), 500)),
+            "metrics": run_store.metrics_summary(),
+        }
+
+    @app.get("/api/forks")
+    def forks_and_resumable() -> dict[str, Any]:
+        forks_info = _cached_forks(force=False)
+        resumable = [
+            {
+                "run_id": r.run_id,
+                "repo_full_name": r.repo_full_name,
+                "issue_number": r.issue_number,
+                "issue_title": r.issue_title,
+                "status": r.status.value,
+                "fork_full_name": r.fork_full_name,
+                "error": r.error or "",
+                "issue_url": r.issue_url or (
+                    f"https://github.com/{r.repo_full_name}/issues/{r.issue_number}"
+                    if r.issue_number
+                    else f"https://github.com/{r.repo_full_name}"
+                ),
+                "updated_at": r.updated_at,
+            }
+            for r in run_store.list_resumable_runs(limit=25)
+        ]
+        return {"forks": forks_info, "resumable": resumable}
 
     @app.get("/api/live")
     def list_live(
@@ -785,17 +1087,21 @@ def create_dashboard_app(
     def stop_autopilot() -> dict[str, Any]:
         return autopilot_ctrl.stop()
 
+    @app.post("/api/autopilot/terminate")
+    def terminate_autopilot() -> dict[str, Any]:
+        return autopilot_ctrl.terminate()
+
     @app.post("/api/control/kill-switch")
     def set_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
         run_store.set_global_kill(req.enabled, reason=req.reason)
         if req.enabled:
-            autopilot_ctrl.stop()
+            autopilot_ctrl.terminate()
         active, reason = run_store.get_global_kill()
         run_store.append_live_event(
             source="autopilot",
             stage="gate",
             level="error" if active else "ok",
-            message=f"Global kill switch {'ARMED' if active else 'DISARMED'}: {reason or ''}",
+            message=f"Emergency Lock {'ARMED' if active else 'DISARMED'}: {reason or ''}",
         )
         return {"global_kill": active, "reason": reason}
 
@@ -832,10 +1138,25 @@ def create_dashboard_app(
             raise HTTPException(status_code=404, detail="Run not found")
         return run.model_dump()
 
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_single_run(run_id: str) -> dict[str, Any]:
+        counts = GLOBAL_CANCELLATION.terminate_run(run_id, store=run_store)
+        autopilot_ctrl._unregister_worker(run_id)
+        run_store.append_live_event(
+            run_id=run_id,
+            source="autopilot",
+            stage="gate",
+            level="warn",
+            message=f"Cancelled run {run_id} (killed {counts['processes']} proc, {counts['containers']} container).",
+        )
+        return {"cancelled": True, "run_id": run_id, **counts}
+
     def _run_background_task(req: RunRequest, job_id: str, backend_obj: Any) -> None:
+        GLOBAL_CANCELLATION.reset_global()
+        GLOBAL_CANCELLATION.clear_run(job_id)
         pipe = _pipeline()
         eff_unknown = (
-            cfg.allow_unknown_ai_policy
+            True
             if req.allow_unknown_ai_policy is None
             else req.allow_unknown_ai_policy
         )
@@ -1007,6 +1328,7 @@ def create_dashboard_app(
             if req.allow_unknown_ai_policy is None
             else req.allow_unknown_ai_policy
         )
+        GLOBAL_CANCELLATION.reset_global()
         if req.async_run:
             job_id = uuid.uuid4().hex[:10]
             placeholder = ContributionRun(

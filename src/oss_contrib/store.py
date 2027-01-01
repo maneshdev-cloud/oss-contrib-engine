@@ -585,12 +585,128 @@ class RunStore:
                 ),
             )
             row_id = int(cur.lastrowid or 0)
-            if row_id > 5000 and row_id % 500 == 0:
+            if row_id > 10000 and row_id % 500 == 0:
                 conn.execute(
                     "DELETE FROM live_events WHERE id <= ?",
-                    (row_id - 4000,),
+                    (row_id - 8000,),
                 )
             return row_id
+
+    def recover_interrupted_runs(self) -> int:
+        """Convert orphaned `running` runs from a crashed/stopped process into resumable `error` entries."""
+        now = utc_now_iso()
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT run_id, payload_json FROM runs WHERE status = ?",
+                (RunStatus.RUNNING.value,),
+            ).fetchall()
+            recovered = 0
+            for row in rows:
+                run = ContributionRun.model_validate_json(row["payload_json"])
+                run.status = RunStatus.ERROR
+                run.error = "Interrupted on prior shutdown; queued for automatic resume."
+                run.updated_at = now
+                conn.execute(
+                    "UPDATE runs SET status = ?, updated_at = ?, payload_json = ? WHERE run_id = ?",
+                    (run.status.value, now, run.model_dump_json(), run.run_id),
+                )
+                recovered += 1
+            conn.execute("DELETE FROM issue_locks")
+            return recovered
+
+    def mark_running_runs_terminated(
+        self,
+        *,
+        run_id: str | None = None,
+        reason: str = "Terminated by operator.",
+    ) -> int:
+        """Immediately mark running job(s) as closed/terminated and clear worker locks."""
+        now = utc_now_iso()
+        with self._session() as conn:
+            if run_id:
+                rows = conn.execute(
+                    "SELECT payload_json FROM runs WHERE run_id = ? AND status IN (?, ?)",
+                    (run_id, RunStatus.RUNNING.value, RunStatus.FORKED.value),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM runs WHERE status IN (?, ?)",
+                    (RunStatus.RUNNING.value, RunStatus.FORKED.value),
+                ).fetchall()
+            changed = 0
+            for row in rows:
+                run = ContributionRun.model_validate_json(row["payload_json"])
+                run.status = RunStatus.CLOSED
+                run.error = redact_secrets(reason)
+                run.updated_at = now
+                conn.execute(
+                    "UPDATE runs SET status = ?, updated_at = ?, payload_json = ? WHERE run_id = ?",
+                    (run.status.value, now, run.model_dump_json(), run.run_id),
+                )
+                if run.issue_number is not None:
+                    lock_key = f"{run.repo_full_name.lower()}#{int(run.issue_number)}"
+                    conn.execute("DELETE FROM issue_locks WHERE lock_key = ?", (lock_key,))
+                changed += 1
+            return changed
+
+    def list_resumable_runs(self, *, limit: int = 30) -> list[ContributionRun]:
+        """Return leftover, interrupted, or closed-before-merge runs eligible for priority resume."""
+        resumable_statuses = (
+            RunStatus.DISCOVERED.value,
+            RunStatus.FORKED.value,
+            RunStatus.ERROR.value,
+            RunStatus.FAILED_VERIFICATION.value,
+            RunStatus.CLOSED.value,
+        )
+        placeholders = ",".join("?" for _ in resumable_statuses)
+        with self._session() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT payload_json FROM runs
+                WHERE issue_number IS NOT NULL
+                  AND status IN ({placeholders})
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (*resumable_statuses, limit),
+            ).fetchall()
+        return [ContributionRun.model_validate_json(r["payload_json"]) for r in rows]
+
+    def history_entries(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Return durable contribution history with direct clickable GitHub URLs (`repo`, `issue`, `fork`, `pr`)."""
+        items: list[dict[str, Any]] = []
+        for r in self.list_runs(limit=limit):
+            repo_url = f"https://github.com/{r.repo_full_name}" if r.repo_full_name and ":" not in r.repo_full_name else ""
+            issue_url = r.issue_url or (
+                f"{repo_url}/issues/{r.issue_number}" if repo_url and r.issue_number else ""
+            )
+            fork_url = f"https://github.com/{r.fork_full_name}" if r.fork_full_name else ""
+            items.append(
+                {
+                    "run_id": r.run_id,
+                    "repo_full_name": r.repo_full_name,
+                    "issue_number": r.issue_number,
+                    "issue_title": r.issue_title,
+                    "status": r.status.value,
+                    "mode": r.mode.value,
+                    "backend": r.backend,
+                    "branch_name": r.branch_name,
+                    "fork_full_name": r.fork_full_name,
+                    "pr_number": r.pr_number,
+                    "pr_state": r.pr_state,
+                    "quality_score": r.quality.score if r.quality else None,
+                    "duration_sec": r.telemetry.total_duration_sec if r.telemetry else 0.0,
+                    "repo_url": repo_url,
+                    "issue_url": issue_url,
+                    "fork_url": fork_url,
+                    "pr_url": r.pr_url or "",
+                    "summary_title": r.summary.pr_title if r.summary else "",
+                    "error": r.error or "",
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+            )
+        return items
 
     def list_live_events(
         self,

@@ -29,7 +29,7 @@ from oss_contrib.git_ops import (
     slugify_branch,
 )
 from oss_contrib.github_client import GitHubAPIError
-from oss_contrib.live_log import bind_live_sink, emit_live
+from oss_contrib.live_log import GLOBAL_CANCELLATION, bind_live_sink, emit_live
 from oss_contrib.models import (
     AIPolicyStatus,
     ContributionRun,
@@ -47,6 +47,7 @@ from oss_contrib.policy import fetch_guidelines_from_github, load_guidelines_fro
 from oss_contrib.quality_gate import evaluate_contribution_quality
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import select_sandbox
+from oss_contrib.scheduler import GLOBAL_WRITE_PACER
 from oss_contrib.security import (
     detect_malicious_repo_behavior,
     detect_prompt_injection,
@@ -285,7 +286,9 @@ class ContributionPipeline:
         if self.on_progress is not None:
             self.on_progress(stage, cleaned)
 
-    def _assert_not_killed_or_paused(self, repo_full_name: str) -> None:
+    def _assert_not_killed_or_paused(self, repo_full_name: str, *, run_id: str = "") -> None:
+        if GLOBAL_CANCELLATION.is_cancelled(run_id):
+            raise RuntimeError("Run terminated by operator.")
         killed, kill_reason = self.store.get_global_kill()
         if killed:
             raise RuntimeError(f"Global kill switch active: {kill_reason}")
@@ -720,10 +723,11 @@ class ContributionPipeline:
                         return run
 
                 self._emit("fork", f"Forking {candidate.repo.full_name} and syncing {candidate.repo.default_branch}...")
-                fork_info = self.github.ensure_fork(
-                    candidate.repo.full_name,
-                    sync_branch=candidate.repo.default_branch,
-                )
+                with GLOBAL_WRITE_PACER.slot("fork"):
+                    fork_info = self.github.ensure_fork(
+                        candidate.repo.full_name,
+                        sync_branch=candidate.repo.default_branch,
+                    )
                 run.fork_full_name = fork_info.get("full_name")
                 fork_clone_url = fork_info.get("clone_url") or candidate.repo.clone_url
             branch_name = slugify_branch(
@@ -1420,12 +1424,13 @@ class ContributionPipeline:
                 return run
 
         with bind_live_sink(self.store, run_id=run.run_id, repo_full_name=run.repo_full_name):
-            self._assert_not_killed_or_paused(run.repo_full_name)
+            self._assert_not_killed_or_paused(run.repo_full_name, run_id=run.run_id)
             self._emit("push", f"Pushing branch {run.branch_name} to fork remote...")
-            ws.push_branch(
-                run.branch_name,
-                protected_branches={base_branch, "main", "master"},
-            )
+            with GLOBAL_WRITE_PACER.slot("push"):
+                ws.push_branch(
+                    run.branch_name,
+                    protected_branches={base_branch, "main", "master"},
+                )
             self.store.append_audit_event(
                 run_id=run.run_id,
                 action="push",
@@ -1433,21 +1438,22 @@ class ContributionPipeline:
                 input_summary=f"branch={run.branch_name} head={run.staged_commit_sha or ''}",
                 approval_status="approved" if run.mode == SubmissionMode.REVIEW_GATE else run.mode.value,
             )
-            self._assert_not_killed_or_paused(run.repo_full_name)
+            self._assert_not_killed_or_paused(run.repo_full_name, run_id=run.run_id)
             if existing_pr is not None:
                 pr = existing_pr
                 _record_event(run, "pr_reconciled", f"Reused existing PR #{pr['number']} idempotently.")
                 self._emit("pr", f"Reused existing PR #{pr['number']} idempotently.")
             else:
                 self._emit("pr", f"Creating {'draft ' if draft else ''}pull request on {run.repo_full_name} ({head_ref} -> {base_branch})...")
-                pr = self.github.create_pull_request(
-                    upstream_repo=run.repo_full_name,
-                    title=run.summary.pr_title,
-                    body=run.summary.pr_body,
-                    head=head_ref,
-                    base=base_branch,
-                    draft=draft,
-                )
+                with GLOBAL_WRITE_PACER.slot("create_pr"):
+                    pr = self.github.create_pull_request(
+                        upstream_repo=run.repo_full_name,
+                        title=run.summary.pr_title,
+                        body=run.summary.pr_body,
+                        head=head_ref,
+                        base=base_branch,
+                        draft=draft,
+                    )
                 self.store.append_audit_event(
                     run_id=run.run_id,
                     action="create_pr",

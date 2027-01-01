@@ -12,11 +12,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+
+from oss_contrib.live_log import GLOBAL_CANCELLATION, current_run_id
 
 _SENSITIVE_EXACT_KEYS = {
     "GITHUB_TOKEN",
@@ -149,6 +152,8 @@ def run_popen_with_timeout(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(args, **popen_kwargs)
+    active_rid = current_run_id()
+    GLOBAL_CANCELLATION.register_process(active_rid, proc)
     if stdin_text is not None and proc.stdin is not None:
         try:
             proc.stdin.write(stdin_text)
@@ -185,39 +190,47 @@ def run_popen_with_timeout(
     eof_count = 0
     deadline = time.monotonic() + float(timeout_sec)
     timed_out = False
+    cancelled = False
 
-    while eof_count < 2:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            kill_process_tree(proc)
-            break
-        try:
-            item = line_q.get(timeout=min(0.2, remaining))
-        except queue.Empty:
-            if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+    try:
+        while eof_count < 2:
+            if GLOBAL_CANCELLATION.is_cancelled(active_rid):
+                cancelled = True
+                kill_process_tree(proc)
                 break
-            continue
-        if item is None:
-            eof_count += 1
-        else:
-            collected.append(item)
-            if on_line is not None and item.strip():
-                on_line(item)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                kill_process_tree(proc)
+                break
+            try:
+                item = line_q.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                    break
+                continue
+            if item is None:
+                eof_count += 1
+            else:
+                collected.append(item)
+                if on_line is not None and item.strip():
+                    on_line(item)
 
-    if not timed_out:
-        remaining = max(0.5, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill_process_tree(proc)
-            proc.wait(timeout=5)
-    else:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if not timed_out and not cancelled:
+            remaining = max(0.5, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_tree(proc)
+                proc.wait(timeout=5)
+        else:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    finally:
+        GLOBAL_CANCELLATION.unregister_process(proc)
 
     t_out.join(timeout=1.0)
     t_err.join(timeout=1.0)
@@ -229,6 +242,9 @@ def run_popen_with_timeout(
                 on_line(extra)
 
     combined = "\n".join(collected).strip()
+    if cancelled:
+        combined = (combined + "\nTerminated by operator.").strip()
+        return 130, combined
     if timed_out:
         combined = (combined + f"\nTimed out after {timeout_sec}s").strip()
         return 124, combined
@@ -354,12 +370,20 @@ class DockerSandbox:
         except OSError:
             return False
 
-    def build_docker_args(self, command: str, *, cwd: Path) -> list[str]:
+    def build_docker_args(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        container_name: str | None = None,
+    ) -> list[str]:
         argv = split_safe_command(command, resolve_host_bin=False)
+        name_args = ["--name", container_name] if container_name else []
         return [
             "docker",
             "run",
             "--rm",
+            *name_args,
             "--network=none",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
@@ -400,15 +424,21 @@ class DockerSandbox:
     ) -> SandboxCommandResult:
         started = time.monotonic()
         cmd_str = " ".join(command) if isinstance(command, list) else command
-        args = self.build_docker_args(cmd_str, cwd=cwd)
-        rc, combined = run_popen_with_timeout(
-            args,
-            cwd=cwd,
-            env=build_scrubbed_env(),
-            timeout_sec=timeout_sec,
-            shell=False,
-            on_line=on_line,
-        )
+        cname = f"oss_sb_{uuid.uuid4().hex[:10]}"
+        args = self.build_docker_args(cmd_str, cwd=cwd, container_name=cname)
+        active_rid = current_run_id()
+        GLOBAL_CANCELLATION.register_container(active_rid, cname)
+        try:
+            rc, combined = run_popen_with_timeout(
+                args,
+                cwd=cwd,
+                env=build_scrubbed_env(),
+                timeout_sec=timeout_sec,
+                shell=False,
+                on_line=on_line,
+            )
+        finally:
+            GLOBAL_CANCELLATION.unregister_container(cname)
         elapsed = round(time.monotonic() - started, 3)
         tail = combined[-3000:] if len(combined) > 3000 else combined
         return SandboxCommandResult(

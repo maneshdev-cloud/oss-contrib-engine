@@ -68,9 +68,22 @@ powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "$Sc
     Write-Info "Installed Startup auto-start script at: $CmdPath"
 }
 
+function Get-DockerVersionSafe {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & docker version --format "{{.Server.Version}}" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) { return "$out".Trim() }
+        return ""
+    }
+    finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 # 3. Check or start Docker Desktop Linux engine
-$null = docker version --format "{{.Server.Version}}" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$verNow = Get-DockerVersionSafe
+if (-not $verNow) {
     if (-not (Test-Path $DockerExe)) {
         Write-Info "ERROR: Docker Desktop executable not found at $DockerExe"
         exit 1
@@ -82,8 +95,8 @@ if ($LASTEXITCODE -ne 0) {
     $Deadline = (Get-Date).AddSeconds($TimeoutSec)
     $Ready = $false
     while ((Get-Date) -lt $Deadline) {
-        $ver = docker version --format "{{.Server.Version}}" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $ver) {
+        $ver = Get-DockerVersionSafe
+        if ($ver) {
             Write-Info "Docker Desktop Linux engine ready (v$ver)"
             $Ready = $true
             break
@@ -92,10 +105,13 @@ if ($LASTEXITCODE -ne 0) {
     }
     if (-not $Ready) {
         if (Test-Path $DockerCli) {
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             & $DockerCli -SwitchLinuxEngine 2>$null | Out-Null
+            $ErrorActionPreference = $prev
             Start-Sleep -Seconds 5
-            $null = docker version --format "{{.Server.Version}}" 2>$null
-            if ($LASTEXITCODE -eq 0) { $Ready = $true }
+            $ver = Get-DockerVersionSafe
+            if ($ver) { $Ready = $true }
         }
     }
     if (-not $Ready) {
@@ -104,20 +120,23 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 else {
-    $ver = (docker version --format "{{.Server.Version}}" 2>$null)
-    Write-Info "Docker Desktop Linux engine already running (v$ver)"
+    Write-Info "Docker Desktop Linux engine already running (v$verNow)"
 }
 
 # 4. Ensure hardened offline verification image exists locally
 if (-not $SkipImageBuild) {
     $dockerfile = Join-Path $RepoRoot "Dockerfile.sandbox"
     if (Test-Path $dockerfile) {
-        $null = docker image inspect oss-contrib-sandbox:py312 2>$null
-        if ($LASTEXITCODE -ne 0) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $null = & docker image inspect oss-contrib-sandbox:py312 2>$null
+        $imgRc = $LASTEXITCODE
+        $ErrorActionPreference = $prev
+        if ($imgRc -ne 0) {
             Write-Info "Building hardened sandbox image oss-contrib-sandbox:py312..."
             Push-Location $RepoRoot
             try {
-                docker build -t oss-contrib-sandbox:py312 -f Dockerfile.sandbox . | Out-Null
+                & docker build -t oss-contrib-sandbox:py312 -f Dockerfile.sandbox . | Out-Null
                 if ($LASTEXITCODE -ne 0) {
                     Write-Info "WARNING: docker build oss-contrib-sandbox:py312 exited $LASTEXITCODE"
                 }

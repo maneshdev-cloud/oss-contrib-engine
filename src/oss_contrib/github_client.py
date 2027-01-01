@@ -75,21 +75,31 @@ def validate_repo_full_name(repo_full_name: str) -> str:
     return cleaned
 
 
-def find_gh_executable() -> str | None:
-    """Locate the GitHub CLI executable on PATH or standard install locations."""
-    on_path = shutil.which("gh")
-    if on_path:
-        return on_path
-    candidates = [
+def _candidate_gh_executables() -> list[str]:
+    """Return candidate GitHub CLI binaries, preferring direct installs over plugin shims."""
+    candidates: list[str] = []
+    preferred = [
         r"C:\Program Files\GitHub CLI\gh.exe",
         r"C:\Program Files (x86)\GitHub CLI\gh.exe",
         "/usr/bin/gh",
         "/opt/homebrew/bin/gh",
     ]
-    for candidate in candidates:
-        if Path(candidate).exists():
-            return candidate
-    return None
+    for path in preferred:
+        if Path(path).exists() and path not in candidates:
+            candidates.append(path)
+    on_path = shutil.which("gh")
+    if on_path and on_path not in candidates:
+        if "plugin_cli_shims" in on_path.lower():
+            candidates.append(on_path)
+        else:
+            candidates.insert(0, on_path)
+    return candidates
+
+
+def find_gh_executable() -> str | None:
+    """Locate the primary GitHub CLI executable on the system."""
+    candidates = _candidate_gh_executables()
+    return candidates[0] if candidates else None
 
 
 def resolve_github_token(explicit_token: str | None = None) -> str | None:
@@ -100,8 +110,7 @@ def resolve_github_token(explicit_token: str | None = None) -> str | None:
         val = os.environ.get(env_key)
         if val and val.strip():
             return val.strip()
-    gh_bin = find_gh_executable()
-    if gh_bin:
+    for gh_bin in _candidate_gh_executables():
         try:
             res = subprocess.run(
                 [gh_bin, "auth", "token"],
@@ -113,7 +122,7 @@ def resolve_github_token(explicit_token: str | None = None) -> str | None:
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
         except OSError:
-            pass
+            continue
     return None
 
 
@@ -308,6 +317,24 @@ class GitHubClient:
         """Return the login handle of the authenticated GitHub account."""
         data = self._request("GET", "/user")
         return str(data["login"])
+
+    def get_rate_limit(self) -> dict[str, int]:
+        """Return live GitHub core, search, and GraphQL remaining API quota."""
+        data = self._request("GET", "/rate_limit")
+        resources = data.get("resources") if isinstance(data, dict) else {}
+        core = (resources or {}).get("core") or {}
+        search = (resources or {}).get("search") or {}
+        graphql = (resources or {}).get("graphql") or {}
+        return {
+            "core_limit": int(core.get("limit") or 5000),
+            "core_remaining": int(core.get("remaining") or 0),
+            "core_reset": int(core.get("reset") or 0),
+            "search_limit": int(search.get("limit") or 30),
+            "search_remaining": int(search.get("remaining") or 0),
+            "search_reset": int(search.get("reset") or 0),
+            "graphql_limit": int(graphql.get("limit") or 5000),
+            "graphql_remaining": int(graphql.get("remaining") or 0),
+        }
 
     def list_user_forks(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """List authenticated user's existing GitHub forks alongside parent upstream metadata."""
