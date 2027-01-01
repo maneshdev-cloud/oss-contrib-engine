@@ -166,9 +166,10 @@ def evaluate_repo_worthiness(
         if guidelines.ai_policy in (
             AIPolicyStatus.EXPLICITLY_ALLOWED,
             AIPolicyStatus.DISCLOSURE_REQUIRED,
+            AIPolicyStatus.RESTRICTED,
         ):
-            score += 15
-            pros.append(f"Governance documents clear AI policy ({guidelines.ai_policy.value})")
+            score += 10 if guidelines.ai_policy == AIPolicyStatus.RESTRICTED else 15
+            pros.append(f"Governance documents AI policy ({guidelines.ai_policy.value})")
         elif guidelines.found_files:
             pros.append(f"Governance files parsed cleanly ({len(guidelines.found_files)} file(s); silent on AI)")
         else:

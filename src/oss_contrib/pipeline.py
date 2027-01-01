@@ -61,6 +61,7 @@ from oss_contrib.scheduler import GLOBAL_WRITE_PACER
 from oss_contrib.security import (
     detect_malicious_repo_behavior,
     detect_prompt_injection,
+    scan_repo_advisory_warnings,
     scan_with_betterleaks,
     scan_with_osv,
     verify_git_directory_integrity,
@@ -1040,6 +1041,8 @@ class ContributionPipeline:
             self.store.refresh_repo_lock(candidate.repo.full_name, assigned_run_id)
 
             malware_hits = detect_malicious_repo_behavior(work_dir)
+            for adv_warn in scan_repo_advisory_warnings(work_dir):
+                _record_event(run, "security_warning", redact_secrets(adv_warn))
             if malware_hits:
                 reason = "Malicious/credential-harvesting repository behavior detected: " + "; ".join(malware_hits[:3])
                 self.store.block_repo(candidate.repo.full_name, reason)
@@ -1628,10 +1631,16 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
+            restrict_review = bool(
+                guidelines
+                and set(guidelines.ai_policy_conditions)
+                & {"human_review_required", "no_bot_author", "public_domain_license"}
+            )
             if (
                 effective_mode == SubmissionMode.REVIEW_GATE
                 or diff_check.requires_human_approval
                 or dco_or_cla_requires_approval
+                or restrict_review
             ):
                 run.status = RunStatus.AWAITING_APPROVAL
                 gate_reasons: list[str] = []
@@ -1639,6 +1648,8 @@ class ContributionPipeline:
                     gate_reasons.append(f"High-risk files touched ({', '.join(diff_check.high_risk_files)})")
                 if dco_or_cla_requires_approval:
                     gate_reasons.append("DCO Signed-off-by / CLA requires explicit human approval (`D05`)")
+                if restrict_review:
+                    gate_reasons.append("Repository RESTRICTED AI policy requires human review before PR submission")
                 gate_msg = "; ".join(gate_reasons) if gate_reasons else "Staged for human approval before pushing/PR."
                 run.pending_summary = "Pending: Your Approve PR decision"
                 _record_event(run, "gate", gate_msg)

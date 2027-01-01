@@ -1,5 +1,17 @@
 # Changelog
 
+## 2027-01-02 — Steps 5–6: Policy classifier upgrades (`RESTRICTED`, agent-file weak allow, no README false-ambiguous), scoped malware scan, and PR-as-issue manifest validation
+- **What changed:**
+  - Added `AIPolicyStatus.RESTRICTED` (`"restricted"`) and `ai_policy_conditions` on `RepoGuidelines` (`src/oss_contrib/models.py`), parsing machine-checkable conditions (`max_open_ai_prs:1`, `title_prefix:[AI]`, `required_commit_trailer:ai-assisted-by`, `no_bot_coauthor`, `no_bot_author`, `human_review_required`, `public_domain_license`, `linked_issue_required`) in `src/oss_contrib/policy.py`, and enforcing `[AI]` title prefix, trailer rules, `no_bot_coauthor`, and `REVIEW_GATE` human approval in `explainer.py` and `pipeline.py`.
+  - Removed bare `\b(ai|claude)\b` fallback over `README.md` product descriptions (`README.md` only scanned if it has an explicit contributing/AI section), treated `CLAUDE.md`/`AGENTS.md`/`.cursorrules` presence without bans as a weak allow signal (`EXPLICITLY_ALLOWED`), and extended `_AI_DISCLOSURE_PATTERNS` (`clearly marked`).
+  - Scoped `detect_malicious_repo_behavior` (`src/oss_contrib/security.py`) to engine-executed files (`setup.py`, `setup.cfg`, `pyproject.toml`, `conftest.py`, `package.json`, `Makefile`, `test_*.py`/`*_test.py`, `.github/workflows/*.yml`, or modified files) and added `scan_repo_advisory_warnings` for `.devcontainer/*.sh` and dev-setup scripts (`pipeline.py` records non-blocking `security_warning` events).
+  - Added `validate_replay_manifest` (`src/oss_contrib/eval_bench.py`) rejecting PR-as-issue entries and removed `google__uuid-172` from `benchmarks/validated/verified_instances.json`.
+  - Added fast tests in `tests/test_policy.py` and `tests/test_replay_fast.py`.
+- **Why:**
+  - Eliminate false `AMBIGUOUS` blocks on product READMEs and `CLAUDE.md`/`AGENTS.md` files, model conditional AI policies as `RESTRICTED` instead of bans, prevent `.devcontainer` shell pipes from blocking clean repos like `pallets/markupsafe-507`, and reject PR-as-issue replay manifests at load time.
+- **How tested:**
+  - Observed TDD RED on `tests/test_policy.py` and `tests/test_replay_fast.py`, verified GREEN (`16/16`), re-audited all 11 blocked repos and `pallets/markupsafe-507`, and ran `ruff check src tests` + default `-m fast` suite.
+
 ## 2027-01-02 — Steps 2–3: Narrow `agy` solve permissions (`--settings` allowlist) and `replay --skip-policy-triage`
 - **What changed:**
   - Updated `AgyCliBackend.build_command` (`src/oss_contrib/agent_backends.py`) so `--mode accept-edits` passes a per-session `--settings` JSON restricting shell commands to a narrow allowlist (`python`, `python3`, `pytest`, `ruff`, `mypy`, `go test`, `node --test`, read-only `git status|diff|grep|log|show`) with explicit denies (`curl`, `wget`, `ssh`, `scp`, `git push`, `gh`, `rm -rf`, `sudo`, `Invoke-WebRequest`, `Invoke-RestMethod`), while never passing `--dangerously-skip-permissions`. Plan/triage/policy calls keep `--sandbox` with zero solve permissions.

@@ -100,7 +100,7 @@ _AI_BAN_PATTERNS = [
 
 _AI_DISCLOSURE_PATTERNS = [
     re.compile(r"\bdisclos\w*\b.*\b(?:ai|llms?|copilot|claude|chatgpt|agent)\b", re.IGNORECASE),
-    re.compile(r"\b(?:ai|llms?)[-\s]?(?:assisted|assistance|tools?)\b.*\b(?:disclos\w*|noted|mention\w*|stated|say\s+so)\b", re.IGNORECASE),
+    re.compile(r"\b(?:ai|llms?)[-\s]?(?:assisted|assistance|tools?|commits?)\b.*\b(?:disclos\w*|noted|mention\w*|stated|say\s+so|clearly\s+marked)\b", re.IGNORECASE),
     re.compile(r"\bif\s+(?:you\s+)?used?\s+an?\s+(?:ai|llms?|copilot|claude|chatgpt)\b[^\n]{0,70}\b(?:say\s+so|disclos\w*|mention|note|state|indicate)\b", re.IGNORECASE),
     re.compile(r"\b(?:ai|llm)[-\s]+(?:prs?|pull\s+requests?|code|contributions?)\b[^\n]{0,60}\bdisclos\w*\b", re.IGNORECASE),
     re.compile(r"\bgenerated[-\s]?by\b.*\b(?:ai|llm)\b", re.IGNORECASE),
@@ -111,20 +111,74 @@ _AI_ALLOWED_PATTERNS = [
     re.compile(r"\bai\s+welcome\b", re.IGNORECASE),
 ]
 
-_AMBIGUOUS_AI_MENTION_RE = re.compile(
-    r"\b(?:ai|llm|llms|chatgpt|copilot|claude|generative\s+ai|large\s+language\s+models?|vibe[- ]?cod\w*|ai[- ]?assisted|ai[- ]?generated|ai\s+tools?)\b",
-    re.IGNORECASE,
-)
+_AMBIGUOUS_AI_RULE_PATTERNS = [
+    re.compile(r"\b(?:generally\s+discourage|discourage)\b[^\n]{0,80}\b(?:ai|llms?|copilot|chatgpt|claude)\b[^\n]{0,80}\bunless\b", re.IGNORECASE),
+    re.compile(r"\b(?:(?:ai|llm)\s+policy|(?:stance|policy|rules?|approach)\s+(?:on|toward|for|regarding)\s+(?:ai|llms?|copilot|chatgpt|claude))\b[^\n]{0,70}\b(?:under\s+(?:maintainer\s+)?discussion|evolving|unclear|depends?|tbd|case[-\s]by[-\s]case)\b", re.IGNORECASE),
+]
 
-_SILENT_NON_POLICY_AI_RE = re.compile(
-    r"\b(?:nothing\s+about\s+(?:ai|llms?)|no\s+specific\s+(?:ai|llm)\s+(?:policy|rules?))\b",
-    re.IGNORECASE,
-)
+_AGENT_INSTRUCTION_FILES = {"claude.md", "agents.md", ".cursorrules"}
+
+_RESTRICTED_CONDITION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"\b(?:do\s+not\s+open\s+more\s+than\s+one|no\s+more\s+than\s+one|at\s+most\s+one)\b[^\n]{0,60}\b(?:ai|issue|pull\s+request|pr)\b", re.IGNORECASE),
+        "max_open_ai_prs:1",
+    ),
+    (
+        re.compile(r"\btitle\b[^\n]{0,60}\bprefixed\s+with\b[^\n]{0,40}\[AI\]", re.IGNORECASE),
+        "title_prefix:[AI]",
+    ),
+    (
+        re.compile(r"\b(?:ai-generated-with|ai-assisted-by)\s*:", re.IGNORECASE),
+        "required_commit_trailer:ai-assisted-by",
+    ),
+    (
+        re.compile(r"\b(?:no\s+llm\s+bots?\s+in\s+`?co-authored-by|remove\s+any\s+llm\s+co-author)\b", re.IGNORECASE),
+        "no_bot_coauthor",
+    ),
+    (
+        re.compile(r"\b(?:author\s+of\s+(?:the\s+)?commits?\s+and\s+(?:the\s+)?pr\s+must\s+be\s+a\s+person|has\s+an\s+ai\s+agent\s+or\s+a\s+bot\s+as\s+an\s+author)\b", re.IGNORECASE),
+        "no_bot_author",
+    ),
+    (
+        re.compile(r"\b(?:no\s+unsupervised\s+agentic\s+tools|accept\s+contributions\s+made\s+with\s+the\s+help\s+of\s+ai[^\n]{0,80}do\s+not\s+accept\s+automated|review\s+issues\s+or\s+pull\s+requests\s+before\s+submitting|without\s+a\s+responsible\s+person|take\s+full\s+ownership)\b", re.IGNORECASE),
+        "human_review_required",
+    ),
+    (
+        re.compile(r"\blicense\s+all\s+your\s+contributions\s+as\s+public\s+domain\b", re.IGNORECASE),
+        "public_domain_license",
+    ),
+    (
+        re.compile(r"\b(?:links?\s+to\s+a\s+valid\s+issue|no\s+issue,\s+no\s+pr)\b", re.IGNORECASE),
+        "linked_issue_required",
+    ),
+]
+
+
+def _extract_restricted_conditions(
+    scan_sources: list[tuple[str, str]],
+) -> tuple[list[str], list[str], str]:
+    conditions: list[str] = []
+    evidence: list[str] = []
+    first_src = ""
+    for spath, scontent in scan_sources:
+        for line in scontent.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            for pat, cond in _RESTRICTED_CONDITION_PATTERNS:
+                if pat.search(stripped):
+                    if cond not in conditions:
+                        conditions.append(cond)
+                    if stripped not in evidence:
+                        evidence.append(stripped)
+                    if not first_src:
+                        first_src = spath
+    return conditions, evidence, first_src
 
 _POLICY_CACHE_LOCK = threading.Lock()
 _POLICY_CLASSIFICATION_CACHE: dict[
     tuple[str, str],
-    tuple[AIPolicyStatus, list[str], str, int],
+    tuple[AIPolicyStatus, list[str], str, int, list[str]],
 ] = {}
 
 
@@ -404,9 +458,9 @@ def build_ai_policy_classifier(
             return None
         prompt = (
             f"Classify repository `{repo_full_name}`'s policy on AI/LLM contributions strictly from these governance files.\n"
-            "Valid statuses: EXPLICIT_BAN, DISCLOSURE_REQUIRED, EXPLICITLY_ALLOWED, SILENT, AMBIGUOUS.\n"
+            "Valid statuses: EXPLICIT_BAN, RESTRICTED, DISCLOSURE_REQUIRED, EXPLICITLY_ALLOWED, SILENT, AMBIGUOUS.\n"
             "Return ONLY raw JSON matching:\n"
-            '{"status": "EXPLICIT_BAN|DISCLOSURE_REQUIRED|EXPLICITLY_ALLOWED|SILENT|AMBIGUOUS", '
+            '{"status": "EXPLICIT_BAN|RESTRICTED|DISCLOSURE_REQUIRED|EXPLICITLY_ALLOWED|SILENT|AMBIGUOUS", '
             '"evidence_quote": "EXACT verbatim substring from the files (empty only if SILENT)", '
             '"source_file": "exact filename containing evidence_quote", "confidence": 0-100}\n\n'
             f"{joined}"
@@ -515,6 +569,7 @@ def _map_status_token(raw_status: str) -> AIPolicyStatus | None:
     cleaned = raw_status.strip().upper()
     mapping = {
         "EXPLICIT_BAN": AIPolicyStatus.EXPLICIT_BAN,
+        "RESTRICTED": AIPolicyStatus.RESTRICTED,
         "DISCLOSURE_REQUIRED": AIPolicyStatus.DISCLOSURE_REQUIRED,
         "EXPLICITLY_ALLOWED": AIPolicyStatus.EXPLICITLY_ALLOWED,
         "SILENT": AIPolicyStatus.SILENT,
@@ -557,45 +612,96 @@ def analyze_guidelines_texts(
             policy_texts.append((path, content))
 
     combined = "\n".join(content for _, content in policy_texts)
-    # Scan every governance file plus full README texts for AI policy rules
-    ai_scan_sources: list[tuple[str, str]] = [*policy_texts]
-    seen_scan_paths = {p for p, _ in policy_texts}
+    # Scan governance rule sections ONLY (README product prose never creates a verdict)
+    ai_scan_sources: list[tuple[str, str]] = [
+        (p, c) for p, c in policy_texts if not Path(p).name.upper().startswith("README")
+    ]
     for rp, rcontent in readme_full:
-        if rp not in seen_scan_paths:
-            ai_scan_sources.append((rp, rcontent))
-        else:
-            # Ensure full README is scanned even if only ## Contributing was extracted
-            ai_scan_sources = [(p, rcontent if p == rp else c) for p, c in ai_scan_sources]
+        sec = _extract_readme_contribute_section(rcontent)
+        if sec:
+            ai_scan_sources.append((rp, sec))
 
     gov_hash = compute_governance_hash(texts)
     evidence: list[str] = []
     source_file = ""
     confidence = 100
+    conditions: list[str] = []
     ai_policy: AIPolicyStatus | None = None
 
-    # 1. Regex ban backstop ALWAYS wins ties -> EXPLICIT_BAN
-    for spath, scontent in ai_scan_sources:
-        for line in scontent.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if any(pat.search(stripped) for pat in _AI_BAN_PATTERNS):
-                ai_policy = AIPolicyStatus.EXPLICIT_BAN
-                evidence.append(stripped)
-                if not source_file:
-                    source_file = spath
+    # 1. Extract machine-checkable RESTRICTED conditions first (repos explicitly allowing AI under rules)
+    conds, cond_ev, cond_src = _extract_restricted_conditions(ai_scan_sources)
+    has_conditional_allow = (
+        len(conds) >= 2
+        and not any(
+            re.search(r"\b(?:prohibited|strictly\s+forbidden|ban(?:ned)?|not\s+accepted)\b", sc, re.IGNORECASE)
+            for _, sc in ai_scan_sources
+        )
+    ) or any(
+        re.search(
+            r"\b(?:accept\s+contributions\s+made\s+with\s+the\s+help\s+of\s+ai|may\s+still\s+submit|instructions\s+for\s+(?:ai\s+agents|humans\s+using\s+ai)|help\s+from\s+ai\s+is\s+permitted)\b",
+            sc,
+            re.IGNORECASE,
+        )
+        for _, sc in ai_scan_sources
+    )
+    if conds and has_conditional_allow:
+        ai_policy = AIPolicyStatus.RESTRICTED
+        conditions = conds
+        evidence = cond_ev
+        source_file = cond_src
+
+    # 2. Regex explicit-ban backstop wins ties unless conditional-allow + restricted rules matched
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if any(pat.search(stripped) for pat in _AI_BAN_PATTERNS):
+                    ai_policy = AIPolicyStatus.EXPLICIT_BAN
+                    evidence.append(stripped)
+                    if not source_file:
+                        source_file = spath
+
+    if ai_policy is None and conds:
+        ai_policy = AIPolicyStatus.RESTRICTED
+        conditions = conds
+        evidence = cond_ev
+        source_file = cond_src
 
     cache_key = (repo_full_name.strip().lower(), gov_hash)
     if ai_policy is None and not force_refresh:
         with _POLICY_CACHE_LOCK:
             cached = _POLICY_CLASSIFICATION_CACHE.get(cache_key)
         if cached is not None:
-            ai_policy, cached_ev, source_file, confidence = cached
+            ai_policy, cached_ev, source_file, confidence, cached_conds = cached
             evidence = list(cached_ev)
+            conditions = list(cached_conds)
 
-    # 2. LLM classifier over all governance files with strict verbatim substring verification
+    # 3. Deterministic disclosure / allow / explicit-ambiguous rules before LLM
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if stripped and any(pat.search(stripped) for pat in _AI_DISCLOSURE_PATTERNS):
+                    ai_policy = AIPolicyStatus.DISCLOSURE_REQUIRED
+                    evidence.append(stripped)
+                    if not source_file:
+                        source_file = spath
+
+    if ai_policy is None:
+        for spath, scontent in ai_scan_sources:
+            for line in scontent.splitlines():
+                stripped = line.strip()
+                if stripped and any(pat.search(stripped) for pat in _AI_ALLOWED_PATTERNS):
+                    ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
+                    evidence.append(stripped)
+                    if not source_file:
+                        source_file = spath
+
+    # 4. LLM classifier when regexes couldn't decide, with strict verbatim quote verification
     if ai_policy is None and llm_classifier is not None and ai_scan_sources:
-        llm_texts = {p: c for p, c in texts.items() if p in {sp for sp, _ in ai_scan_sources} or ".github/" in p.lower()}
+        llm_texts = {p: c for p, c in ai_scan_sources if c.strip()}
         raw_res = llm_classifier(repo_full_name, llm_texts)
         if isinstance(raw_res, dict):
             mapped = _map_status_token(str(raw_res.get("status") or ""))
@@ -608,13 +714,13 @@ def analyze_guidelines_texts(
             raw_src = str(raw_res.get("source_file") or "").strip()
 
             if mapped == AIPolicyStatus.SILENT:
-                has_ambig_mention = any(
-                    _AMBIGUOUS_AI_MENTION_RE.search(line)
-                    and not _SILENT_NON_POLICY_AI_RE.search(line)
+                has_ambig_rule = any(
+                    pat.search(line)
                     for _, sc in ai_scan_sources
                     for line in sc.splitlines()
+                    for pat in _AMBIGUOUS_AI_RULE_PATTERNS
                 )
-                if conf_val >= 70 and not has_ambig_mention:
+                if conf_val >= 70 and not has_ambig_rule:
                     ai_policy = AIPolicyStatus.SILENT
                     confidence = conf_val
                     source_file = raw_src
@@ -637,41 +743,27 @@ def analyze_guidelines_texts(
                     else:
                         ai_policy = mapped
 
-    # 3. Deterministic fallback when regex ban didn't fire and LLM classifier wasn't used or was rejected
+    # 5. Explicit hedged-rule fallback (no bare \b(ai|claude)\b fallback!)
     if ai_policy is None:
         for spath, scontent in ai_scan_sources:
             for line in scontent.splitlines():
                 stripped = line.strip()
-                if stripped and any(pat.search(stripped) for pat in _AI_DISCLOSURE_PATTERNS):
-                    ai_policy = AIPolicyStatus.DISCLOSURE_REQUIRED
-                    evidence.append(stripped)
-                    if not source_file:
-                        source_file = spath
-
-    if ai_policy is None:
-        for spath, scontent in ai_scan_sources:
-            for line in scontent.splitlines():
-                stripped = line.strip()
-                if stripped and any(pat.search(stripped) for pat in _AI_ALLOWED_PATTERNS):
-                    ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
-                    evidence.append(stripped)
-                    if not source_file:
-                        source_file = spath
-
-    if ai_policy is None:
-        for spath, scontent in ai_scan_sources:
-            for line in scontent.splitlines():
-                stripped = line.strip()
-                if (
-                    stripped
-                    and _AMBIGUOUS_AI_MENTION_RE.search(stripped)
-                    and not _SILENT_NON_POLICY_AI_RE.search(stripped)
-                ):
+                if stripped and any(pat.search(stripped) for pat in _AMBIGUOUS_AI_RULE_PATTERNS):
                     ai_policy = AIPolicyStatus.AMBIGUOUS
                     evidence.append(stripped)
                     confidence = 50
                     if not source_file:
                         source_file = spath
+
+    # 6. Weak allow signal for CLAUDE.md / AGENTS.md / .cursorrules when no ban/restriction found
+    if ai_policy is None:
+        for spath, _ in ai_scan_sources:
+            if Path(spath).name.lower() in _AGENT_INSTRUCTION_FILES:
+                ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
+                evidence = [f"Agent instruction file present: {spath}"]
+                source_file = spath
+                confidence = 75
+                break
 
     if ai_policy is None:
         ai_policy = AIPolicyStatus.SILENT
@@ -683,6 +775,7 @@ def analyze_guidelines_texts(
                 list(evidence[:10]),
                 source_file,
                 confidence,
+                list(conditions),
             )
 
     requires_assignment = any(pat.search(combined) for pat in _ASSIGNMENT_PATTERNS)
@@ -706,6 +799,7 @@ def analyze_guidelines_texts(
         ai_policy_evidence=evidence[:10],
         ai_policy_source_file=source_file,
         ai_policy_confidence=confidence,
+        ai_policy_conditions=conditions,
         governance_hash=gov_hash,
         needs_human_review=(ai_policy == AIPolicyStatus.AMBIGUOUS),
         requires_issue_assignment=requires_assignment,

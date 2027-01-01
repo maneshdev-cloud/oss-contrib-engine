@@ -182,9 +182,18 @@ def build_contribution_summary(
         conventional=conventional,
         issue_labels=issue_labels,
     )
+    conds = set(guidelines.ai_policy_conditions) if guidelines else set()
+    if "title_prefix:[AI]" in conds and not pr_title.startswith(("[AI]", "🤖")):
+        pr_title = f"[AI] {pr_title}"[:72].strip()
     commit_message = pr_title
     if issue_number is not None:
         commit_message = f"{pr_title}\n\nCloses #{issue_number}"
+    if "no_bot_coauthor" not in conds:
+        for c in conds:
+            if c.startswith("required_commit_trailer:"):
+                trailer = c.split(":", 1)[1].strip()
+                commit_message = f"{commit_message}\n{trailer}: oss-contrib-engine"
+                break
 
     files_bullets = "\n".join(f"- `{path}`" for path in diff_check.files_changed)
     verif_block = _render_verification_block(verification)
@@ -192,7 +201,8 @@ def build_contribution_summary(
 
     disclosure_required = bool(
         guidelines
-        and guidelines.ai_policy in (AIPolicyStatus.DISCLOSURE_REQUIRED, AIPolicyStatus.SILENT)
+        and guidelines.ai_policy
+        in (AIPolicyStatus.DISCLOSURE_REQUIRED, AIPolicyStatus.SILENT, AIPolicyStatus.RESTRICTED)
     )
     disclosure_block = ""
     if include_ai_disclosure or disclosure_required:

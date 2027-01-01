@@ -24,9 +24,10 @@ class SubmissionMode(str, Enum):
 
 
 class AIPolicyStatus(str, Enum):
-    """Five-state classification of a repository's stance on AI/automated contributions."""
+    """Classification of a repository's stance on AI/automated contributions."""
 
     EXPLICIT_BAN = "explicit_ban"
+    RESTRICTED = "restricted"
     DISCLOSURE_REQUIRED = "disclosure_required"
     EXPLICITLY_ALLOWED = "explicitly_allowed"
     SILENT = "silent"
@@ -194,6 +195,7 @@ class RepoGuidelines(BaseModel):
     ai_policy_evidence: list[str] = Field(default_factory=list)
     ai_policy_source_file: str = ""
     ai_policy_confidence: int = 100
+    ai_policy_conditions: list[str] = Field(default_factory=list)
     governance_hash: str = ""
     needs_human_review: bool = False
     requires_issue_assignment: bool = False

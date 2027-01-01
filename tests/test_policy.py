@@ -161,10 +161,106 @@ def test_ai_policy_required_table_and_real_world_variants():
         ("AI agents and automated PRs are welcome here.", AIPolicyStatus.EXPLICITLY_ALLOWED),
         ("We generally discourage Copilot unless a maintainer pre-approves the approach.", AIPolicyStatus.AMBIGUOUS),
         ("Install with pip install -e . and run black before pushing.", AIPolicyStatus.SILENT),
+        # Ban safety checks (must never miss a real ban)
+        ("We do not accept PRs assisted by AI.", AIPolicyStatus.EXPLICIT_BAN),
+        ("Do not submit LLM-generated code.", AIPolicyStatus.EXPLICIT_BAN),
+        ("No AI PRs allowed in this repo.", AIPolicyStatus.EXPLICIT_BAN),
     ]
     for idx, (text, expected) in enumerate(cases):
         g = analyze_guidelines_texts(f"org/case-{idx}", {"CONTRIBUTING.md": text + "\n"})
         assert g.ai_policy == expected, f"Failed for case {idx}: {text!r} -> got {g.ai_policy}"
+
+
+def test_readme_never_triggers_ambiguous_and_agent_files_act_as_weak_allow():
+    # Step 5a: README product descriptions must never create AMBIGUOUS
+    for repo, readme in (
+        ("colombo-77/Trapman", "**An endless honeypot maze for AI attack agents**.\n"),
+        ("brunnojob/cifuse", "- Runs offline after loading. No backend, account, AI key or deps.\n"),
+        ("brunnojob/patchscope", "Analysis runs locally without AI or API keys.\n"),
+    ):
+        g = analyze_guidelines_texts(repo, {"README.md": readme})
+        assert g.ai_policy == AIPolicyStatus.SILENT, f"{repo} got {g.ai_policy}"
+
+    # Step 5b: CLAUDE.md / AGENTS.md / .cursorrules without ban or restriction act as weak allow
+    for repo, fname, content in (
+        ("chardet/chardet", "CLAUDE.md", "# CLAUDE.md\nRun pytest -q before pushing.\n"),
+        ("dateutil/dateutil", "AGENTS.md", "# Instructions for AI agents\nRun pytest.\n"),
+        ("ferboiar/timon", "CLAUDE.md", "# Timon - instrucciones para Claude Code\nUse node --test.\n"),
+        ("org/cursor", ".cursorrules", "Prefer small focused diffs.\n"),
+    ):
+        g = analyze_guidelines_texts(repo, {fname: content})
+        assert g.ai_policy == AIPolicyStatus.EXPLICITLY_ALLOWED, f"{repo} ({fname}) got {g.ai_policy}"
+
+
+def test_restricted_policy_conditions_for_bottle_requests_tabulate_and_tqdm():
+    from oss_contrib.explainer import build_contribution_summary
+    from oss_contrib.models import DiffCheckResult, VerificationReport
+
+    bottle_agents = (
+        "- The title of issues or pull requests MUST be prefixed with `🤖` or `[AI]`.\n"
+        "- Commit messages MUST disclose AI usage in their commit message, preferrable with an `ai-assisted-by:` line.\n"
+        "- Explicitly license all your contributions as public domain.\n"
+        "- Review issues or pull requests before submitting them.\n"
+        "- Do not open more than one AI generated or assisted issue or pull request at a time.\n"
+    )
+    gb = analyze_guidelines_texts("bottlepy/bottle", {"AGENTS.md": bottle_agents})
+    assert gb.ai_policy == AIPolicyStatus.RESTRICTED
+    assert "max_open_ai_prs:1" in gb.ai_policy_conditions
+    assert "title_prefix:[AI]" in gb.ai_policy_conditions
+    assert "required_commit_trailer:ai-assisted-by" in gb.ai_policy_conditions
+    assert "public_domain_license" in gb.ai_policy_conditions
+    assert gb.is_eligible_for_automation()[0] is True
+
+    requests_policy = (
+        "No LLM bots in `Co-authored-by:`s.\n"
+        "Absolutely **no** unsupervised agentic tools like OpenClaw.\n"
+        "If you used LLM tools during development, you may still submit – but you must remove any LLM co-author tags and take full ownership of every line.\n"
+    )
+    gr = analyze_guidelines_texts("psf/requests", {".github/AI_POLICY.md": requests_policy})
+    assert gr.ai_policy == AIPolicyStatus.RESTRICTED
+    assert "no_bot_coauthor" in gr.ai_policy_conditions
+    assert "human_review_required" in gr.ai_policy_conditions
+
+    tabulate_contrib = (
+        "5. **A person must be the author.** We accept contributions made with the help of AI. We do not accept automated contributions.\n"
+        "- We may reject a contribution that has an AI agent or a bot as an author.\n"
+        "- An automated contribution is one that an agent or a bot submits without a responsible person.\n"
+        "- Links to a valid issue with reproduction steps.\n"
+    )
+    gt = analyze_guidelines_texts("astanin/python-tabulate", {"CONTRIBUTING.md": tabulate_contrib})
+    assert gt.ai_policy == AIPolicyStatus.RESTRICTED
+    assert "no_bot_author" in gt.ai_policy_conditions
+    assert "human_review_required" in gt.ai_policy_conditions
+
+    tqdm_contrib = (
+        "- AI-assisted commits should be clearly marked (`Co-authored-by` or `Assisted-by`) using the syntax `Provider Model <email>`.\n"
+    )
+    gq = analyze_guidelines_texts("tqdm/tqdm", {"CONTRIBUTING.md": tqdm_contrib})
+    assert gq.ai_policy == AIPolicyStatus.DISCLOSURE_REQUIRED
+
+    # Explainer obeys RESTRICTED conditions: [AI] title prefix & commit trailer, and respects no_bot_coauthor
+    summary_bottle = build_contribution_summary(
+        repo_full_name="bottlepy/bottle",
+        issue_number=10,
+        issue_title="Fix cookie parsing",
+        agent_summary="Fixed parsing.",
+        guidelines=gb,
+        diff_check=DiffCheckResult(passed=True, files_changed=["bottle.py"], insertions=2, deletions=1),
+        verification=VerificationReport(passed=True, checks=[]),
+    )
+    assert summary_bottle.pr_title.startswith("[AI] ")
+    assert "ai-assisted-by:" in summary_bottle.commit_message.lower()
+
+    summary_req = build_contribution_summary(
+        repo_full_name="psf/requests",
+        issue_number=11,
+        issue_title="Fix header case",
+        agent_summary="Fixed header.",
+        guidelines=gr,
+        diff_check=DiffCheckResult(passed=True, files_changed=["src/requests/models.py"], insertions=2, deletions=1),
+        verification=VerificationReport(passed=True, checks=[]),
+    )
+    assert "co-authored-by:" not in summary_req.commit_message.lower()
 
 
 def test_llm_policy_classifier_verbatim_quote_tiebreak_cache_and_human_review(tmp_path):

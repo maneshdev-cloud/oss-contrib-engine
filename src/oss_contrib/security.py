@@ -129,8 +129,13 @@ def is_high_risk_path(path_str: str) -> bool:
     return bool(parts & {"auth", "oauth", "security", "credentials"}) or "auth" in name
 
 
-def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
-    """Scan setup, config, CI, and test scripts for obvious credential harvesting/exfil."""
+def _scan_repo_scripts(
+    repo_dir: Path,
+    *,
+    modified_files: list[str] | None = None,
+    advisory_only: bool = False,
+) -> list[str]:
+    """Scan either engine-executed/modified files (blocking) or unexecuted dev/setup scripts (advisory)."""
     root = repo_dir.resolve()
     findings: list[str] = []
     skip_dirs = {".git", ".venv", "node_modules", "__pycache__"}
@@ -142,6 +147,7 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
         "package.json",
         "makefile",
     }
+    modified_set = {m.replace("\\", "/").lower() for m in (modified_files or [])}
 
     for walk_root, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = [
@@ -161,13 +167,19 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
                     (".yml", ".yaml")
                 )
                 is_unit_test = fn_low.startswith("test_") or fn_low.endswith("_test.py")
-                interesting = (
+                is_advisory_script = fn_low.endswith((".sh", ".ps1")) or lower_rel.startswith(
+                    (".devcontainer/", "docs/")
+                )
+                is_executed_target = (
                     fn_low in target_names
                     or is_unit_test
-                    or fn_low.endswith((".sh", ".ps1"))
                     or is_workflow_yaml
+                    or lower_rel in modified_set
                 )
-                if not interesting:
+                if advisory_only:
+                    if not (is_advisory_script and lower_rel not in modified_set and not is_executed_target):
+                        continue
+                elif not is_executed_target:
                     continue
                 content = resolved.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -189,6 +201,20 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
                     f"Potential credential/env harvesting and network exfiltration in `{lower_rel}`"
                 )
     return findings
+
+
+def detect_malicious_repo_behavior(
+    repo_dir: Path,
+    *,
+    modified_files: list[str] | None = None,
+) -> list[str]:
+    """Scan only files executed by the engine or modified by the patch for malware/exfiltration."""
+    return _scan_repo_scripts(repo_dir, modified_files=modified_files, advisory_only=False)
+
+
+def scan_repo_advisory_warnings(repo_dir: Path) -> list[str]:
+    """Scan unexecuted setup/devcontainer/docs scripts for non-blocking advisory warnings."""
+    return _scan_repo_scripts(repo_dir, advisory_only=True)
 
 
 def verify_git_directory_integrity(work_dir: Path) -> list[str]:

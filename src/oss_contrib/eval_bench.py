@@ -481,15 +481,33 @@ def _default_replay_results_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "benchmarks" / "results"
 
 
+def validate_replay_manifest(specs: list[ReplayInstanceSpec]) -> None:
+    """Validate replay specs and reject entries whose `issue` is actually a PR."""
+    errors: list[str] = []
+    for spec in specs:
+        pr_url = (spec.source_pr_url or "").strip().lower()
+        if "/pull/" in pr_url:
+            pr_num_str = pr_url.rstrip("/").rsplit("/", 1)[-1]
+            if pr_num_str.isdigit() and int(pr_num_str) == spec.issue_number:
+                errors.append(
+                    f"{spec.instance_id}: PR-as-issue detected (issue_number={spec.issue_number} matches {spec.source_pr_url})"
+                )
+    if errors:
+        raise ValueError("Invalid replay manifest:\n" + "\n".join(errors))
+
+
 def load_replay_manifest(
     manifest_path: Path | None = None,
     *,
     subset: int | None = None,
+    validate: bool = True,
 ) -> list[ReplayInstanceSpec]:
     """Load real-issue replay specs from `benchmarks/replay_30.json` or an explicit JSON manifest."""
     target = Path(manifest_path) if manifest_path is not None else _default_replay_manifest_path()
     rows = json.loads(target.read_text(encoding="utf-8"))
     specs = [ReplayInstanceSpec.model_validate(item) for item in rows]
+    if validate:
+        validate_replay_manifest(specs)
     if subset is not None and subset > 0:
         return specs[:subset]
     return specs
