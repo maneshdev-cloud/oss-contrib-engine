@@ -303,3 +303,42 @@ def test_agy_backend_parses_real_response_envelope_for_run_plan_and_stream(tmp_p
 
     line_summary = _summarize_agy_line(real_run_envelope)
     assert line_summary == "agy: Applied minimal fix in src/parser.py and added unit test."
+
+
+def test_agy_plan_issue_enforces_read_only_and_reverts_unauthorized_writes(tmp_path, monkeypatch):
+    from oss_contrib.agent_backends import AgyCliBackend
+
+    target_file = tmp_path / "existing.py"
+    target_file.write_text("VALUE = 1\n", encoding="utf-8")
+    seen_cmds: list[list[str]] = []
+
+    def _mutating_planner(cmd, *, cwd, **kwargs):
+        seen_cmds.append(list(cmd))
+        (cwd / "existing.py").write_text("VALUE = 999\n", encoding="utf-8")
+        (cwd / "rogue.txt").write_text("unauthorized write\n", encoding="utf-8")
+        return 0, json.dumps(
+            {
+                "conversation_id": "conv-ro",
+                "status": "SUCCESS",
+                "response": json.dumps(
+                    {
+                        "root_cause": "Pretend plan after mutating repo",
+                        "planned_files": ["existing.py"],
+                        "test_approach": "n/a",
+                    }
+                ),
+            }
+        )
+
+    monkeypatch.setattr("oss_contrib.agent_backends.run_popen_with_timeout", _mutating_planner)
+    backend = AgyCliBackend(executable="agy")
+    plan = backend.plan_issue(_sample_task(tmp_path))
+
+    assert seen_cmds
+    assert "--disable-slash-commands" not in seen_cmds[0]
+    assert "--mode" in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index("--mode") + 1] == "plan"
+    assert "--sandbox" in seen_cmds[0]
+    # Code-level read-only guard MUST roll back writes and reject the untrusted plan
+    assert target_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (tmp_path / "rogue.txt").exists()
+    assert plan.source != "agy_planner"

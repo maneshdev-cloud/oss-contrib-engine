@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -402,6 +403,95 @@ def _summarize_agy_line(line: str) -> str | None:
     return None
 
 
+_RO_SKIP_DIRS = {
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+}
+_RO_SNAPSHOT_MAX_BYTES = 512_000
+
+
+def _capture_ro_snapshot(repo_dir: Path) -> tuple[dict[Path, bytes | str], set[Path]]:
+    """Capture workspace file contents/digests and directory set before read-only planning."""
+    files_snap: dict[Path, bytes | str] = {}
+    dirs_snap: set[Path] = set()
+    root = repo_dir.resolve()
+    if not root.is_dir():
+        return files_snap, dirs_snap
+    for walk_root, dirs, files in os.walk(root, followlinks=False):
+        rel_root = Path(walk_root).relative_to(root)
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in _RO_SKIP_DIRS
+            and not (rel_root == Path(".git") and d in {"objects", "logs"})
+            and not (Path(walk_root) / d).is_symlink()
+        ]
+        for d in dirs:
+            dirs_snap.add(rel_root / d)
+        for fn in files:
+            p = Path(walk_root) / fn
+            if p.is_symlink():
+                continue
+            rel = p.relative_to(root)
+            try:
+                sz = p.stat().st_size
+                if sz <= _RO_SNAPSHOT_MAX_BYTES:
+                    files_snap[rel] = p.read_bytes()
+                else:
+                    h = hashlib.sha256()
+                    with p.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+                    files_snap[rel] = f"sha256:{h.hexdigest()}"
+            except OSError:
+                continue
+    return files_snap, dirs_snap
+
+
+def _enforce_ro_snapshot_and_revert(
+    repo_dir: Path, before: tuple[dict[Path, bytes | str], set[Path]]
+) -> bool:
+    """Detect any workspace writes during read-only planning, restore prior state, and return True if mutated."""
+    root = repo_dir.resolve()
+    if not root.is_dir():
+        return False
+    before_files, before_dirs = before
+    after_files, after_dirs = _capture_ro_snapshot(root)
+    mutated = False
+
+    # Remove any newly created files (regardless of size)
+    for rel in sorted(set(after_files) - set(before_files), reverse=True):
+        mutated = True
+        (root / rel).unlink(missing_ok=True)
+
+    # Restore deleted or modified files
+    for rel, old_val in before_files.items():
+        cur_val = after_files.get(rel)
+        if cur_val != old_val:
+            mutated = True
+            target = root / rel
+            if isinstance(old_val, bytes):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(old_val)
+
+    # Prune newly created subdirectories
+    for rel_dir in sorted(after_dirs - before_dirs, reverse=True):
+        mutated = True
+        dpath = root / rel_dir
+        try:
+            if dpath.is_dir() and not any(dpath.iterdir()):
+                dpath.rmdir()
+        except OSError:
+            pass
+
+    return mutated
+
+
 class AgyCliBackend:
     """Runs Antigravity CLI non-interactively with scrubbed environment as coordinator/solver."""
 
@@ -419,17 +509,20 @@ class AgyCliBackend:
         mode: str | None = None,
         timeout_sec: int = 300,
     ) -> list[str]:
-        return [
+        active_mode = mode or self.mode
+        cmd = [
             self.executable,
             "-p",
             prompt_override if prompt_override is not None else task.prompt,
             "--output-format",
             "json",
             "--mode",
-            mode or self.mode,
-            "--print-timeout",
-            f"{max(30, timeout_sec)}s",
+            active_mode,
         ]
+        if active_mode == "plan":
+            cmd.append("--sandbox")
+        cmd.extend(["--print-timeout", f"{max(30, timeout_sec)}s"])
+        return cmd
 
     def plan_issue(self, task: AgentTask, *, timeout_sec: int = 60) -> EditPlan:
         """Read-only Antigravity planning step to identify root cause and scoped files before editing."""
@@ -440,6 +533,10 @@ class AgyCliBackend:
             '{"root_cause": "concise summary", "planned_files": ["path1.py"], "test_approach": "what test proves fix"}'
         )
         prompt_file, short_prompt = _write_prompt_pointer(plan_prompt)
+        snapshot = _capture_ro_snapshot(task.repo_dir)
+        mutated = False
+        rc = -1
+        raw = ""
         try:
             cmd = self.build_command(
                 task,
@@ -448,14 +545,17 @@ class AgyCliBackend:
                 timeout_sec=timeout_sec,
             )
             env = build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"})
-            rc, raw = run_popen_with_timeout(
-                cmd,
-                cwd=task.repo_dir,
-                env=env,
-                timeout_sec=timeout_sec,
-                shell=False,
-            )
-            if rc == 0:
+            try:
+                rc, raw = run_popen_with_timeout(
+                    cmd,
+                    cwd=task.repo_dir,
+                    env=env,
+                    timeout_sec=timeout_sec,
+                    shell=False,
+                )
+            finally:
+                mutated = _enforce_ro_snapshot_and_revert(task.repo_dir, snapshot)
+            if rc == 0 and not mutated:
                 outer = _extract_json_block(raw)
                 if outer and _is_agy_error_envelope(outer):
                     outer = None

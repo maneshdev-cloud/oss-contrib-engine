@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -597,72 +601,96 @@ def build_ai_triage_evaluator(
             f"Candidate Context:\n{json.dumps(ctx, indent=2)[:7000]}"
         )
         try:
-            if (chosen in ("auto", "agy")) and agy_bin:
-                import tempfile
-                from pathlib import Path
+            with tempfile.TemporaryDirectory(prefix="oss_triage_ro_") as ro_tmp:
+                ro_dir = Path(ro_tmp)
+                prompt_file: Path | None = None
+                expected_hash = ""
+                if (chosen in ("auto", "agy")) and agy_bin:
+                    if len(prompt) > 5500:
+                        prompt_file = ro_dir / ".triage_prompt.md"
+                        prompt_file.write_text(prompt, encoding="utf-8")
+                        expected_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                        os.chmod(prompt_file, 0o444)
+                        arg_prompt = f"Read triage prompt from `{prompt_file}` and respond ONLY with raw JSON."
+                    else:
+                        arg_prompt = prompt
+                    try:
+                        rc, raw = run_popen_with_timeout(
+                            [
+                                agy_bin,
+                                "-p",
+                                arg_prompt,
+                                "--mode",
+                                "plan",
+                                "--sandbox",
+                                "--output-format",
+                                "json",
+                            ],
+                            cwd=ro_dir,
+                            env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                            timeout_sec=timeout_sec,
+                            shell=False,
+                        )
+                    finally:
+                        if prompt_file is not None and prompt_file.exists():
+                            os.chmod(prompt_file, 0o644)
+                    # Reject if unexpected files were written inside the isolated read-only cwd
+                    ro_entries = {p.name for p in ro_dir.rglob("*") if p.is_file()}
+                    allowed_entries = {".triage_prompt.md"} if prompt_file is not None else set()
+                    prompt_tampered = (
+                        prompt_file is not None
+                        and (
+                            not prompt_file.is_file()
+                            or hashlib.sha256(prompt_file.read_bytes()).hexdigest() != expected_hash
+                        )
+                    )
+                    if ro_entries != allowed_entries or prompt_tampered:
+                        return None
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _parse_cli_triage_response(raw)
+                        if parsed:
+                            return parsed
 
-                if len(prompt) > 5500:
-                    with tempfile.NamedTemporaryFile(
-                        mode="w", encoding="utf-8", delete=False, suffix=".md"
-                    ) as tmp:
-                        tmp.write(prompt)
-                        tmp_path = Path(tmp.name)
-                    arg_prompt = f"Read triage prompt from `{tmp_path}` and respond ONLY with raw JSON."
-                else:
-                    tmp_path = None
-                    arg_prompt = prompt
-                try:
+                if (chosen in ("auto", "codex")) and codex_bin:
                     rc, raw = run_popen_with_timeout(
-                        [
-                            agy_bin,
-                            "-p",
-                            arg_prompt,
-                            "--mode",
-                            "plan",
-                            "--output-format",
-                            "json",
-                            "--disable-slash-commands",
-                        ],
-                        cwd=Path.cwd(),
-                        env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                        [codex_bin, "exec", "-s", "read-only", "-"],
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
                         timeout_sec=timeout_sec,
                         shell=False,
+                        stdin_text=prompt,
                     )
-                finally:
-                    if tmp_path is not None:
-                        tmp_path.unlink(missing_ok=True)
-                if rc == 0 and not is_quota_or_credit_error(raw):
-                    parsed = _parse_cli_triage_response(raw)
-                    if parsed:
-                        return parsed
+                    if list(ro_dir.rglob("*")):
+                        return None
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _extract_triage_json(raw)
+                        if parsed:
+                            return parsed
 
-            if (chosen in ("auto", "codex")) and codex_bin:
-                rc, raw = run_popen_with_timeout(
-                    [codex_bin, "exec", "-s", "read-only", "-"],
-                    cwd=Path.cwd(),
-                    env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
-                    timeout_sec=timeout_sec,
-                    shell=False,
-                    stdin_text=prompt,
-                )
-                if rc == 0 and not is_quota_or_credit_error(raw):
-                    parsed = _extract_triage_json(raw)
-                    if parsed:
-                        return parsed
-
-            if (chosen in ("auto", "claude")) and claude_bin:
-                rc, raw = run_popen_with_timeout(
-                    [claude_bin, "-p", "--output-format", "json"],
-                    cwd=Path.cwd(),
-                    env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
-                    timeout_sec=timeout_sec,
-                    shell=False,
-                    stdin_text=prompt,
-                )
-                if rc == 0 and not is_quota_or_credit_error(raw):
-                    parsed = _parse_cli_triage_response(raw)
-                    if parsed:
-                        return parsed
+                if (chosen in ("auto", "claude")) and claude_bin:
+                    rc, raw = run_popen_with_timeout(
+                        [
+                            claude_bin,
+                            "-p",
+                            "--output-format",
+                            "json",
+                            "--permission-mode",
+                            "plan",
+                            "--tools",
+                            "",
+                        ],
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
+                        stdin_text=prompt,
+                    )
+                    if list(ro_dir.rglob("*")):
+                        return None
+                    if rc == 0 and not is_quota_or_credit_error(raw):
+                        parsed = _parse_cli_triage_response(raw)
+                        if parsed:
+                            return parsed
 
             if (chosen in ("auto", "llm_api")) and api_key:
                 url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"

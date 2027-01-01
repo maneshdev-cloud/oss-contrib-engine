@@ -80,6 +80,70 @@ def test_agy_is_primary_coordinator_and_triage_evaluator(monkeypatch):
     assert "--mode" in calls[0] and "plan" in calls[0]
 
 
+def test_ai_triage_enforces_read_only_flags_and_isolated_cwd(monkeypatch):
+    from pathlib import Path
+
+    seen_calls: list[tuple[list[str], Path]] = []
+
+    def _ok_triage(cmd, *, cwd, **kwargs):
+        seen_calls.append((list(cmd), Path(cwd)))
+        return 0, json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": json.dumps(
+                    {
+                        "verdict": "proceed",
+                        "confidence": 85,
+                        "pros": [],
+                        "cons": [],
+                        "risks": [],
+                        "rationale": "ok",
+                    }
+                ),
+            }
+        )
+
+    monkeypatch.setattr(
+        "oss_contrib.triage.shutil.which",
+        lambda name: f"C:/bin/{name}.exe" if name in ("agy", "claude") else None,
+    )
+    monkeypatch.setattr("oss_contrib.triage.run_popen_with_timeout", _ok_triage)
+
+    evaluator = build_ai_triage_evaluator(preferred_backend="agy")
+    assert evaluator is not None
+    verdict = evaluator({"repo": "org/demo", "issue": 2, "title": "Check ro"})
+    assert verdict is not None and verdict["verdict"] == "proceed"
+
+    agy_cmd, agy_cwd = seen_calls[-1]
+    assert "--disable-slash-commands" not in agy_cmd
+    assert "--mode" in agy_cmd and agy_cmd[agy_cmd.index("--mode") + 1] == "plan"
+    assert "--sandbox" in agy_cmd
+    assert agy_cwd != Path.cwd()
+
+    # Verify Claude triage enforces plan mode + disabled tools + isolated cwd
+    seen_calls.clear()
+    claude_eval = build_ai_triage_evaluator(preferred_backend="claude")
+    assert claude_eval is not None
+    assert claude_eval({"repo": "org/demo", "issue": 3, "title": "Check claude"})["verdict"] == "proceed"
+    cl_cmd, cl_cwd = seen_calls[-1]
+    assert "--permission-mode" in cl_cmd and cl_cmd[cl_cmd.index("--permission-mode") + 1] == "plan"
+    assert "--tools" in cl_cmd and cl_cmd[cl_cmd.index("--tools") + 1] == ""
+    assert cl_cwd != Path.cwd()
+
+    # If a subprocess somehow creates a file in isolated cwd during triage, reject the verdict
+    def _dirty_triage(cmd, *, cwd, **kwargs):
+        (Path(cwd) / "unexpected_write.txt").write_text("pwned", encoding="utf-8")
+        return 0, json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": json.dumps({"verdict": "proceed", "confidence": 99}),
+            }
+        )
+
+    monkeypatch.setattr("oss_contrib.triage.run_popen_with_timeout", _dirty_triage)
+    assert evaluator({"repo": "org/demo", "issue": 4, "title": "Rogue write"}) is None
+
+
 def test_prefork_env_fit_skips_unfit_repo_before_forking(tmp_path):
     class _EnvCheckGitHub:
         def __init__(self) -> None:
