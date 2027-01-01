@@ -181,7 +181,7 @@ def test_readme_never_triggers_ambiguous_and_agent_files_act_as_weak_allow():
         g = analyze_guidelines_texts(repo, {"README.md": readme})
         assert g.ai_policy == AIPolicyStatus.SILENT, f"{repo} got {g.ai_policy}"
 
-    # Step 5b: CLAUDE.md / AGENTS.md / .cursorrules without ban or restriction act as weak allow
+    # Step 4: CLAUDE.md / AGENTS.md / .cursorrules without ban or restriction => SILENT (disclose by default)
     for repo, fname, content in (
         ("chardet/chardet", "CLAUDE.md", "# CLAUDE.md\nRun pytest -q before pushing.\n"),
         ("dateutil/dateutil", "AGENTS.md", "# Instructions for AI agents\nRun pytest.\n"),
@@ -189,7 +189,7 @@ def test_readme_never_triggers_ambiguous_and_agent_files_act_as_weak_allow():
         ("org/cursor", ".cursorrules", "Prefer small focused diffs.\n"),
     ):
         g = analyze_guidelines_texts(repo, {fname: content})
-        assert g.ai_policy == AIPolicyStatus.EXPLICITLY_ALLOWED, f"{repo} ({fname}) got {g.ai_policy}"
+        assert g.ai_policy == AIPolicyStatus.SILENT, f"{repo} ({fname}) got {g.ai_policy}"
 
 
 def test_restricted_policy_conditions_for_bottle_requests_tabulate_and_tqdm():

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2027-01-02 — Steps 1–4 (Next Round): Denied-command logging, replay-only `--dangerously-skip-permissions` fallback after (i)–(iii) failed, and `RESTRICTED` enforcement
+- **What changed:**
+  - Added `extract_agy_denied_actions` (`src/oss_contrib/agent_backends.py`), `AgentResult.denied_actions`, `TelemetryStats.denied_actions`, and `denied_commands.jsonl` artifact/replay logging (`pipeline.py`, `eval_bench.py`).
+  - Documented security note: regex allowlists covering `python` / `pytest` are **not** a security boundary because tests and `python -c` execute arbitrary code (and `.*` permits chaining). Real host protection relies on disposable workspaces, scrubbed `env`, and `--sandbox`.
+  - Tested Step 2(i) (workspace-scoped `read_file`/`write_file` + no-shell prompt), Step 2(ii) (RE2-safe metacharacter-rejecting read-only shell allowlist), and Step 2(iii) (`--sandbox` + RE2-safe allowlist): all three worked on trivial 1-file prompts but `agy` still auto-denied `"Bash"` on real multi-file `keleshev__schema-345`.
+  - Added Step 2(iv) last-resort replay-only fallback: `allow_unsafe_permissions=True` passes `--dangerously-skip-permissions` **only** during `accept-edits` solve in `DRY_RUN` replay (never in `plan`/`triage`/`policy`), records `unsafe_permissions=True` in `TelemetryStats`, keeps `--sandbox` + scrubbed `env`, and hard-refuses live runs (`REVIEW_GATE`/`DRAFT_PR`/`READY_PR`).
+  - Enforced `RESTRICTED` PR conditions (`max_open_ai_prs:1`, `linked_issue_required`) in `pipeline.py::_push_and_open_pr` alongside `[AI]` title prefix, trailers, `no_bot_coauthor`, and `REVIEW_GATE` human approval; changed `CLAUDE.md`/`AGENTS.md`/`.cursorrules` presence without ban from `EXPLICITLY_ALLOWED` to `SILENT`.
+- **Why:**
+  - Unblock real `agy` patch generation on replay benchmarks while keeping live GitHub runs strictly guarded against unsafe permissions and enforcing every machine-checkable `RESTRICTED` repository condition.
+- **How tested:**
+  - Verified `ruff check src tests` and default `-m fast` suite pass cleanly including denied-command parser, chaining/redirect rejection, live unsafe-permission refusal, `RESTRICTED` enforcement, and `SILENT` agent-file tests.
+
 ## 2027-01-02 — Steps 5–6: Policy classifier upgrades (`RESTRICTED`, agent-file weak allow, no README false-ambiguous), scoped malware scan, and PR-as-issue manifest validation
 - **What changed:**
   - Added `AIPolicyStatus.RESTRICTED` (`"restricted"`) and `ai_policy_conditions` on `RepoGuidelines` (`src/oss_contrib/models.py`), parsing machine-checkable conditions (`max_open_ai_prs:1`, `title_prefix:[AI]`, `required_commit_trailer:ai-assisted-by`, `no_bot_coauthor`, `no_bot_author`, `human_review_required`, `public_domain_license`, `linked_issue_required`) in `src/oss_contrib/policy.py`, and enforcing `[AI]` title prefix, trailer rules, `no_bot_coauthor`, and `REVIEW_GATE` human approval in `explainer.py` and `pipeline.py`.

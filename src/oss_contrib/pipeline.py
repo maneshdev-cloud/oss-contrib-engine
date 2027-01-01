@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -350,7 +351,7 @@ def _build_agent_prompt(
         "1. Make the minimal, clean fix or improvement that resolves the issue.\n"
         "2. Add or update focused unit tests covering the fix.\n"
         "3. Do not modify unrelated files, forbidden paths, lockfiles (unless required), or secrets.\n"
-        "4. Run the project's tests locally if shell tools are available.\n"
+        "4. Use built-in file read/search/edit tools directly for workspace navigation and editing instead of shell commands (the engine runs Docker test verification automatically after your edits).\n"
     )
 
 
@@ -668,6 +669,12 @@ class ContributionPipeline:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
         effective_mode = mode or self.settings.mode
+        backend_unsafe = bool(getattr(backend, "allow_unsafe_permissions", False))
+        if backend_unsafe and effective_mode != SubmissionMode.DRY_RUN:
+            raise ValueError(
+                "Refusing live/non-dry-run execution with unsafe_permissions=True "
+                "(--dangerously-skip-permissions is restricted to isolated DRY_RUN replay only)."
+            )
         effective_approve_dco = (
             self.settings.approve_dco_signoff
             if approve_dco_signoff is None
@@ -689,6 +696,8 @@ class ContributionPipeline:
             pending_summary="Scouting and checking repository policy",
         )
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
+        if backend_unsafe:
+            run.telemetry.unsafe_permissions = True
         _record_milestone(
             run,
             "discover",
@@ -1292,6 +1301,22 @@ class ContributionPipeline:
                     model_name=getattr(agent_res, "model_name", "") or "",
                 )
                 agent_summary = redact_secrets(agent_res.summary)
+                for denied_item in getattr(agent_res, "denied_actions", None) or []:
+                    item_rec = {
+                        "attempt": attempt,
+                        "stage": denied_item.get("stage", "solve"),
+                        "instance": denied_item.get("instance", candidate.repo.full_name),
+                        "action": denied_item.get("action", "command"),
+                        "display_name": denied_item.get("display_name", ""),
+                        "command": redact_secrets(str(denied_item.get("command") or "")),
+                        "raw_detail": redact_secrets(str(denied_item.get("raw_detail") or ""))[:300],
+                    }
+                    run.telemetry.denied_actions.append(item_rec)
+                    _record_event(
+                        run,
+                        "permission_denied",
+                        f"Attempt {attempt} permission denied ({item_rec['action']}): {item_rec['command'][:160]}",
+                    )
                 if not agent_res.success:
                     if getattr(agent_res, "quota_exhausted", False) or is_quota_or_credit_error(agent_summary):
                         quota_halted = True
@@ -1710,6 +1735,11 @@ class ContributionPipeline:
         out_dir = self.settings.artifacts_dir / run.run_id
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "run.json").write_text(run.model_dump_json(indent=2), encoding="utf-8")
+        if run.telemetry.denied_actions:
+            (out_dir / "denied_commands.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in run.telemetry.denied_actions),
+                encoding="utf-8",
+            )
         if run.decision is not None:
             (out_dir / "decision.md").write_text(
                 format_decision_markdown(
@@ -1742,6 +1772,22 @@ class ContributionPipeline:
             raise RuntimeError("Refusing to push: " + "; ".join(integrity_errors))
 
         # Pre-submit live recheck of policy, assignment, and competing PRs (D09 / E07 / N08)
+        restrict_conds = set(run.guidelines.ai_policy_conditions) if run.guidelines else set()
+        if "linked_issue_required" in restrict_conds and run.issue_number is None:
+            raise ValueError("RESTRICTED policy requires a linked issue before opening a PR.")
+        if "max_open_ai_prs:1" in restrict_conds:
+            me = self.github.get_authenticated_user().lower()
+            list_prs_fn = getattr(self.github, "list_open_pull_requests", None)
+            if callable(list_prs_fn):
+                existing_open = [
+                    p
+                    for p in list_prs_fn(run.repo_full_name)
+                    if str(p.get("author") or p.get("user") or "").lower() == me
+                ]
+                if existing_open:
+                    raise ValueError(
+                        f"RESTRICTED policy max_open_ai_prs:1 exceeded in {run.repo_full_name}: open PR already exists."
+                    )
         if run.issue_number is not None:
             linked_fn = getattr(self.github, "issue_has_linked_pr", None)
             if callable(linked_fn) and linked_fn(run.repo_full_name, run.issue_number):

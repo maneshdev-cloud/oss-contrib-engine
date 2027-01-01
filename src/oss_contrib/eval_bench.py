@@ -482,16 +482,26 @@ def _default_replay_results_dir() -> Path:
 
 
 def validate_replay_manifest(specs: list[ReplayInstanceSpec]) -> None:
-    """Validate replay specs and reject entries whose `issue` is actually a PR."""
+    """Validate replay specs and reject entries whose `issue` is a PR stub referencing another issue."""
+    import re
+
     errors: list[str] = []
     for spec in specs:
         pr_url = (spec.source_pr_url or "").strip().lower()
         if "/pull/" in pr_url:
             pr_num_str = pr_url.rstrip("/").rsplit("/", 1)[-1]
             if pr_num_str.isdigit() and int(pr_num_str) == spec.issue_number:
-                errors.append(
-                    f"{spec.instance_id}: PR-as-issue detected (issue_number={spec.issue_number} matches {spec.source_pr_url})"
+                refs_other_issue = bool(
+                    re.search(r"(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#\d+", spec.problem_statement, re.IGNORECASE)
                 )
+                is_pr_stub = (
+                    "pull request" in (spec.issue_title or "").lower()
+                    or len(spec.problem_statement.strip()) < 40
+                )
+                if refs_other_issue or is_pr_stub:
+                    errors.append(
+                        f"{spec.instance_id}: PR-as-issue detected (issue_number={spec.issue_number} matches {spec.source_pr_url})"
+                    )
     if errors:
         raise ValueError("Invalid replay manifest:\n" + "\n".join(errors))
 
@@ -697,13 +707,24 @@ def run_replay_benchmark(
         )
         pipe = ContributionPipeline(github=gh, settings=cfg, store=RunStore(cfg.db_path))
         extra_cmds = [("test", spec.test_command)] if spec.test_command else None
+        active_backend = backend
+        if getattr(backend, "name", "") == "agy" and hasattr(backend, "allow_unsafe_permissions"):
+            backend.allow_unsafe_permissions = True
         run = pipe.run_candidate(
             candidate,
-            backend=backend,
+            backend=active_backend,
             mode=SubmissionMode.DRY_RUN,
             extra_commands=extra_cmds,
             skip_policy_and_triage=skip_policy_and_triage,
         )
+        if run.telemetry.denied_actions:
+            (inst_root / "denied_commands.jsonl").write_text(
+                "".join(
+                    json.dumps({**row, "instance": spec.instance_id}) + "\n"
+                    for row in run.telemetry.denied_actions
+                ),
+                encoding="utf-8",
+            )
 
         patch_text = ""
         if run.workspace_path and Path(run.workspace_path).is_dir():

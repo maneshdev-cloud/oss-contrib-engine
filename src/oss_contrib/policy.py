@@ -755,16 +755,6 @@ def analyze_guidelines_texts(
                     if not source_file:
                         source_file = spath
 
-    # 6. Weak allow signal for CLAUDE.md / AGENTS.md / .cursorrules when no ban/restriction found
-    if ai_policy is None:
-        for spath, _ in ai_scan_sources:
-            if Path(spath).name.lower() in _AGENT_INSTRUCTION_FILES:
-                ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
-                evidence = [f"Agent instruction file present: {spath}"]
-                source_file = spath
-                confidence = 75
-                break
-
     if ai_policy is None:
         ai_policy = AIPolicyStatus.SILENT
 

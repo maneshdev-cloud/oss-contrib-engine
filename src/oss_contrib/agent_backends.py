@@ -61,6 +61,7 @@ class AgentResult(BaseModel):
     wall_seconds: float = 0.0
     model_name: str = ""
     quota_exhausted: bool = False
+    denied_actions: list[dict[str, Any]] = Field(default_factory=list)
 
 
 _QUOTA_OR_CREDIT_RE = re.compile(
@@ -602,25 +603,98 @@ def _enforce_ro_snapshot_and_revert(
     return mutated
 
 
-_AGY_NARROW_SOLVE_PERMISSIONS: dict[str, Any] = {
-    "permissions": {
-        "allow": [
-            r"command(regex:^(python|python3|pytest|ruff|mypy|go\s+test|node\s+--test|git\s+(status|diff|grep|log|show))\b.*)",
-        ],
-        "deny": [
-            "command(curl)",
-            "command(wget)",
-            "command(ssh)",
-            "command(scp)",
-            "command(git push)",
-            "command(gh)",
-            "command(rm -rf)",
-            "command(sudo)",
-            "command(Invoke-WebRequest)",
-            "command(Invoke-RestMethod)",
-        ],
+_SAFE_ARG_BODY = r"[^;&|`$()><\r\n]*"
+
+_READ_ONLY_SHELL_ALLOWLIST: list[str] = [
+    rf"command(regex:^(?:ls|dir|cat|head|tail|rg|grep|cd)(?:[ \t]+{_SAFE_ARG_BODY})?$)",
+    rf"command(regex:^find(?:[ \t]+{_SAFE_ARG_BODY})?$)",
+    rf"command(regex:^git[ \t]+(?:status|diff|grep|log|show)(?:[ \t]+{_SAFE_ARG_BODY})?$)",
+    rf"command(regex:^(?:pytest|python[ \t]+-m[ \t]+pytest|python3[ \t]+-m[ \t]+pytest|ruff|mypy|go[ \t]+test|node[ \t]+--test)(?:[ \t]+{_SAFE_ARG_BODY})?$)",
+]
+
+
+def _build_agy_solve_settings(repo_dir: Path) -> dict[str, Any]:
+    ws = repo_dir.resolve().as_posix()
+    return {
+        "permissions": {
+            "allow": [
+                f"read_file({ws}/**)",
+                f"write_file({ws}/**)",
+                *_READ_ONLY_SHELL_ALLOWLIST,
+            ],
+            "deny": [
+                "read_file(~/.ssh)",
+                "read_file(~/.aws)",
+                "read_file(~/.config)",
+                "read_file(~/.git-credentials)",
+                "read_file(**/.env)",
+                "read_file(**/.env.*)",
+                "command(find * -exec*)",
+                "command(find * -execdir*)",
+                "command(find * -delete*)",
+                "command(find * -ok*)",
+                "command(find * -okdir*)",
+                "command(curl)",
+                "command(wget)",
+                "command(ssh)",
+                "command(scp)",
+                "command(git push)",
+                "command(gh)",
+                "command(rm -rf)",
+                "command(sudo)",
+                "command(Invoke-WebRequest)",
+                "command(Invoke-RestMethod)",
+            ],
+        }
     }
-}
+
+
+def extract_agy_denied_actions(
+    parsed: dict[str, Any] | None,
+    raw: str,
+    *,
+    stage: str = "solve",
+    instance: str = "",
+) -> list[dict[str, Any]]:
+    """Extract permission-denied commands/tools from agy JSON output and stderr lines."""
+    entries: list[dict[str, Any]] = []
+    if isinstance(parsed, dict) and isinstance(parsed.get("denied_actions"), list):
+        for item in parsed["denied_actions"]:
+            if not isinstance(item, dict):
+                continue
+            cmd_txt = str(
+                item.get("command")
+                or item.get("target")
+                or item.get("input")
+                or item.get("display_name")
+                or item.get("action")
+                or ""
+            ).strip()
+            entries.append(
+                {
+                    "stage": stage,
+                    "instance": instance,
+                    "action": str(item.get("action") or "command"),
+                    "display_name": str(item.get("display_name") or ""),
+                    "command": cmd_txt,
+                    "raw_detail": json.dumps(item)[:300],
+                }
+            )
+    if not entries and raw:
+        m = re.search(r'required the "([^"]+)" permission', raw, re.IGNORECASE)
+        if m or "auto-denied" in raw.lower():
+            action = m.group(1) if m else "command"
+            entries.append(
+                {
+                    "stage": stage,
+                    "instance": instance,
+                    "action": action,
+                    "display_name": action,
+                    "command": f"<{action} permission denied>",
+                    "raw_detail": raw.strip()[-300:],
+                }
+            )
+    return entries
 
 
 class AgyCliBackend:
@@ -636,6 +710,7 @@ class AgyCliBackend:
         model: str | None = None,
         solve_effort: str = "high",
         plan_effort: str = "low",
+        allow_unsafe_permissions: bool = False,
     ) -> None:
         self.executable = executable or _find_cli("agy") or "agy"
         self.mode = mode
@@ -643,6 +718,7 @@ class AgyCliBackend:
         self.model: str | None = clean_model
         self.solve_effort: str = normalize_agy_effort(solve_effort)
         self.plan_effort: str = normalize_agy_effort(plan_effort)
+        self.allow_unsafe_permissions: bool = bool(allow_unsafe_permissions)
 
     def build_command(
         self,
@@ -677,7 +753,10 @@ class AgyCliBackend:
         if active_mode == "plan":
             cmd.append("--sandbox")
         elif active_mode == "accept-edits":
-            cmd.extend(["--settings", json.dumps(_AGY_NARROW_SOLVE_PERMISSIONS)])
+            cmd.append("--sandbox")
+            cmd.extend(["--settings", json.dumps(_build_agy_solve_settings(task.repo_dir))])
+            if self.allow_unsafe_permissions:
+                cmd.append("--dangerously-skip-permissions")
         cmd.extend(["--print-timeout", f"{max(30, timeout_sec)}s"])
         return cmd
 
@@ -797,6 +876,12 @@ class AgyCliBackend:
             resp_text = _extract_agy_response_text(parsed)
             summary = resp_text if resp_text is not None else raw
             usage_stats = extract_agy_usage_metrics(parsed, model=self.model or "agy")
+            denied = extract_agy_denied_actions(
+                parsed,
+                raw,
+                stage="solve",
+                instance=f"{task.repo_full_name}#{task.issue_number or ''}".rstrip("#"),
+            )
             ok = rc == 0 and not is_error
             return AgentResult(
                 backend_name=self.name,
@@ -813,6 +898,7 @@ class AgyCliBackend:
                 model_name=self.model or "agy-cli",
                 quota_exhausted=(not ok)
                 and (is_quota_or_credit_error(summary) or is_quota_or_credit_error(raw)),
+                denied_actions=denied,
             )
         finally:
             prompt_file.unlink(missing_ok=True)

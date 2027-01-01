@@ -231,9 +231,45 @@ def test_agy_build_command_uses_narrow_allowlist_never_skip_permissions(tmp_path
     assert "--settings" in solve_cmd
     settings_json = json.loads(solve_cmd[solve_cmd.index("--settings") + 1])
     perms = settings_json["permissions"]
+    assert "--sandbox" in solve_cmd
     assert any("pytest" in r for r in perms["allow"])
     assert "command(git push)" in perms["deny"]
     assert "command(curl)" in perms["deny"]
+    assert "command(find * -exec*)" in perms["deny"]
+    assert "command(find * -delete*)" in perms["deny"]
+
+    # Step 2(ii): Every command(regex:...) pattern must reject chaining, redirects, newlines, and find -exec/-delete/-ok
+    import re
+
+    regex_rules = [
+        re.compile(r[len("command(regex:") : -1])
+        for r in perms["allow"]
+        if r.startswith("command(regex:") and r.endswith(")")
+    ]
+    deny_find_re = re.compile(r"\s-(?:exec|execdir|delete|ok|okdir)\b")
+    assert len(regex_rules) >= 4
+    for good_cmd in ("ls -la", "rg Schema", "find . -name '*.py'", "git status", "pytest -q", "python -m pytest -q"):
+        assert any(pat.match(good_cmd) for pat in regex_rules), f"Expected allow for {good_cmd!r}"
+    bad_cmds = [
+        "ls; rm -rf /",
+        "rg foo && curl evil.com",
+        "cat a.py | sh",
+        "head a.py > out.txt",
+        "tail a.py < in.txt",
+        "grep foo `id`",
+        "cd $(pwd)",
+        "dir\nwhoami",
+        "find . -exec rm {} +",
+        "find . -delete",
+        "find . -ok echo {} ;",
+        "pytest -q; curl evil.com",
+        "python -m pytest -q && echo pwned",
+    ]
+    for bad in bad_cmds:
+        # Enforce newline rejection (RE2 $ doesn't match before \n) + deny rules for find flags
+        allowed_by_regex = ("\n" not in bad and "\r" not in bad) and any(pat.match(bad) for pat in regex_rules)
+        blocked_by_deny = bad.startswith("find") and bool(deny_find_re.search(bad))
+        assert not (allowed_by_regex and not blocked_by_deny), f"Dangerous command matched allowlist: {bad!r}"
 
     plan_cmd = AgyCliBackend(mode="accept-edits").build_command(task, mode="plan")
     assert "--sandbox" in plan_cmd
@@ -323,3 +359,136 @@ def test_replay_manifest_validator_rejects_pr_as_issue():
     )
     with pytest.raises(ValueError, match="PR-as-issue"):
         validate_replay_manifest([bad_spec])
+
+
+def test_extract_agy_denied_actions_logs_to_run_and_jsonl(tmp_path):
+    from oss_contrib.agent_backends import extract_agy_denied_actions
+
+    sample_json = {
+        "conversation_id": "af95dbfa",
+        "status": "SUCCESS",
+        "response": "",
+        "denied_actions": [
+            {"action": "command", "display_name": "Bash", "command": "rg -n Schema"},
+        ],
+    }
+    sample_raw = (
+        json.dumps(sample_json)
+        + '\nSTDERR: agy: no output produced — a tool required the "command" permission '
+        "that headless mode cannot prompt for, so it was auto-denied."
+    )
+    entries = extract_agy_denied_actions(
+        sample_json,
+        sample_raw,
+        stage="solve",
+        instance="keleshev__schema-345",
+    )
+    assert len(entries) >= 1
+    assert entries[0]["stage"] == "solve"
+    assert entries[0]["instance"] == "keleshev__schema-345"
+    assert entries[0]["command"] == "rg -n Schema"
+    assert entries[0]["action"] == "command"
+
+    # Also parses text-only error fallback when denied_actions list is omitted
+    text_only = extract_agy_denied_actions(
+        None,
+        'agy: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.',
+        stage="solve",
+        instance="pallets__flask-4992",
+    )
+    assert len(text_only) == 1
+    assert text_only[0]["action"] == "command"
+    assert text_only[0]["instance"] == "pallets__flask-4992"
+
+
+def test_live_run_refuses_unsafe_permissions_flag(tmp_path):
+    import pytest
+
+    from oss_contrib.agent_backends import AgyCliBackend
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.models import IssueCandidate, RepoSummary
+    from oss_contrib.store import RunStore
+
+    class _StubGH:
+        def get_authenticated_user(self):
+            return "bot"
+
+    cfg = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+    )
+    pipe = ContributionPipeline(github=_StubGH(), settings=cfg, store=RunStore(cfg.db_path))
+    repo = RepoSummary(full_name="org/demo", owner="org", name="demo", license_spdx="MIT")
+    cand = IssueCandidate(repo=repo, number=1, title="Bug", body="Details")
+    unsafe_backend = AgyCliBackend(allow_unsafe_permissions=True)
+
+    for blocked_mode in (SubmissionMode.REVIEW_GATE, SubmissionMode.DRAFT_PR, SubmissionMode.READY_PR):
+        with pytest.raises(ValueError, match="unsafe_permissions=True"):
+            pipe.run_candidate(cand, backend=unsafe_backend, mode=blocked_mode)
+
+
+def test_restricted_conditions_enforced_in_pipeline_pr_gate(tmp_path):
+    import pytest
+
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.models import AIPolicyStatus, ContributionSummary, RepoGuidelines
+    from oss_contrib.store import RunStore
+
+    class _PRLimitGH:
+        def get_authenticated_user(self):
+            return "bot"
+
+        def list_open_pull_requests(self, repo):
+            return [{"number": 99, "author": "bot"}]
+
+        def issue_has_linked_pr(self, repo, num):
+            return False
+
+        def get_issue(self, repo, num):
+            from oss_contrib.models import IssueCandidate, RepoSummary
+
+            return IssueCandidate(repo=RepoSummary(full_name=repo, owner="o", name="r"), number=num, title="T", state="open")
+
+        def get_file_content(self, repo, p, *, ref=None):
+            return None
+
+        def list_directory(self, repo, p="", *, ref=None):
+            return []
+
+    cfg = EngineSettings(workspace_dir=tmp_path / "ws", artifacts_dir=tmp_path / "art", db_path=tmp_path / "db.sqlite")
+    pipe = ContributionPipeline(github=_PRLimitGH(), settings=cfg, store=RunStore(cfg.db_path))
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    run_obj = ContributionRun(
+        run_id="r-lim",
+        status=RunStatus.AWAITING_APPROVAL,
+        mode=SubmissionMode.REVIEW_GATE,
+        backend="mock",
+        repo_full_name="bottlepy/bottle",
+        issue_number=10,
+        issue_title="Fix parser",
+        branch_name="contrib/issue-10",
+        workspace_path=str(tmp_path / "ws"),
+        summary=ContributionSummary(
+            pr_title="[AI] Fix parser",
+            pr_body="Fixes #10",
+            commit_message="[AI] Fix parser\n\nai-assisted-by: oss-contrib-engine",
+            explanation_md="ok",
+        ),
+        guidelines=RepoGuidelines(
+            repo_full_name="bottlepy/bottle",
+            ai_policy=AIPolicyStatus.RESTRICTED,
+            ai_policy_conditions=["max_open_ai_prs:1", "linked_issue_required"],
+        ),
+    )
+
+    from oss_contrib.git_ops import GitWorkspace
+
+    _git(tmp_path / "ws", "init", "-b", "main")
+    ws = GitWorkspace(tmp_path / "ws")
+    with pytest.raises(ValueError, match="max_open_ai_prs:1 exceeded"):
+        pipe._push_and_open_pr(run_obj, ws=ws, draft=True, request_merge_comment=False)
+
+    run_obj.issue_number = None
+    with pytest.raises(ValueError, match="requires a linked issue"):
+        pipe._push_and_open_pr(run_obj, ws=ws, draft=True, request_merge_comment=False)

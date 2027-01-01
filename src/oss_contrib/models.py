@@ -331,6 +331,8 @@ class TelemetryStats(BaseModel):
     prompt_version: str = "v2"
     prompt_hash: str = ""
     tool_versions: dict[str, str] = Field(default_factory=dict)
+    denied_actions: list[dict[str, Any]] = Field(default_factory=list)
+    unsafe_permissions: bool = False
 
 
 class ContributionSummary(BaseModel):
