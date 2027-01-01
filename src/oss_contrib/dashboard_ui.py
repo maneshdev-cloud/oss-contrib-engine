@@ -599,6 +599,26 @@ DASHBOARD_HTML = """<!doctype html>
           <tbody id="ledgerBody"></tbody>
         </table>
       </section>
+
+      <section class="panel" style="padding:0; overflow-x:auto;">
+        <div class="between" style="padding:12px 14px; border-bottom:1px solid var(--border-soft);">
+          <div>
+            <div class="label">Policy Rejected / Stopped Before Fork &amp; Clone</div>
+            <div class="dim" id="rejectionsNote">Repositories filtered out automatically before creating forks or cloning, with exact stop reason.</div>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Repository / Issue (Direct Link)</th>
+              <th>Stage &amp; AI Policy</th>
+              <th>Fork / Clone Status</th>
+              <th>Exact Reason Removed / Stopped</th>
+            </tr>
+          </thead>
+          <tbody id="rejectionsBody"></tbody>
+        </table>
+      </section>
     </div>
   </div>
 
@@ -659,6 +679,7 @@ DASHBOARD_HTML = """<!doctype html>
 
     let runsCache = [];
     let ledgerItems = [];
+    let ledgerRejections = [];
     let forksData = { forks: { used: 0, limit: 20, items: [] }, resumable: [] };
     let lastMetrics = { total: 0, by_status: {} };
     let systemStatus = null;
@@ -1100,6 +1121,46 @@ DASHBOARD_HTML = """<!doctype html>
           tbody.appendChild(expTr);
         }
       });
+
+      const rbody = document.getElementById('rejectionsBody');
+      if (rbody) {
+        rbody.replaceChildren();
+        const rlist = (ledgerRejections || []).filter(rej => {
+          if (!q) return true;
+          return `${rej.repo_full_name} ${rej.issue_title} ${rej.ai_policy} ${rej.reason}`.toLowerCase().includes(q);
+        });
+        const rnote = document.getElementById('rejectionsNote');
+        if (rnote) rnote.textContent = `${rlist.length} repository/issue entry(s) stopped before creating forks or clones.`;
+        if (!rlist.length) {
+          const tr = document.createElement('tr');
+          const td = makeEl('td', 'No repositories rejected by pre-fork policy yet.', 'sub');
+          td.colSpan = 4;
+          tr.appendChild(td);
+          rbody.appendChild(tr);
+        } else {
+          rlist.forEach(rej => {
+            const tr = document.createElement('tr');
+            const tdRepo = document.createElement('td');
+            tdRepo.append(
+              makeLink(rej.repo_full_name, rej.repo_url || `https://github.com/${rej.repo_full_name}`),
+              document.createTextNode(' '),
+              rej.issue_number ? makeLink(`#${rej.issue_number} ↗`, rej.issue_url || `https://github.com/${rej.repo_full_name}/issues/${rej.issue_number}`) : makeEl('span', '', 'dim'),
+              makeEl('div', (rej.issue_title || '').slice(0, 68), 'dim')
+            );
+            const tdStage = document.createElement('td');
+            tdStage.append(
+              makeEl('div', `${rej.stage || 'policy'} · AI: ${rej.ai_policy || 'unknown'}`, 'st blocked_policy'),
+              makeEl('div', formatLocalTime(rej.ts), 'dim')
+            );
+            const tdNone = document.createElement('td');
+            tdNone.appendChild(makeEl('div', 'No fork · No clone (stopped cleanly)', 'sub'));
+            const tdReason = document.createElement('td');
+            tdReason.appendChild(makeEl('div', rej.reason || 'Policy check blocked execution.', 'sub'));
+            tr.append(tdRepo, tdStage, tdNone, tdReason);
+            rbody.appendChild(tr);
+          });
+        }
+      }
     }
 
     function matchesLogFilter(ev) {
@@ -1463,6 +1524,7 @@ DASHBOARD_HTML = """<!doctype html>
         runsRes.json(), metricsRes.json(), sysRes.json(), liveRes.json(), ledgerRes.json(), forkRes.json()
       ]);
       ledgerItems = ledgerData.items || [];
+      ledgerRejections = ledgerData.rejections || [];
       forksData = fkData || forksData;
       renderSnapshot({ runs: runsData.runs || [], metrics: metricsData, system: sysData });
       renderForksAndLeftovers();

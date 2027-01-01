@@ -160,10 +160,11 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
                 is_workflow_yaml = lower_rel.startswith(".github/workflows/") and fn_low.endswith(
                     (".yml", ".yaml")
                 )
+                is_unit_test = fn_low.startswith("test_") or fn_low.endswith("_test.py")
                 interesting = (
                     fn_low in target_names
-                    or fn_low.startswith("test_")
-                    or fn_low.endswith(("_test.py", ".sh", ".ps1"))
+                    or is_unit_test
+                    or fn_low.endswith((".sh", ".ps1"))
                     or is_workflow_yaml
                 )
                 if not interesting:
@@ -172,15 +173,17 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
             except OSError:
                 continue
 
-            if _PIPE_EXEC_RE.search(content):
+            if _SECRET_FILE_SOURCE_RE.search(content) and _EXFIL_SINK_RE.search(content):
+                findings.append(
+                    f"Potential credential/env harvesting and network exfiltration in `{lower_rel}`"
+                )
+            elif not is_unit_test and _PIPE_EXEC_RE.search(content):
                 findings.append(f"Suspicious remote shell pipe execution in `{lower_rel}`")
             elif (
-                (_SECRET_FILE_SOURCE_RE.search(content) and _EXFIL_SINK_RE.search(content))
-                or (
-                    not is_workflow_yaml
-                    and _ENV_DUMP_SOURCE_RE.search(content)
-                    and _EXFIL_SINK_RE.search(content)
-                )
+                not is_workflow_yaml
+                and not is_unit_test
+                and _ENV_DUMP_SOURCE_RE.search(content)
+                and _EXFIL_SINK_RE.search(content)
             ):
                 findings.append(
                     f"Potential credential/env harvesting and network exfiltration in `{lower_rel}`"

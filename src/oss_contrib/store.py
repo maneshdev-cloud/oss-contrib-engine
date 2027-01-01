@@ -73,6 +73,25 @@ class RunStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS policy_rejections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    repo_full_name TEXT NOT NULL,
+                    issue_number INTEGER,
+                    issue_title TEXT NOT NULL DEFAULT '',
+                    issue_url TEXT NOT NULL DEFAULT '',
+                    stage TEXT NOT NULL DEFAULT 'policy',
+                    ai_policy TEXT NOT NULL DEFAULT 'unknown',
+                    reason TEXT NOT NULL,
+                    repo_level INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_policy_rej_repo ON policy_rejections (repo_full_name, issue_number)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS control_flags (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -756,12 +775,13 @@ class RunStore:
         return [ContributionRun.model_validate_json(r["payload_json"]) for r in rows]
 
     def clear_all_records(self) -> dict[str, int]:
-        """Completely clear all runs, locks, blocklists, control flags, audit logs, and live events."""
+        """Completely clear all runs, locks, blocklists, rejections, control flags, audit logs, and live events."""
         counts: dict[str, int] = {}
         with self._session() as conn:
             for tbl in (
                 "runs",
                 "blocked_repos",
+                "policy_rejections",
                 "control_flags",
                 "issue_locks",
                 "repo_locks",
@@ -780,6 +800,143 @@ class RunStore:
         except sqlite3.Error:
             pass
         return counts
+
+    def record_policy_rejection(
+        self,
+        repo_full_name: str,
+        issue_number: int | None = None,
+        *,
+        issue_title: str = "",
+        issue_url: str = "",
+        stage: str = "policy",
+        ai_policy: str = "unknown",
+        reason: str = "",
+        repo_level: bool = False,
+    ) -> None:
+        """Persist a pre-fork policy/triage rejection so banned repos are skipped before forking/cloning."""
+        repo_low = repo_full_name.strip().lower()
+        clean_reason = redact_secrets(reason)[:600]
+        now = utc_now_iso()
+        with self._session() as conn:
+            if issue_number is not None:
+                existing = conn.execute(
+                    "SELECT id FROM policy_rejections WHERE lower(repo_full_name) = ? AND issue_number = ?",
+                    (repo_low, int(issue_number)),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT id FROM policy_rejections WHERE lower(repo_full_name) = ? AND issue_number IS NULL",
+                    (repo_low,),
+                ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE policy_rejections
+                    SET ts = ?, stage = ?, ai_policy = ?, reason = ?, repo_level = ?
+                    WHERE id = ?
+                    """,
+                    (now, stage, ai_policy, clean_reason, 1 if repo_level else 0, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO policy_rejections (
+                        ts, repo_full_name, issue_number, issue_title, issue_url,
+                        stage, ai_policy, reason, repo_level
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        now,
+                        repo_full_name.strip(),
+                        int(issue_number) if issue_number is not None else None,
+                        redact_secrets(issue_title)[:200],
+                        issue_url,
+                        stage,
+                        ai_policy,
+                        clean_reason,
+                        1 if repo_level else 0,
+                    ),
+                )
+
+    def is_policy_rejected_repo(self, repo_full_name: str) -> tuple[bool, str | None]:
+        """Return (rejected, reason) when an entire repository was rejected pre-fork (e.g. AI banned)."""
+        repo_low = repo_full_name.strip().lower()
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT reason FROM policy_rejections WHERE lower(repo_full_name) = ? AND repo_level = 1 ORDER BY id DESC LIMIT 1",
+                (repo_low,),
+            ).fetchone()
+        if not row:
+            return False, None
+        return True, str(row["reason"] or "Rejected by repository policy")
+
+    def is_rejected_candidate(self, repo_full_name: str, issue_number: int) -> bool:
+        """Return True if a specific (repo, issue) or its whole repository was rejected pre-fork."""
+        repo_low = repo_full_name.strip().lower()
+        with self._session() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM policy_rejections
+                WHERE lower(repo_full_name) = ?
+                  AND (repo_level = 1 OR issue_number = ?)
+                LIMIT 1
+                """,
+                (repo_low, int(issue_number)),
+            ).fetchone()
+        return row is not None
+
+    def list_policy_rejections(self, *, limit: int = 150) -> list[dict[str, Any]]:
+        """List pre-fork policy & triage rejections newest-first."""
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT * FROM policy_rejections ORDER BY id DESC LIMIT ?",
+                (min(max(1, limit), 500),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            repo = item["repo_full_name"]
+            item["repo_url"] = f"https://github.com/{repo}" if repo else ""
+            if not item.get("issue_url") and repo and item.get("issue_number"):
+                item["issue_url"] = f"https://github.com/{repo}/issues/{item['issue_number']}"
+            out.append(item)
+        return out
+
+    def set_repo_clone_cooldown(
+        self, repo_full_name: str, *, minutes: int = 45, reason: str = ""
+    ) -> None:
+        """Cool down a repository whose git clone failed/timed out so workers do not loop on it."""
+        key = f"clone_cooldown:{repo_full_name.strip().lower()}"
+        exp_iso = (datetime.now(UTC) + timedelta(minutes=max(1, minutes))).replace(microsecond=0).isoformat()
+        with self._session() as conn:
+            conn.execute(
+                """
+                INSERT INTO control_flags (key, value, reason, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (key, exp_iso, redact_secrets(reason)[:300], utc_now_iso()),
+            )
+
+    def is_repo_in_clone_cooldown(self, repo_full_name: str) -> tuple[bool, str | None]:
+        """Return (active, reason) when a repo is temporarily cooled down after a clone failure."""
+        key = f"clone_cooldown:{repo_full_name.strip().lower()}"
+        now_iso = datetime.now(UTC).replace(microsecond=0).isoformat()
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT value, reason FROM control_flags WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if not row:
+                return False, None
+            if str(row["value"]) <= now_iso:
+                conn.execute("DELETE FROM control_flags WHERE key = ?", (key,))
+                return False, None
+            return True, str(row["reason"] or f"Repository {repo_full_name} in clone cooldown")
 
     @staticmethod
     def _derive_pending_summary(r: ContributionRun) -> str:

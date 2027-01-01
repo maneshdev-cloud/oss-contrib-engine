@@ -741,6 +741,16 @@ class AutopilotController:
                             repo_full_name=cand.repo.full_name,
                             message=f"Stage B (Qualify) cleared {cand.repo.full_name}#{cand.number} -> Ready Queue ({self._ready_queue.pending_count()} waiting)",
                         )
+                    else:
+                        if self.store.is_policy_rejected_repo(cand.repo.full_name)[0]:
+                            self._ready_queue.remove_repo(cand.repo.full_name)
+                        self.store.append_live_event(
+                            source="autopilot",
+                            stage="policy",
+                            level="warn",
+                            repo_full_name=cand.repo.full_name,
+                            message=f"Stage B removed {cand.repo.full_name}#{cand.number} before fork/clone: {res}",
+                        )
                 except GitHubRateLimitError:
                     self._recent_rate_limit_hit = True
                     self._intake_queue.put(raw_item)
@@ -1289,6 +1299,7 @@ def create_dashboard_app(
     def ledger(limit: int = 200) -> dict[str, Any]:
         return {
             "items": run_store.repo_ledger_entries(limit=min(max(1, limit), 500)),
+            "rejections": run_store.list_policy_rejections(limit=150),
             "metrics": run_store.metrics_summary(),
         }
 

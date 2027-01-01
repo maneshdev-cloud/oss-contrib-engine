@@ -648,6 +648,16 @@ class ContributionPipeline:
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
                 _record_milestone(run, "policy", "Blocked by repository policy", run.error, outcome="failed")
+                self.store.record_policy_rejection(
+                    candidate.repo.full_name,
+                    candidate.number,
+                    issue_title=candidate.title,
+                    issue_url=candidate.html_url,
+                    stage="policy",
+                    ai_policy=remote_guidelines.ai_policy.value,
+                    reason=run.error,
+                    repo_level=True,
+                )
                 self._emit("policy", f"Blocked by policy: {run.error}")
                 self.store.save_run(run)
                 return run
@@ -798,14 +808,26 @@ class ContributionPipeline:
                 raise ValueError(f"Unsafe workspace path resolved outside root: {work_dir}")
             token = getattr(self.github, "token", None)
             self._emit("fork", f"Cloning {run.fork_full_name or candidate.repo.full_name} onto branch {branch_name}...")
-            ws = GitWorkspace.clone_and_branch(
-                fork_url=fork_clone_url,
-                upstream_url=candidate.repo.clone_url,
-                work_dir=work_dir,
-                branch_name=branch_name,
-                base_branch=candidate.repo.default_branch,
-                token=None if effective_mode == SubmissionMode.DRY_RUN else token,
-            )
+            try:
+                ws = GitWorkspace.clone_and_branch(
+                    fork_url=fork_clone_url,
+                    upstream_url=candidate.repo.clone_url,
+                    work_dir=work_dir,
+                    branch_name=branch_name,
+                    base_branch=candidate.repo.default_branch,
+                    token=None if effective_mode == SubmissionMode.DRY_RUN else token,
+                    depth=25 if is_remote_repo else None,
+                    single_branch=is_remote_repo,
+                    no_tags=is_remote_repo,
+                )
+            except GitCommandError as clone_exc:
+                if is_remote_repo:
+                    self.store.set_repo_clone_cooldown(
+                        candidate.repo.full_name,
+                        minutes=45,
+                        reason=redact_secrets(str(clone_exc))[:180],
+                    )
+                raise
             ws._ensure_git_identity(
                 author_name=self.settings.git_author_name,
                 author_email=self.settings.git_author_email,

@@ -15,9 +15,11 @@ import httpx
 from oss_contrib.discover import discover_candidates
 from oss_contrib.github_client import GitHubAPIError
 from oss_contrib.live_log import GLOBAL_CANCELLATION, CancellationRegistry
-from oss_contrib.models import DiscoverFilter, RunStatus
+from oss_contrib.models import DecisionVerdict, DiscoverFilter, RunStatus
 from oss_contrib.policy import fetch_guidelines_from_github
+from oss_contrib.security import detect_prompt_injection
 from oss_contrib.store import RunStore
+from oss_contrib.triage import evaluate_issue_triage
 from oss_contrib.verifier import check_remote_repo_environment_fit
 
 __all__ = [
@@ -101,6 +103,12 @@ class NonBlockingRepoQueue:
                 for it in self._items
                 if (self._item_repo(it), self._item_issue(it)) != key
             ]
+
+    def remove_repo(self, repo_full_name: str) -> None:
+        repo_low = repo_full_name.strip().lower()
+        with self._lock:
+            self._seen_keys = {k for k in self._seen_keys if k[0] != repo_low}
+            self._items = [it for it in self._items if self._item_repo(it) != repo_low]
 
     def pending_count(self) -> int:
         with self._lock:
@@ -281,6 +289,16 @@ def scout_raw_candidates(
             break
         if prev.issue_number is None or ":" in prev.repo_full_name:
             continue
+        if store.is_repo_blocked(prev.repo_full_name):
+            continue
+        if store.is_policy_rejected_repo(prev.repo_full_name)[0]:
+            continue
+        if store.get_repo_paused(prev.repo_full_name)[0]:
+            continue
+        if store.is_repo_in_clone_cooldown(prev.repo_full_name)[0]:
+            continue
+        if store.is_rejected_candidate(prev.repo_full_name, prev.issue_number):
+            continue
         key = (prev.repo_full_name.lower(), int(prev.issue_number))
         if key in handled_keys or key in seen_keys:
             continue
@@ -329,6 +347,14 @@ def scout_raw_candidates(
         for cand in discovered:
             if len(raw_items) >= limit:
                 break
+            if store.is_repo_blocked(cand.repo.full_name):
+                continue
+            if store.is_policy_rejected_repo(cand.repo.full_name)[0]:
+                continue
+            if store.is_repo_in_clone_cooldown(cand.repo.full_name)[0]:
+                continue
+            if store.is_rejected_candidate(cand.repo.full_name, cand.number):
+                continue
             key = (cand.repo.full_name.lower(), int(cand.number))
             if key in handled_keys or key in seen_keys:
                 continue
@@ -356,17 +382,28 @@ def qualify_candidate_item(
     max_repo_mb: int = 250,
     on_progress: Any = None,
 ) -> tuple[bool, dict[str, Any] | str]:
-    """Stage B Qualifier: vet AI policy, assignees, linked PRs, and environment compatibility pre-fork."""
+    """
+    Stage B Qualifier: strictly vet AI policy, governance rules, issue claims, security,
+    and remote env BEFORE any fork or clone. Stops & logs exact reason when ineligible.
+    """
     def emit(stage: str, msg: str) -> None:
         if on_progress is not None:
             on_progress(stage, msg)
 
     cand = item["candidate"]
+    issue_url = cand.html_url or f"https://github.com/{cand.repo.full_name}/issues/{cand.number}"
+
     if store.is_repo_blocked(cand.repo.full_name):
         return False, f"Repository {cand.repo.full_name} is blocklisted"
+    rej_repo, rej_reason = store.is_policy_rejected_repo(cand.repo.full_name)
+    if rej_repo:
+        return False, rej_reason or f"Repository {cand.repo.full_name} rejected by policy"
     paused, pause_reason = store.get_repo_paused(cand.repo.full_name)
     if paused:
         return False, pause_reason or f"Repository {cand.repo.full_name} is paused"
+    cd_active, cd_reason = store.is_repo_in_clone_cooldown(cand.repo.full_name)
+    if cd_active:
+        return False, cd_reason or f"Repository {cand.repo.full_name} in clone timeout cooldown"
     if cand.state.lower() != "open" or cand.assignees:
         return False, f"{cand.repo.full_name}#{cand.number} is closed or assigned"
 
@@ -387,9 +424,46 @@ def qualify_candidate_item(
         allow_unknown=allow_unknown_ai_policy
     )
     if not pol_ok:
-        msg = f"Priority check skipped {cand.repo.full_name}#{cand.number}: {'; '.join(pol_reasons)}"
+        reason_txt = "; ".join(pol_reasons)
+        msg = f"Stopped before fork/clone ({cand.repo.full_name}#{cand.number}): {reason_txt}"
+        store.record_policy_rejection(
+            cand.repo.full_name,
+            cand.number,
+            issue_title=cand.title,
+            issue_url=issue_url,
+            stage="policy",
+            ai_policy=guidelines.ai_policy.value,
+            reason=reason_txt,
+            repo_level=True,
+        )
         emit("policy", msg)
         return False, msg
+
+    comments: list[dict[str, str]] = []
+    comments_fn = getattr(github, "get_issue_comments", None)
+    if callable(comments_fn):
+        try:
+            comments = comments_fn(cand.repo.full_name, cand.number)
+        except (GitHubAPIError, httpx.HTTPError, OSError, ValueError):
+            comments = []
+
+    injection_hits = detect_prompt_injection(
+        f"{cand.title}\n{cand.body}\n" + "\n".join(c.get("body") or "" for c in comments)
+    )
+    if injection_hits:
+        reason_txt = f"Prompt injection / secret harvesting detected ({', '.join(injection_hits)})"
+        store.record_policy_rejection(
+            cand.repo.full_name,
+            cand.number,
+            issue_title=cand.title,
+            issue_url=issue_url,
+            stage="security",
+            ai_policy=guidelines.ai_policy.value,
+            reason=reason_txt,
+            repo_level=False,
+        )
+        emit("triage", f"Stopped before fork ({cand.repo.full_name}#{cand.number}): {reason_txt}")
+        return False, reason_txt
 
     env_fit = check_remote_repo_environment_fit(
         github,
@@ -397,9 +471,43 @@ def qualify_candidate_item(
         max_repo_mb=max_repo_mb,
     )
     if not env_fit.compatible:
-        msg = f"Pre-fork env check skipped {cand.repo.full_name}#{cand.number}: {'; '.join(env_fit.issues)}"
+        reason_txt = "; ".join(env_fit.issues)
+        msg = f"Stopped before fork/clone ({cand.repo.full_name}#{cand.number}): {reason_txt}"
+        store.record_policy_rejection(
+            cand.repo.full_name,
+            cand.number,
+            issue_title=cand.title,
+            issue_url=issue_url,
+            stage="env_check",
+            ai_policy=guidelines.ai_policy.value,
+            reason=reason_txt,
+            repo_level=True,
+        )
         emit("triage", msg)
         return False, msg
+
+    health_fn = getattr(github, "get_repo_health", None)
+    repo_health = cand.repo_health or (health_fn(cand.repo.full_name) if callable(health_fn) else None)
+    brief = evaluate_issue_triage(
+        cand,
+        guidelines,
+        comments,
+        health=repo_health,
+        strict_welcoming=False,
+    )
+    if brief.verdict != DecisionVerdict.PROCEED:
+        store.record_policy_rejection(
+            cand.repo.full_name,
+            cand.number,
+            issue_title=cand.title,
+            issue_url=issue_url,
+            stage="triage",
+            ai_policy=guidelines.ai_policy.value,
+            reason=brief.rationale,
+            repo_level=False,
+        )
+        emit("triage", f"Removed {cand.repo.full_name}#{cand.number} pre-fork: {brief.rationale}")
+        return False, brief.rationale
 
     enriched = dict(item)
     enriched["repo_full_name"] = cand.repo.full_name

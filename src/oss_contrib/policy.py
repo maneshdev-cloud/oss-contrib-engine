@@ -16,6 +16,10 @@ GOVERNANCE_PATHS = [
     ".github/CONTRIBUTING.md",
     "docs/CONTRIBUTING.md",
     "CONTRIBUTING.rst",
+    "AI_POLICY.md",
+    ".github/AI_POLICY.md",
+    "GOVERNANCE.md",
+    ".github/GOVERNANCE.md",
     "AGENTS.md",
     "CLAUDE.md",
     ".github/copilot-instructions.md",
@@ -37,16 +41,19 @@ _AI_BAN_PATTERNS = [
     re.compile(r"\bno\s+ai[-\s]?generated\b", re.IGNORECASE),
     re.compile(r"\bno\s+ai\s+(?:prs?|pull\s+requests?|code|contributions?)\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:ai|llm)[-\s]?generated\s+(?:prs?|pull\s+requests?|code|contributions?)\s+"
-        r"(?:are|is)\s+(?:not\s+accepted|prohibited|banned|forbidden)\b",
+        r"\b(?:ai|llm)[-\s]?(?:generated|assisted)\s+(?:prs?|pull\s+requests?|code|contributions?)\s+"
+        r"(?:are|is)\s+(?:not\s+(?:accepted|allowed|permitted|welcome)|prohibited|banned|forbidden|will\s+be\s+(?:closed|rejected))\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bdo\s+not\s+submit\s+(?:ai|llm|automated|bot)[-\s]?(?:generated\s+)?(?:prs?|pull\s+requests?)\b",
+        r"\bdo\s+not\s+(?:submit|accept)\s+(?:any\s+)?(?:ai|llm|automated|bot)[-\s]?(?:generated\s+)?(?:prs?|pull\s+requests?|code|contributions?)?\b",
         re.IGNORECASE,
     ),
+    re.compile(r"\bnot\s+accept(?:ing)?\s+(?:any\s+)?(?:ai|llm)[-\s]?(?:generated|assisted)?\b", re.IGNORECASE),
     re.compile(r"\bno\s+automated\s+(?:prs?|pull\s+requests?)\b", re.IGNORECASE),
-    re.compile(r"\bhuman[-\s]written\s+(?:code\s+)?only\b", re.IGNORECASE),
+    re.compile(r"\bhuman[-\s](?:written|only)\s*(?:code|contributions?|prs?)?\s*(?:only)?\b(?=.*\bno\b|\bhuman[-\s]only\b|\bwritten\s+only\b|\bcode\s+only\b)", re.IGNORECASE),
+    re.compile(r"\bhuman[-\s]?written\s+(?:code\s+)?only\b|\bhuman[-\s]only\s+contributions?\b", re.IGNORECASE),
+    re.compile(r"\b(?:no|ban|forbid)\s+(?:vibe[- ]?cod\w*|llm\s+code|ai\s+slop)\b", re.IGNORECASE),
     re.compile(r"\bai\s+slop\b.*\b(?:ban|block|close|reject)\b", re.IGNORECASE),
 ]
 
@@ -261,16 +268,20 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
     policy_texts: list[tuple[str, str]] = []
     ci_commands: list[str] = []
 
+    readme_full = ""
     for path, content in texts.items():
         upper = path.upper()
         lower = path.lower()
-        if "PULL_REQUEST_TEMPLATE" in upper and pr_template is None:
-            pr_template = content
+        if "PULL_REQUEST_TEMPLATE" in upper:
+            if pr_template is None:
+                pr_template = content
+            policy_texts.append((path, content))
         elif ".github/workflows/" in lower and lower.endswith((".yml", ".yaml")):
             for cmd in _extract_ci_workflow_commands(content):
                 if cmd not in ci_commands:
                     ci_commands.append(cmd)
         elif path.upper() == "README.MD":
+            readme_full = content
             section = _extract_readme_contribute_section(content)
             if section:
                 policy_texts.append((path, section))
@@ -278,10 +289,12 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
             policy_texts.append((path, content))
 
     combined = "\n".join(content for _, content in policy_texts)
+    # Also scan full README.md specifically for AI policy/ban lines outside ## Contributing
+    ai_scan_combined = combined + ("\n" + readme_full if readme_full else "")
     evidence: list[str] = []
     ai_policy = AIPolicyStatus.UNKNOWN
 
-    for line in combined.splitlines():
+    for line in ai_scan_combined.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
@@ -290,14 +303,14 @@ def analyze_guidelines_texts(repo_full_name: str, texts: dict[str, str]) -> Repo
             evidence.append(stripped)
 
     if ai_policy == AIPolicyStatus.UNKNOWN:
-        for line in combined.splitlines():
+        for line in ai_scan_combined.splitlines():
             stripped = line.strip()
             if any(pat.search(stripped) for pat in _AI_DISCLOSURE_PATTERNS):
                 ai_policy = AIPolicyStatus.ALLOWED_WITH_DISCLOSURE
                 evidence.append(stripped)
 
     if ai_policy == AIPolicyStatus.UNKNOWN:
-        for line in combined.splitlines():
+        for line in ai_scan_combined.splitlines():
             stripped = line.strip()
             if any(pat.search(stripped) for pat in _AI_ALLOWED_PATTERNS):
                 ai_policy = AIPolicyStatus.ALLOWED
@@ -364,7 +377,13 @@ def fetch_guidelines_from_github(
                 texts[f"org/.github:{path}"] = org_content
 
     readme = github.get_file_content(repo_full_name, "README.md", ref=ref)
-    if readme and _extract_readme_contribute_section(readme):
+    if readme and (
+        _extract_readme_contribute_section(readme)
+        or any(
+            pat.search(readme)
+            for pat in (*_AI_BAN_PATTERNS, *_AI_DISCLOSURE_PATTERNS, *_AI_ALLOWED_PATTERNS)
+        )
+    ):
         texts["README.md"] = readme
 
     if not any("PULL_REQUEST_TEMPLATE" in p.upper() for p in texts):
@@ -407,7 +426,10 @@ def load_guidelines_from_directory(repo_full_name: str, repo_dir: Path) -> RepoG
     readme_path = repo_dir / "README.md"
     if readme_path.is_file():
         readme = readme_path.read_text(encoding="utf-8", errors="replace")
-        if _extract_readme_contribute_section(readme):
+        if _extract_readme_contribute_section(readme) or any(
+            pat.search(readme)
+            for pat in (*_AI_BAN_PATTERNS, *_AI_DISCLOSURE_PATTERNS, *_AI_ALLOWED_PATTERNS)
+        ):
             texts["README.md"] = readme
 
     tpl_dir = repo_dir / ".github" / "PULL_REQUEST_TEMPLATE"

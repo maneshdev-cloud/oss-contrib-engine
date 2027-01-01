@@ -103,10 +103,12 @@ def _run_git(
     empty_hooks = Path(tempfile.gettempdir()) / "oss_contrib_empty_hooks"
     empty_hooks.mkdir(parents=True, exist_ok=True)
     safe_flags = ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={empty_hooks}"]
-    cmd = ["git", *safe_flags, *args]
     verb = _infer_git_verb(args)
+    if verb in ("clone", "fetch", "pull"):
+        safe_flags.extend(["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=35"])
+    cmd = ["git", *safe_flags, *args]
     eff_timeout = timeout_sec if timeout_sec is not None else (
-        180 if verb in ("clone", "fetch", "pull", "push") else 60
+        300 if verb in ("clone", "fetch", "pull", "push") else 60
     )
     if verb in _LOGGED_GIT_VERBS:
         safe_arg_text = redact_secrets(" ".join(shlex.quote(a) if " " in a else a for a in args))
@@ -194,17 +196,43 @@ class GitWorkspace:
         base_branch: str = "main",
         token: str | None = None,
         depth: int | None = None,
+        single_branch: bool = False,
+        no_tags: bool = False,
     ) -> GitWorkspace:
-        """Clone fork_url into work_dir, attach upstream, and create branch_name."""
+        """Clone fork_url into work_dir (shallow/fast when depth set), attach upstream, and create branch_name."""
         if work_dir.exists():
             shutil.rmtree(work_dir, onexc=_handle_remove_readonly)
         work_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        clone_args = ["clone"]
-        if depth and depth > 0:
-            clone_args.extend(["--depth", str(depth)])
-        clone_args.extend([fork_url, str(work_dir)])
-        _run_git(clone_args, env=_auth_git_env(fork_url, token))
+        def _build_clone_cmd(*, include_branch: bool) -> list[str]:
+            c_args = ["clone"]
+            if depth and depth > 0:
+                c_args.extend(["--depth", str(depth)])
+            if no_tags:
+                c_args.append("--no-tags")
+            if single_branch:
+                c_args.append("--single-branch")
+                if include_branch and base_branch:
+                    c_args.extend(["--branch", base_branch])
+            c_args.extend([fork_url, str(work_dir)])
+            return c_args
+
+        try:
+            _run_git(
+                _build_clone_cmd(include_branch=bool(single_branch and base_branch)),
+                env=_auth_git_env(fork_url, token),
+                timeout_sec=300,
+            )
+        except GitCommandError:
+            if not (single_branch and base_branch):
+                raise
+            if work_dir.exists():
+                shutil.rmtree(work_dir, onexc=_handle_remove_readonly)
+            _run_git(
+                _build_clone_cmd(include_branch=False),
+                env=_auth_git_env(fork_url, token),
+                timeout_sec=300,
+            )
 
         ws = cls(work_dir=work_dir, token=token)
         ws._ensure_git_identity()
@@ -216,10 +244,17 @@ class GitWorkspace:
             _run_git(["remote", "set-url", "upstream", upstream_url], cwd=work_dir)
 
         try:
+            fetch_args = ["fetch"]
+            if depth and depth > 0:
+                fetch_args.extend(["--depth", str(depth)])
+            if no_tags:
+                fetch_args.append("--no-tags")
+            fetch_args.extend(["upstream", base_branch])
             _run_git(
-                ["fetch", "upstream", base_branch],
+                fetch_args,
                 cwd=work_dir,
                 env=_auth_git_env(upstream_url, token),
+                timeout_sec=300,
             )
             _run_git(["checkout", "-B", branch_name, f"upstream/{base_branch}"], cwd=work_dir)
         except GitCommandError:
