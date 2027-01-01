@@ -342,3 +342,38 @@ def test_agy_plan_issue_enforces_read_only_and_reverts_unauthorized_writes(tmp_p
     assert target_file.read_text(encoding="utf-8") == "VALUE = 1\n"
     assert not (tmp_path / "rogue.txt").exists()
     assert plan.source != "agy_planner"
+
+
+def test_agy_backend_passes_configurable_model_and_effort_and_rejects_invalid(tmp_path, monkeypatch):
+    import pytest
+    from pydantic import ValidationError
+
+    from oss_contrib.agent_backends import resolve_backend
+    from oss_contrib.config import EngineSettings
+
+    defaults = EngineSettings()
+    assert defaults.agy_triage_effort == "low"
+    assert defaults.agy_plan_effort == "low"
+    assert defaults.agy_solve_effort == "high"
+
+    with pytest.raises(ValidationError):
+        EngineSettings(agy_solve_effort="turbo")
+
+    monkeypatch.setattr(
+        "oss_contrib.agent_backends._find_cli",
+        lambda name: "C:/bin/agy.exe" if name == "agy" else None,
+    )
+    cfg = EngineSettings(
+        agy_model="gemini-helium-high",
+        agy_solve_effort="xhigh",
+        agy_plan_effort="low",
+    )
+    backend = resolve_backend("agy", settings=cfg)
+    solve_cmd = backend.build_command(_sample_task(tmp_path))
+    plan_cmd = backend.build_command(_sample_task(tmp_path), mode="plan")
+
+    assert "--server" not in solve_cmd
+    assert "--model" in solve_cmd and solve_cmd[solve_cmd.index("--model") + 1] == "gemini-helium-high"
+    assert "--effort" in solve_cmd and solve_cmd[solve_cmd.index("--effort") + 1] == "xhigh"
+    assert "--model" in plan_cmd and plan_cmd[plan_cmd.index("--model") + 1] == "gemini-helium-high"
+    assert "--effort" in plan_cmd and plan_cmd[plan_cmd.index("--effort") + 1] == "low"

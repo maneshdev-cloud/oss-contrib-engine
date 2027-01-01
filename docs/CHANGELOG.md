@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-01 — Item C: Add configurable `--model` and `--effort` (`low` triage / `high` solve); drop `--server`
+- **What changed:**
+  - Added `ALLOWED_AGY_EFFORTS`, `normalize_agy_effort`, `agy_model`, `agy_triage_model`, `agy_triage_effort` (`"low"`), `agy_plan_effort` (`"low"`), `agy_solve_effort` (`"high"`), and `get_agy_triage_model()` in `src/oss_contrib/config.py`.
+  - Updated `AgyCliBackend` and `resolve_backend` (`src/oss_contrib/agent_backends.py`) and `build_ai_triage_evaluator` (`src/oss_contrib/triage.py`) plus all callers (`pipeline.py`, `cli.py`, `dashboard.py`) to pass configurable `--model` and `--effort`.
+  - Added tests `test_agy_backend_passes_configurable_model_and_effort_and_rejects_invalid` (`tests/test_backends.py`) and `test_ai_triage_passes_configured_model_and_low_effort` (`tests/test_agentic_forks_and_prefork.py`).
+- **Why:**
+  - Empirically tested `agy server start` + `--server`: `agy --server -p ...` fails (`Error: --server is only supported for interactive local sessions`), and standalone `-p` with `agy server` running took `54.51s` wall (`38.38s` internal) vs `42.28s` baseline. Kept standalone `-p` without `--server`, while exposing `--effort` (`low` for triage/plan, `high` for solve) and `--model` configuration.
+- **How tested:**
+  - Measured `agy server` & `--server` calls directly, verified TDD RED failures on both new tests, and verified `ruff check src tests` + full `pytest -q` pass cleanly.
+
 ## 2027-01-01 — Item B: Enforce read-only isolation for AI triage & `plan_issue`
 - **What changed:**
   - Verified empirically that combining `--mode plan --disable-slash-commands` on `agy` prints `warning: --mode plan has no effect while slash command expansion is disabled` and allows workspace file writes (`FILE2_EXISTS=True`), whereas `--mode plan` without `--disable-slash-commands` stays read-only (`FILE1_EXISTS=False`).

@@ -17,7 +17,7 @@ from typing import Any, Protocol
 import httpx
 from pydantic import BaseModel, Field
 
-from oss_contrib.config import EngineSettings
+from oss_contrib.config import EngineSettings, normalize_agy_effort
 from oss_contrib.models import EditPlan, RepoGuidelines
 from oss_contrib.repo_map import build_repo_map
 from oss_contrib.sandbox import (
@@ -497,9 +497,21 @@ class AgyCliBackend:
 
     name = "agy"
 
-    def __init__(self, executable: str | None = None, *, mode: str = "accept-edits") -> None:
+    def __init__(
+        self,
+        executable: str | None = None,
+        *,
+        mode: str = "accept-edits",
+        model: str | None = None,
+        solve_effort: str = "high",
+        plan_effort: str = "low",
+    ) -> None:
         self.executable = executable or _find_cli("agy") or "agy"
         self.mode = mode
+        clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+        self.model: str | None = clean_model
+        self.solve_effort: str = normalize_agy_effort(solve_effort)
+        self.plan_effort: str = normalize_agy_effort(plan_effort)
 
     def build_command(
         self,
@@ -507,9 +519,17 @@ class AgyCliBackend:
         *,
         prompt_override: str | None = None,
         mode: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
         timeout_sec: int = 300,
     ) -> list[str]:
         active_mode = mode or self.mode
+        chosen_model = (model.strip() if isinstance(model, str) and model.strip() else None) or self.model
+        chosen_effort = (
+            normalize_agy_effort(effort)
+            if effort is not None
+            else (self.plan_effort if active_mode == "plan" else self.solve_effort)
+        )
         cmd = [
             self.executable,
             "-p",
@@ -518,7 +538,11 @@ class AgyCliBackend:
             "json",
             "--mode",
             active_mode,
+            "--effort",
+            chosen_effort,
         ]
+        if chosen_model:
+            cmd.extend(["--model", chosen_model])
         if active_mode == "plan":
             cmd.append("--sandbox")
         cmd.extend(["--print-timeout", f"{max(30, timeout_sec)}s"])
@@ -1246,7 +1270,12 @@ def resolve_backend(
         exe = _find_cli("agy")
         if not exe:
             raise BackendUnavailableError("`agy` CLI is not on PATH.")
-        return AgyCliBackend(exe)
+        return AgyCliBackend(
+            exe,
+            model=cfg.agy_model,
+            solve_effort=cfg.agy_solve_effort,
+            plan_effort=cfg.agy_plan_effort,
+        )
     if name == "llm_api":
         api_key = (
             cfg.get_llm_api_key()

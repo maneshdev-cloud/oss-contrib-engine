@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from oss_contrib.agent_backends import is_quota_or_credit_error
+from oss_contrib.config import normalize_agy_effort
 from oss_contrib.models import (
     AIPolicyStatus,
     DecisionBrief,
@@ -576,6 +577,8 @@ def build_ai_triage_evaluator(
     api_key: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    agy_model: str | None = None,
+    effort: str = "low",
     timeout_sec: int = 45,
 ) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
     """
@@ -586,6 +589,8 @@ def build_ai_triage_evaluator(
     claude_bin = shutil.which("claude")
     codex_bin = shutil.which("codex")
     chosen = preferred_backend.lower()
+    clean_agy_model = agy_model.strip() if isinstance(agy_model, str) and agy_model.strip() else None
+    normalized_effort = normalize_agy_effort(effort)
 
     def _call_reviewer(ctx: dict[str, Any]) -> dict[str, Any] | None:
         prompt = (
@@ -615,17 +620,22 @@ def build_ai_triage_evaluator(
                     else:
                         arg_prompt = prompt
                     try:
+                        agy_cmd = [
+                            agy_bin,
+                            "-p",
+                            arg_prompt,
+                            "--mode",
+                            "plan",
+                            "--sandbox",
+                            "--effort",
+                            normalized_effort,
+                            "--output-format",
+                            "json",
+                        ]
+                        if clean_agy_model:
+                            agy_cmd.extend(["--model", clean_agy_model])
                         rc, raw = run_popen_with_timeout(
-                            [
-                                agy_bin,
-                                "-p",
-                                arg_prompt,
-                                "--mode",
-                                "plan",
-                                "--sandbox",
-                                "--output-format",
-                                "json",
-                            ],
+                            agy_cmd,
                             cwd=ro_dir,
                             env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
                             timeout_sec=timeout_sec,

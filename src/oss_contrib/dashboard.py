@@ -513,7 +513,11 @@ class AutopilotController:
             else:
                 pipe = self._pipeline_factory(base_gh)
             backend_obj = resolve_backend(req.backend, settings=self.settings)
-            triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
+            triage_eval = build_ai_triage_evaluator(
+                preferred_backend=req.backend,
+                agy_model=self.settings.get_agy_triage_model(),
+                effort=self.settings.agy_triage_effort,
+            )
             with bind_live_sink(self.store, run_id=run_id, repo_full_name=cand.repo.full_name):
                 pipe._emit(
                     "discover",
@@ -1479,7 +1483,11 @@ def create_dashboard_app(
             if req.allow_unknown_ai_policy is None
             else req.allow_unknown_ai_policy
         )
-        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
+        triage_eval = build_ai_triage_evaluator(
+            preferred_backend=req.backend,
+            agy_model=pipe.settings.get_agy_triage_model(),
+            effort=pipe.settings.agy_triage_effort,
+        )
         try:
             if req.explicit_repo and req.issue_number:
                 pipe.run_issue(
@@ -1664,7 +1672,11 @@ def create_dashboard_app(
             return {"runs": [placeholder.model_dump()]}
 
         pipe = _pipeline()
-        triage_eval = build_ai_triage_evaluator(preferred_backend=req.backend)
+        triage_eval = build_ai_triage_evaluator(
+            preferred_backend=req.backend,
+            agy_model=cfg.get_agy_triage_model(),
+            effort=cfg.agy_triage_effort,
+        )
         if req.explicit_repo and req.issue_number:
             try:
                 run = pipe.run_issue(

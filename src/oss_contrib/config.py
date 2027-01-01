@@ -10,6 +10,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from oss_contrib.models import SubmissionMode
 
 _ALLOWED_SANDBOX_MODES = {"auto", "local", "docker"}
+ALLOWED_AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+
+def normalize_agy_effort(val: str) -> str:
+    """Validate and normalize Antigravity (`agy`) reasoning effort levels."""
+    norm = val.strip().lower()
+    if norm not in ALLOWED_AGY_EFFORTS:
+        raise ValueError(
+            f"Invalid agy effort {val!r}; expected one of {sorted(ALLOWED_AGY_EFFORTS)}"
+        )
+    return norm
 
 
 class EngineSettings(BaseSettings):
@@ -27,6 +38,11 @@ class EngineSettings(BaseSettings):
     llm_api_key: SecretStr | None = None
     llm_base_url: str | None = None
     llm_model: str | None = None
+    agy_model: str | None = None
+    agy_triage_model: str | None = None
+    agy_triage_effort: str = "low"
+    agy_plan_effort: str = "low"
+    agy_solve_effort: str = "high"
     dashboard_token: SecretStr | None = None
 
     mode: SubmissionMode = SubmissionMode.DRY_RUN
@@ -74,6 +90,14 @@ class EngineSettings(BaseSettings):
                 f"Invalid sandbox_mode {val!r}; expected one of {sorted(_ALLOWED_SANDBOX_MODES)}"
             )
         return norm
+
+    @field_validator("agy_triage_effort", "agy_plan_effort", "agy_solve_effort")
+    @classmethod
+    def _validate_agy_effort(cls, val: str) -> str:
+        return normalize_agy_effort(val)
+
+    def get_agy_triage_model(self) -> str | None:
+        return self.agy_triage_model or self.agy_model
 
     def get_github_token(self) -> str | None:
         return self.github_token.get_secret_value() if self.github_token else None

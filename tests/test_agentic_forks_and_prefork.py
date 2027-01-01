@@ -144,6 +144,41 @@ def test_ai_triage_enforces_read_only_flags_and_isolated_cwd(monkeypatch):
     assert evaluator({"repo": "org/demo", "issue": 4, "title": "Rogue write"}) is None
 
 
+def test_ai_triage_passes_configured_model_and_low_effort(monkeypatch):
+    seen_cmds: list[list[str]] = []
+
+    def _ok(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return 0, json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": json.dumps({"verdict": "proceed", "confidence": 80}),
+            }
+        )
+
+    monkeypatch.setattr(
+        "oss_contrib.triage.shutil.which",
+        lambda name: "C:/bin/agy.exe" if name == "agy" else None,
+    )
+    monkeypatch.setattr("oss_contrib.triage.run_popen_with_timeout", _ok)
+
+    default_eval = build_ai_triage_evaluator(preferred_backend="agy")
+    assert default_eval is not None
+    default_eval({"repo": "org/demo", "issue": 5})
+    assert "--effort" in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index("--effort") + 1] == "low"
+    assert "--server" not in seen_cmds[0]
+
+    custom_eval = build_ai_triage_evaluator(
+        preferred_backend="agy",
+        agy_model="gemini-4-hydrogen-low",
+        effort="medium",
+    )
+    assert custom_eval is not None
+    custom_eval({"repo": "org/demo", "issue": 6})
+    assert "--model" in seen_cmds[1] and seen_cmds[1][seen_cmds[1].index("--model") + 1] == "gemini-4-hydrogen-low"
+    assert "--effort" in seen_cmds[1] and seen_cmds[1][seen_cmds[1].index("--effort") + 1] == "medium"
+
+
 def test_prefork_env_fit_skips_unfit_repo_before_forking(tmp_path):
     class _EnvCheckGitHub:
         def __init__(self) -> None:

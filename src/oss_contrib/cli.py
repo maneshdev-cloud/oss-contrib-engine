@@ -327,6 +327,8 @@ def triage(
                 api_key=settings.get_llm_api_key(),
                 base_url=settings.llm_base_url,
                 model=settings.llm_model,
+                agy_model=settings.get_agy_triage_model(),
+                effort=settings.agy_triage_effort,
             )
             if think
             else None
@@ -419,6 +421,8 @@ def run(
                 api_key=settings.get_llm_api_key(),
                 base_url=settings.llm_base_url,
                 model=settings.llm_model,
+                agy_model=settings.get_agy_triage_model(),
+                effort=settings.agy_triage_effort,
             )
             if think
             else None

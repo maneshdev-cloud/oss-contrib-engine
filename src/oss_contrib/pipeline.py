@@ -701,7 +701,11 @@ class ContributionPipeline:
             )
             active_llm_triage = llm_triage_evaluator
             if active_llm_triage is None and getattr(backend, "name", "") != "mock":
-                active_llm_triage = build_ai_triage_evaluator(preferred_backend=backend.name)
+                active_llm_triage = build_ai_triage_evaluator(
+                    preferred_backend=backend.name,
+                    agy_model=self.settings.get_agy_triage_model(),
+                    effort=self.settings.agy_triage_effort,
+                )
             brief = evaluate_issue_triage(
                 candidate,
                 remote_guidelines,
