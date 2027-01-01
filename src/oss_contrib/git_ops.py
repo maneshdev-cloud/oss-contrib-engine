@@ -143,21 +143,22 @@ def _run_git(
     stderr_text = ""
     try:
         while True:
-            rc = proc.poll()
-            if rc is not None:
-                stdout_text, stderr_text = proc.communicate()
-                break
             if GLOBAL_CANCELLATION.is_cancelled(rid):
                 cancelled = True
                 _kill_proc_tree(proc)
                 stdout_text, stderr_text = proc.communicate()
                 break
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 timed_out = True
                 _kill_proc_tree(proc)
                 stdout_text, stderr_text = proc.communicate()
                 break
-            time.sleep(0.15)
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=min(0.5, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     finally:
         GLOBAL_CANCELLATION.unregister_process(proc)
 

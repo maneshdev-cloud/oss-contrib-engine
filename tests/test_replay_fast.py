@@ -732,3 +732,26 @@ def test_artifacts_and_fallback_patch_survive_post_solve_crash(tmp_path):
     assert (art_dir / "changes.patch").is_file()
     patch_text = (art_dir / "changes.patch").read_text(encoding="utf-8")
     assert "return 2" in patch_text
+
+
+def test_run_git_large_diff_does_not_deadlock_pipe(tmp_path):
+    import time
+
+    from oss_contrib.git_ops import GitWorkspace
+
+    repo_dir = tmp_path / "big_diff_repo"
+    repo_dir.mkdir()
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "t@example.com")
+    _git(repo_dir, "config", "user.name", "T")
+    (repo_dir / "big.txt").write_text("line\n", encoding="utf-8")
+    _git(repo_dir, "add", "big.txt")
+    _git(repo_dir, "commit", "-m", "init")
+
+    # >200 KB diff exceeds Windows 64 KB OS pipe buffer
+    (repo_dir / "big.txt").write_text("modified line 1234567890\n" * 10000, encoding="utf-8")
+    ws = GitWorkspace(repo_dir)
+    t0 = time.monotonic()
+    stats = ws.diff_stats()
+    assert time.monotonic() - t0 < 10.0
+    assert len(stats["diff_text"]) > 200000

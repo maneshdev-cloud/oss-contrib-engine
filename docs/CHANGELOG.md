@@ -1,5 +1,16 @@
 # Changelog
 
+## 2027-01-02 — Chunk 1 (Tasks 1.1–1.5): Git diff speed & pipe-deadlock fix, crash-resilient artifacts, verifier gating hierarchy, and Baseline A
+- **What changed:**
+  - **1.1 (`src/oss_contrib/git_ops.py`):** Excluded workspace-internal directories (`.venv`, `node_modules`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `__pycache__`) via git pathspecs in `_parse_porcelain_status`, passed `-c core.autocrlf=false -c core.fsmonitor=false`, scoped `diff_stats()` to explicit changed-file pathspecs, logged >10s git warnings, and fixed the Windows `subprocess.Popen` pipe-buffer deadlock in `_run_git` by draining via `proc.communicate(timeout=...)` instead of `proc.poll()`.
+  - **1.2 (`src/oss_contrib/pipeline.py`, `src/oss_contrib/models.py`):** Added `ContributionRun.failure_category` and `_extract_best_effort_patch` fallback in `run_candidate`'s error handler so `run.json` and `changes.patch` are always written on post-solve crashes.
+  - **1.3–1.4 (`src/oss_contrib/verifier.py`, `src/oss_contrib/models.py`, `src/oss_contrib/pipeline.py`, `tests/test_verifier_false_negatives.py`):** Added `src/<pkg>` layout detection (`-o pythonpath=src`), `skipped_unavailable` advisory status for missing doc-extracted tools, base-commit diff filtering for lint checks (`ruff`/`flake8` on changed files only), documented Tier 1/2/3 gating hierarchy, and `env_error` detection + one automatic repair (`NEEDS_ENV_FIX` when unresolvable).
+  - **1.5 (`benchmarks/results/baselineA-2027-01-02.json`):** Executed Baseline A across all 7 validated instances (`--backend agy --workers 2 --timeout-sec 900 --max-attempts 2 --skip-policy-triage`) and recorded hidden Docker grades.
+- **Why:**
+  - Eliminate post-solve patch loss, eliminate Windows pipe-buffer deadlocks on large diffs, prevent verifier false negatives on `src/` layouts and pre-existing lint noise, and establish a trustworthy Baseline A.
+- **How tested:**
+  - Verified `ruff check src tests` (`All checks passed!`) and `.venv\Scripts\python.exe -m pytest` (`-m fast` suite), including new regression tests in `tests/test_replay_fast.py` and `tests/test_verifier_false_negatives.py`.
+
 ## 2027-01-02 — Multi-rule exhaustive AI policy extraction, `draft_pr_only` enforcement, and `diff_stats` timeout bump
 - **What changed:**
   - Upgraded `build_ai_policy_classifier` and `analyze_guidelines_texts` (`src/oss_contrib/policy.py`, `src/oss_contrib/models.py`) to extract an exhaustive `rules` list (`[{quote, rule_id, engine_can_comply, reason}]`) across the full policy instead of stopping at the first regex/LLM match.

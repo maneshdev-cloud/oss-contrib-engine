@@ -1,0 +1,218 @@
+{
+  "results": [
+    {
+      "instance_id": "pallets__flask-4992",
+      "contamination_risk": true,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "needs_env_fix",
+      "verification_passed": false,
+      "env_error": true,
+      "patch_chars": 3633,
+      "edited_files": [
+        "CHANGES.rst",
+        "docs/config.rst",
+        "src/flask/config.py",
+        "tests/test_config.py"
+      ],
+      "gold_files": [
+        "src/flask/config.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 45.121,
+        "index_and_baseline": 43.817,
+        "solve_verify": 294.164,
+        "hidden_grade": 14.017
+      },
+      "input_tokens": 148167,
+      "output_tokens": 38020,
+      "estimated_cost_usd": 0.927063,
+      "failure_category": "",
+      "error": "Loop detection triggered: repeated identical edit and failure.\nCommand `pytest` exited 4:\nImportError while loading conftest '/workspace/tests/conftest.py'.\ntests/conftest.py:9: in <module>\n    from flask import Flask\nsrc/flask/__init__.py:"
+    },
+    {
+      "instance_id": "pallets__flask-5063",
+      "contamination_risk": true,
+      "hidden_resolved": false,
+      "patch_applied": true,
+      "engine_status": "error",
+      "verification_passed": null,
+      "env_error": false,
+      "patch_chars": 7628,
+      "edited_files": [
+        "src/flask/cli.py",
+        "tests/test_cli.py"
+      ],
+      "gold_files": [
+        "src/flask/cli.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 14.292,
+        "index_and_baseline": 24.609,
+        "hidden_grade": 10.149
+      },
+      "input_tokens": 140931,
+      "output_tokens": 42730,
+      "estimated_cost_usd": 1.117316,
+      "failure_category": "flaky_env",
+      "error": "git diff timed out after 180s."
+    },
+    {
+      "instance_id": "pallets__markupsafe-507",
+      "contamination_risk": false,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "forked",
+      "verification_passed": true,
+      "env_error": false,
+      "patch_chars": 5645,
+      "edited_files": [
+        "CHANGES.rst",
+        "pyproject.toml",
+        "tests/test_ext_init.py",
+        "tests/test_leak.py",
+        "tests/test_free_threading.py"
+      ],
+      "gold_files": [
+        "pyproject.toml",
+        "uv.lock"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 9.996,
+        "index_and_baseline": 9.938,
+        "solve_verify": 463.117,
+        "hidden_grade": 5.993
+      },
+      "input_tokens": 152437,
+      "output_tokens": 83586,
+      "estimated_cost_usd": 1.526337,
+      "failure_category": "",
+      "error": ""
+    },
+    {
+      "instance_id": "keleshev__schema-345",
+      "contamination_risk": false,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "error",
+      "verification_passed": null,
+      "env_error": false,
+      "patch_chars": 10443,
+      "edited_files": [
+        "schema/__init__.py",
+        "test_schema.py"
+      ],
+      "gold_files": [
+        "schema/__init__.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 10.622,
+        "index_and_baseline": 28.352,
+        "hidden_grade": 6.047
+      },
+      "input_tokens": 79870,
+      "output_tokens": 61820,
+      "estimated_cost_usd": 0.934546,
+      "failure_category": "",
+      "error": "git diff timed out after 180s."
+    },
+    {
+      "instance_id": "keleshev__schema-253",
+      "contamination_risk": false,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "forked",
+      "verification_passed": true,
+      "env_error": false,
+      "patch_chars": 1680,
+      "edited_files": [
+        "schema/__init__.py",
+        "test_schema.py"
+      ],
+      "gold_files": [
+        "schema/__init__.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 6.263,
+        "index_and_baseline": 16.161,
+        "solve_verify": 139.457,
+        "hidden_grade": 4.985
+      },
+      "input_tokens": 85788,
+      "output_tokens": 12831,
+      "estimated_cost_usd": 0.486394,
+      "failure_category": "",
+      "error": ""
+    },
+    {
+      "instance_id": "lepture__mistune-494",
+      "contamination_risk": false,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "forked",
+      "verification_passed": true,
+      "env_error": false,
+      "patch_chars": 1628,
+      "edited_files": [
+        "src/mistune/list_parser.py",
+        "tests/test_misc.py"
+      ],
+      "gold_files": [
+        "src/mistune/list_parser.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 12.44,
+        "index_and_baseline": 29.505,
+        "solve_verify": 174.542,
+        "hidden_grade": 8.897
+      },
+      "input_tokens": 48725,
+      "output_tokens": 7113,
+      "estimated_cost_usd": 0.309725,
+      "failure_category": "",
+      "error": ""
+    },
+    {
+      "instance_id": "lepture__mistune-484",
+      "contamination_risk": false,
+      "hidden_resolved": true,
+      "patch_applied": true,
+      "engine_status": "forked",
+      "verification_passed": true,
+      "env_error": false,
+      "patch_chars": 2357,
+      "edited_files": [
+        "src/mistune/renderers/markdown.py",
+        "tests/test_renderers.py"
+      ],
+      "gold_files": [
+        "src/mistune/renderers/markdown.py"
+      ],
+      "files_match_gold": true,
+      "attempts": 0,
+      "stage_durations_sec": {
+        "fork_clone": 9.106,
+        "index_and_baseline": 34.516,
+        "solve_verify": 405.643,
+        "hidden_grade": 7.685
+      },
+      "input_tokens": 105881,
+      "output_tokens": 29182,
+      "estimated_cost_usd": 0.840962,
+      "failure_category": "",
+      "error": ""
+    }
+  ]
+}
