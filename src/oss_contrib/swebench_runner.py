@@ -21,7 +21,7 @@ from oss_contrib.agent_backends import AgentTask, CodingAgentBackend
 from oss_contrib.ast_guard import inspect_patch_integrity
 from oss_contrib.git_ops import GitWorkspace, _handle_remove_readonly
 from oss_contrib.repo_map import build_repo_map
-from oss_contrib.sandbox import LocalSandbox
+from oss_contrib.sandbox import _has_local_docker_image, select_sandbox
 from oss_contrib.security import wrap_untrusted_text
 
 
@@ -255,6 +255,20 @@ def _build_swebench_prompt(spec: SWEBenchInstanceSpec, repo_map_text: str) -> st
     )
 
 
+def _resolve_swebench_docker_image(
+    instance_id: str = "",
+    docker_image: str | None = None,
+) -> tuple[str | None, bool]:
+    """Return `(image_tag, is_swebench_image)` preferring locally pulled SWE-bench images."""
+    if docker_image:
+        return docker_image, docker_image.startswith("swebench/")
+    if instance_id:
+        tag = f"swebench/sweb.eval.x86_64.{instance_id.replace('__', '_1776_')}:latest"
+        if _has_local_docker_image(tag):
+            return tag, True
+    return None, False
+
+
 def _grade_instance_locally(
     work_dir: Path,
     *,
@@ -263,8 +277,12 @@ def _grade_instance_locally(
     pass_to_pass: list[str],
     timeout_sec: int,
     allow_uv_eval_venv: bool = False,
+    instance_id: str = "",
+    sandbox_mode: str = "docker",
+    require_container: bool = True,
+    docker_image: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Apply hidden gold `test_patch` after agent finishes and grade FAIL_TO_PASS + PASS_TO_PASS."""
+    """Apply hidden gold `test_patch` after agent finishes and grade FAIL_TO_PASS + PASS_TO_PASS inside Docker."""
     grade_dir = work_dir.parent / f"{work_dir.name}_grade"
     if grade_dir.exists():
         shutil.rmtree(grade_dir, onexc=_handle_remove_readonly)
@@ -297,22 +315,45 @@ def _grade_instance_locally(
             )
             if apply_res.returncode != 0:
                 err_txt = apply_res.stderr.decode("utf-8", errors="replace").strip()
-                return False, "local_pytest", f"test_patch_apply_failed: {err_txt[:160]}"
+                return False, "docker_pytest", f"test_patch_apply_failed: {err_txt[:160]}"
 
-        sandbox = LocalSandbox()
-        pytest_bin = Path(os.sys.executable)
+        chosen_image, is_swebench_img = _resolve_swebench_docker_image(
+            instance_id=instance_id,
+            docker_image=docker_image,
+        )
+        sandbox = select_sandbox(
+            sandbox_mode,
+            stack="python",
+            image=chosen_image,
+            require_container=require_container,
+        )
         extra_opts = ["-o", "pythonpath=src"] if (grade_dir / "src").is_dir() else []
         f2p_targets = [t for t in fail_to_pass if t][:30]
         p2p_targets = [t for t in pass_to_pass if t][:25]
         initial_targets = f2p_targets or p2p_targets
 
+        if sandbox.kind == "docker-isolated":
+            active_mode = "docker_swebench" if is_swebench_img else "docker_pytest"
+            py_bin = (
+                "/opt/miniconda3/envs/testbed/bin/python"
+                if is_swebench_img
+                else "python"
+            )
+        else:
+            active_mode = "local_pytest"
+            py_bin = str(Path(os.sys.executable))
+
         res = sandbox.run(
-            [str(pytest_bin), "-m", "pytest", "-q", *extra_opts, *initial_targets],
+            [py_bin, "-m", "pytest", "-q", *extra_opts, *initial_targets],
             cwd=grade_dir,
             timeout_sec=min(timeout_sec, 120),
         )
-        active_mode = "local_pytest"
-        if res.exit_code != 0 and allow_uv_eval_venv and shutil.which("uv"):
+        if (
+            res.exit_code != 0
+            and sandbox.kind != "docker-isolated"
+            and allow_uv_eval_venv
+            and shutil.which("uv")
+        ):
             lower_out = res.output_tail.lower()
             if "modulenotfounderror" in lower_out or "importerror" in lower_out:
                 venv_dir = grade_dir / ".eval_venv"
@@ -326,17 +367,18 @@ def _grade_instance_locally(
                     )
                     venv_py = venv_dir / "Scripts" / "python.exe"
                     if ir.exit_code == 0 and venv_py.is_file():
-                        pytest_bin = venv_py
+                        py_bin = str(venv_py)
                         active_mode = "isolated_uv_venv"
                         res = sandbox.run(
-                            [str(pytest_bin), "-m", "pytest", "-q", *initial_targets],
+                            [py_bin, "-m", "pytest", "-q", *initial_targets],
                             cwd=grade_dir,
                             timeout_sec=min(timeout_sec, 120),
                         )
 
         if res.exit_code == 0 and f2p_targets and p2p_targets:
+            p2p_extra = extra_opts if active_mode != "isolated_uv_venv" else []
             res_p2p = sandbox.run(
-                [str(pytest_bin), "-m", "pytest", "-q", *(extra_opts if active_mode == "local_pytest" else []), *p2p_targets],
+                [py_bin, "-m", "pytest", "-q", *p2p_extra, *p2p_targets],
                 cwd=grade_dir,
                 timeout_sec=min(timeout_sec, 120),
             )
@@ -349,8 +391,8 @@ def _grade_instance_locally(
             last_err = res.output_tail.strip().splitlines()[-1][:140] if res.output_tail.strip() else "ImportError"
             return (
                 False,
-                "docker_unavailable_local_pytest",
-                f"env_docker_unavailable: {last_err}",
+                active_mode,
+                f"missing_dependency: {last_err}",
             )
         return False, active_mode, f"tests_failed_exit_{res.exit_code}: {res.output_tail.strip()[-180:]}"
     finally:
@@ -544,6 +586,7 @@ def run_swebench_subset(
             pass_to_pass=spec.pass_to_pass,
             timeout_sec=per_instance_timeout_sec,
             allow_uv_eval_venv=allow_uv_eval_venv,
+            instance_id=spec.instance_id,
         )
         if ok:
             resolved += 1

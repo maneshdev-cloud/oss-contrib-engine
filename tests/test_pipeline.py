@@ -318,3 +318,67 @@ def test_pipeline_redacts_caught_secrets_from_artifacts_and_db(tmp_path):
     assert "[REDACTED_SECRET]" in run.diff_patch
     saved_json = (settings.artifacts_dir / run.run_id / "run.json").read_text(encoding="utf-8")
     assert "github_pat_" not in saved_json
+
+
+def test_sync_pr_with_base_fails_closed_when_docker_unavailable(tmp_path, monkeypatch):
+    import subprocess
+
+    import pytest
+
+    from oss_contrib.models import ContributionRun, RepoGuidelines
+
+    _upstream_bare, fork_bare = _create_test_upstream_and_fork(
+        tmp_path,
+        contributing_text="AI welcome.\n",
+    )
+    ws_dir = tmp_path / "ws" / "sync_run" / "calc"
+    ws_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "clone", str(fork_bare), str(ws_dir)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ws_dir), "remote", "add", "upstream", "https://github.com/org/calc.git"], check=True)
+    subprocess.run(["git", "-C", str(ws_dir), "checkout", "-b", "contrib/issue-1"], check=True, capture_output=True)
+
+    settings = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+        sandbox_mode="auto",
+        require_container_for_untrusted=True,
+    )
+    store = RunStore(settings.db_path)
+    run = ContributionRun(
+        run_id="sync_run",
+        status=RunStatus.PR_OPENED,
+        mode=SubmissionMode.REVIEW_GATE,
+        backend="mock",
+        repo_full_name="org/calc",
+        issue_number=1,
+        issue_title="Sync test",
+        branch_name="contrib/issue-1",
+        workspace_path=str(ws_dir),
+        pr_number=5,
+        pr_url="https://github.com/org/calc/pull/5",
+        guidelines=RepoGuidelines(repo_full_name="org/calc", preferred_base_branch="main"),
+    )
+    store.save_run(run)
+
+    gh = _FakePipelineGitHub(
+        repo=RepoSummary(full_name="org/calc", owner="org", name="calc", license_spdx="MIT"),
+        issue=IssueCandidate(
+            repo=RepoSummary(full_name="org/calc", owner="org", name="calc", license_spdx="MIT"),
+            number=1,
+            title="Sync test",
+            body="",
+        ),
+        files={},
+        fork_url=str(fork_bare),
+    )
+    pipeline = ContributionPipeline(github=gh, settings=settings, store=store)
+
+    monkeypatch.setattr("oss_contrib.sandbox.DockerSandbox.is_available", staticmethod(lambda: False))
+    monkeypatch.setattr(
+        "oss_contrib.sandbox.LocalSandbox.run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("LocalSandbox must not execute for remote PR sync")),
+    )
+
+    with pytest.raises(RuntimeError, match="Docker container sandbox is required"):
+        pipeline.sync_pr_with_base("sync_run")

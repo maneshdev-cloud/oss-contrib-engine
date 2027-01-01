@@ -159,6 +159,32 @@ def _merge_guidelines(remote: RepoGuidelines, local: RepoGuidelines) -> RepoGuid
     )
 
 
+def _is_remote_git_url(url: str) -> bool:
+    return url.strip().lower().startswith(("http://", "https://", "git://", "ssh://"))
+
+
+def _workspace_remote_url(work_dir: Path) -> str:
+    for remote in ("upstream", "origin"):
+        res = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "remote", "get-url", remote],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    return ""
+
+
+def _requires_container_for_url(settings: Any, remote_url: str) -> bool:
+    return bool(
+        settings.require_container_for_untrusted
+        and _is_remote_git_url(remote_url)
+        and settings.sandbox_mode != "local"
+    )
+
+
 def _prune_workspace(path_str: str | None) -> None:
     if not path_str:
         return
@@ -539,14 +565,8 @@ class ContributionPipeline:
             else approve_dco_signoff
         )
         assigned_run_id = run_id or uuid.uuid4().hex[:10]
-        is_remote_repo = candidate.repo.clone_url.strip().lower().startswith(
-            ("http://", "https://", "git://", "ssh://")
-        )
-        require_container = bool(
-            self.settings.require_container_for_untrusted
-            and is_remote_repo
-            and self.settings.sandbox_mode != "local"
-        )
+        is_remote_repo = _is_remote_git_url(candidate.repo.clone_url)
+        require_container = _requires_container_for_url(self.settings, candidate.repo.clone_url)
         run = ContributionRun(
             run_id=assigned_run_id,
             status=RunStatus.RUNNING,
@@ -910,6 +930,7 @@ class ContributionPipeline:
                 timeout_sec=self.settings.command_timeout_sec,
                 extra_commands=extra_commands,
                 sandbox_mode=self.settings.sandbox_mode,
+                require_container=require_container,
                 on_progress=self._emit,
             )
             if self.settings.detect_flaky_baseline:
@@ -919,6 +940,7 @@ class ContributionPipeline:
                     guidelines=guidelines,
                     timeout_sec=self.settings.command_timeout_sec,
                     sandbox_mode=self.settings.sandbox_mode,
+                    require_container=require_container,
                     on_progress=self._emit,
                 )
             for b_chk in baseline.checks:
@@ -1172,6 +1194,7 @@ class ContributionPipeline:
                     timeout_sec=self.settings.command_timeout_sec,
                     extra_commands=extra_commands,
                     sandbox_mode=self.settings.sandbox_mode,
+                    require_container=require_container,
                     changed_files=diff_check.files_changed,
                     on_progress=self._emit,
                 )
@@ -1190,6 +1213,7 @@ class ContributionPipeline:
                         diff_check.files_changed,
                         timeout_sec=self.settings.command_timeout_sec,
                         sandbox_mode=self.settings.sandbox_mode,
+                        require_container=require_container,
                         on_progress=self._emit,
                     )
                     if scoped.passed:
@@ -1879,6 +1903,10 @@ class ContributionPipeline:
         if not run or not run.workspace_path or not run.branch_name:
             raise ValueError(f"Run {run_id} has no active workspace/branch.")
         work_dir = Path(run.workspace_path)
+        remote_url = _workspace_remote_url(work_dir)
+        require_container = _requires_container_for_url(self.settings, remote_url)
+        # Fail closed BEFORE fetching/merging untrusted remote commits or executing repo tests
+        select_sandbox(self.settings.sandbox_mode, require_container=require_container)
         ws = GitWorkspace(work_dir, token=getattr(self.github, "token", None))
         ws.checkout_branch(run.branch_name)
         target_base = base_branch or (
@@ -1901,6 +1929,7 @@ class ContributionPipeline:
             run.guidelines,
             timeout_sec=self.settings.command_timeout_sec,
             sandbox_mode=self.settings.sandbox_mode,
+            require_container=require_container,
         )
         _record_event(run, "sync_base", f"Merged upstream/{target_base}; verification passed={run.verification.passed}")
         self.store.save_run(run)
@@ -1934,6 +1963,11 @@ class ContributionPipeline:
             safe_comments.append(c)
 
         work_dir = Path(run.workspace_path)
+        require_container = _requires_container_for_url(
+            self.settings,
+            _workspace_remote_url(work_dir),
+        )
+        select_sandbox(self.settings.sandbox_mode, require_container=require_container)
         token = getattr(self.github, "token", None)
         ws = GitWorkspace(work_dir, token=token)
         run.error = None
@@ -2019,6 +2053,7 @@ class ContributionPipeline:
                     run.guidelines,
                     timeout_sec=self.settings.command_timeout_sec,
                     sandbox_mode=self.settings.sandbox_mode,
+                    require_container=require_container,
                     changed_files=diff_check.files_changed,
                     on_progress=self.on_progress,
                 )

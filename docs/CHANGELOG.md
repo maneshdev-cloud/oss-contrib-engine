@@ -1,5 +1,16 @@
 # Changelog
 
+## 2027-01-01 — Item D: Close `require_container` gaps in PR sync & SWE-bench Docker grading
+- **What changed:**
+  - Threaded `require_container: bool = False` across `verifier.py` (`_exec_commands`, `run_verification`, `run_scoped_only_verification`, `detect_baseline_flakiness`, `verify_new_tests_reproduce_bug`).
+  - Updated `ContributionPipeline` (`src/oss_contrib/pipeline.py`) with `_requires_container_for_url` and `_workspace_remote_url` so `run_candidate`, `sync_pr_with_base`, and `respond_to_pr` fail closed via `select_sandbox(..., require_container=True)` before fetching/merging untrusted remote refs or executing repository checks.
+  - Updated `swebench_runner._grade_instance_locally` (`src/oss_contrib/swebench_runner.py`) to run inside `DockerSandbox` (`require_container=True`, `sandbox_mode="docker"`), preferring locally pulled `swebench/sweb.eval.x86_64.*` instance images (executing via `/opt/miniconda3/envs/testbed/bin/python -m pytest`) or falling back to `oss-contrib-sandbox:py312`, failing closed when Docker is unavailable.
+  - Added TDD tests `test_sync_pr_with_base_fails_closed_when_docker_unavailable` (`tests/test_pipeline.py`) and `test_swebench_grading_runs_in_docker_and_fails_closed_when_unavailable` (`tests/test_swebench_anti_leakage.py`).
+- **Why:**
+  - Prevent untrusted remote PR syncs or hidden SWE-bench test patches from ever falling back silently onto host `LocalSandbox`.
+- **How tested:**
+  - Observed TDD RED failures on both new tests, then ran `ruff check src tests` + live Docker-backed `test_swebench_anti_leakage` and full `pytest -q`.
+
 ## 2027-01-01 — Item C: Add configurable `--model` and `--effort` (`low` triage / `high` solve); drop `--server`
 - **What changed:**
   - Added `ALLOWED_AGY_EFFORTS`, `normalize_agy_effort`, `agy_model`, `agy_triage_model`, `agy_triage_effort` (`"low"`), `agy_plan_effort` (`"low"`), `agy_solve_effort` (`"high"`), and `get_agy_triage_model()` in `src/oss_contrib/config.py`.

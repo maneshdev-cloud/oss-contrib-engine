@@ -233,9 +233,10 @@ def _exec_commands(
     *,
     timeout_sec: int,
     sandbox_mode: str,
+    require_container: bool = False,
     on_progress: Callable[[str, str], None] | None,
 ) -> VerificationReport:
-    sandbox = select_sandbox(sandbox_mode, stack=stack)
+    sandbox = select_sandbox(sandbox_mode, stack=stack, require_container=require_container)
     portable = sandbox.kind == "docker-isolated"
     checks: list[VerificationCheck] = []
     all_passed = True
@@ -298,12 +299,13 @@ def run_verification(
     timeout_sec: int = 300,
     extra_commands: list[tuple[str, str]] | None = None,
     sandbox_mode: str = "local",
+    require_container: bool = False,
     changed_files: list[str] | None = None,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """Execute detected verification commands inside an isolated sandbox."""
     stack = _detect_stack(repo_dir)
-    sandbox = select_sandbox(sandbox_mode, stack=stack)
+    sandbox = select_sandbox(sandbox_mode, stack=stack, require_container=require_container)
     portable = sandbox.kind == "docker-isolated"
     stack, commands = detect_verification_commands(repo_dir, guidelines, portable=portable)
 
@@ -320,6 +322,7 @@ def run_verification(
         commands,
         timeout_sec=timeout_sec,
         sandbox_mode=sandbox_mode,
+        require_container=require_container,
         on_progress=on_progress,
     )
     if not report.passed and changed_files:
@@ -336,6 +339,7 @@ def run_verification(
                 scoped,
                 timeout_sec=timeout_sec,
                 sandbox_mode=sandbox_mode,
+                require_container=require_container,
                 on_progress=on_progress,
             )
             report.checks.extend(scoped_report.checks)
@@ -356,6 +360,7 @@ def run_scoped_only_verification(
     *,
     timeout_sec: int = 180,
     sandbox_mode: str = "local",
+    require_container: bool = False,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """
@@ -365,7 +370,7 @@ def run_scoped_only_verification(
     test or lint command must execute cleanly (docs-only edits pass cleanly with 0 code checks).
     """
     stack = _detect_stack(repo_dir)
-    sandbox = select_sandbox(sandbox_mode, stack=stack)
+    sandbox = select_sandbox(sandbox_mode, stack=stack, require_container=require_container)
     portable = sandbox.kind == "docker-isolated"
     if is_docs_only_change(changed_files):
         return VerificationReport(passed=True, checks=[], detected_stack=stack)
@@ -382,6 +387,7 @@ def run_scoped_only_verification(
         scoped,
         timeout_sec=timeout_sec,
         sandbox_mode=sandbox_mode,
+        require_container=require_container,
         on_progress=on_progress,
     )
 
@@ -573,6 +579,7 @@ def detect_baseline_flakiness(
     guidelines: RepoGuidelines | None = None,
     timeout_sec: int = 180,
     sandbox_mode: str = "local",
+    require_container: bool = False,
     on_progress: Callable[[str, str], None] | None = None,
 ) -> VerificationReport:
     """Re-run test commands once to identify non-deterministic/flaky baseline checks (`F07`)."""
@@ -586,6 +593,7 @@ def detect_baseline_flakiness(
         test_cmds,
         timeout_sec=timeout_sec,
         sandbox_mode=sandbox_mode,
+        require_container=require_container,
         on_progress=on_progress,
     )
     orig_by_cmd = {c.command: c.passed for c in baseline.checks if c.kind == "test"}
@@ -608,6 +616,7 @@ def verify_new_tests_reproduce_bug(
     *,
     timeout_sec: int = 120,
     sandbox_mode: str = "local",
+    require_container: bool = False,
 ) -> tuple[bool | None, str]:
     """Verify modified/added Python tests FAIL on base_sha before applying the fix (`I01`)."""
     test_files = [f.replace("\\", "/") for f in changed_files if f.endswith(".py") and _is_test_path(f)]
@@ -644,7 +653,11 @@ def verify_new_tests_reproduce_bug(
                     shutil.copy2(src, dst)
                 elif dst.is_file():
                     dst.unlink()
-            sandbox = select_sandbox(sandbox_mode, stack=_detect_stack(wt_dir))
+            sandbox = select_sandbox(
+                sandbox_mode,
+                stack=_detect_stack(wt_dir),
+                require_container=require_container,
+            )
             portable = sandbox.kind == "docker-isolated"
             quoted_tests = " ".join(shlex.quote(f) if " " in f else f for f in test_files)
             pytest_prefix = _local_pytest_command(wt_dir if (wt_dir / ".venv").exists() else repo_dir, portable=portable)
