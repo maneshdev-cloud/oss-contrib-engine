@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,51 @@ _SOFT_CLAIM_PATTERNS = [
     re.compile(r"\b(?:i'?ll|i\s+will|let\s+me)\s+(?:take|pick\s+up|fix|handle|open\s+a\s+pr)\b", re.IGNORECASE),
     re.compile(r"\b(?:pr|pull\s+request)\s+(?:coming|in\s+progress|soon|opened|ready)\b", re.IGNORECASE),
     re.compile(r"\bassigned\s+to\s+me\b", re.IGNORECASE),
+    re.compile(r"\b(?:can|may|could)\s+i\s+(?:work\s+on|take|pick\s+up)\b", re.IGNORECASE),
+    re.compile(r"\bwould\s+love\s+to\s+(?:take|work\s+on|pick\s+up)\b", re.IGNORECASE),
+    re.compile(r"\bmind\s+if\s+i\s+(?:pick\s+this\s+up|take\s+this|work\s+on)\b", re.IGNORECASE),
+    re.compile(r"\b(?:please|feel\s+free\s+to)\s+assign\s+me\b", re.IGNORECASE),
+    re.compile(r"\bworking\s+on\s+it\b", re.IGNORECASE),
+    re.compile(r"\bi'?d\s+like\s+to\s+(?:give\s+it\s+a\s+shot|work\s+on|take)\b", re.IGNORECASE),
 ]
+
+_MAINTAINER_WAIT_RE = re.compile(
+    r"\b(?:please\s+wait|already\s+being\s+handled|hold\s+off\s+on\s+prs?|let'?s\s+hold\s+until)\b",
+    re.IGNORECASE,
+)
+
+_MAINTAINER_APPROVED_OTHER_RE = re.compile(
+    r"\b(?:go\s+ahead|please\s+go\s+ahead|feel\s+free\s+to\s+submit\s+a\s+pr)\b",
+    re.IGNORECASE,
+)
+
+_IN_PROGRESS_LABELS = frozenset({
+    "in progress",
+    "in-progress",
+    "wip",
+    "claimed",
+    "assigned",
+    "work in progress",
+})
+
+_KNOWN_BOT_LOGINS = frozenset({
+    "dependabot",
+    "renovate",
+    "github-actions",
+    "codecov",
+    "allcontributors",
+    "stale",
+})
+
+CLAIM_STATUSES = frozenset({
+    "free",
+    "claimed_active",
+    "claimed_stale",
+    "maintainer_wait",
+    "maintainer_approved_other",
+    "needs_clarification",
+    "ambiguous",
+})
 
 _HOLD_BLOCK_PATTERNS = [
     re.compile(r"\b(?:on\s+hold|blocked\s+by|won'?t\s+fix|wontfix|not\s+planned)\b", re.IGNORECASE),
@@ -202,11 +247,346 @@ def evaluate_repo_worthiness(
     return score >= 35, max(0, min(100, score)), pros, cons
 
 
+def _is_bot_comment(comment: dict[str, Any]) -> bool:
+    author = str(comment.get("author") or "").strip().lower()
+    user_type = str(comment.get("user_type") or "").strip().lower()
+    return user_type == "bot" or author.endswith("[bot]") or author in _KNOWN_BOT_LOGINS
+
+
+def _is_maintainer_comment(comment: dict[str, Any]) -> bool:
+    assoc = str(comment.get("author_association") or "NONE").strip().upper()
+    return assoc in {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def _parse_iso_dt(raw: str) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+
+
+def _verify_thread_quote(quote: str, thread_text: str) -> bool:
+    q = quote.strip()
+    if not q:
+        return False
+    if q in thread_text:
+        return True
+    norm_q = " ".join(q.split())
+    norm_t = " ".join(thread_text.split())
+    return bool(norm_q) and norm_q in norm_t
+
+
+def judge_issue_claim(
+    candidate: IssueCandidate,
+    comments: list[dict[str, Any]],
+    *,
+    timeline: list[dict[str, Any]] | None = None,
+    llm_claim_judge: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    claim_stale_days: int = 14,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Judge whether an issue is free, claimed, on maintainer wait, or needs clarification."""
+    tl = timeline or []
+    # 2.7: Reject pull requests and closed/locked issues
+    if candidate.is_pull_request:
+        return {
+            "status": "ambiguous",
+            "who": "",
+            "when": "",
+            "evidence_quote": "",
+            "confidence": 100,
+            "draft_question": "",
+            "reason": "Candidate is a pull request, not an issue.",
+        }
+    if candidate.state.lower() != "open" or candidate.locked:
+        return {
+            "status": "ambiguous",
+            "who": "",
+            "when": "",
+            "evidence_quote": "",
+            "confidence": 100,
+            "draft_question": "",
+            "reason": f"Issue is {candidate.state} or locked={candidate.locked}.",
+        }
+
+    # 2.2: Hard facts stay in code (skip without asking model)
+    if candidate.assignees:
+        return {
+            "status": "claimed_active",
+            "who": ", ".join(candidate.assignees),
+            "when": "",
+            "evidence_quote": f"assignees={', '.join(candidate.assignees)}",
+            "confidence": 100,
+            "draft_question": "",
+            "reason": f"Assigned to {', '.join(candidate.assignees)}.",
+        }
+    if candidate.has_linked_pr or any(bool(ev.get("is_open_cross_referenced_pr")) for ev in tl):
+        return {
+            "status": "claimed_active",
+            "who": "",
+            "when": "",
+            "evidence_quote": "open linked PR",
+            "confidence": 100,
+            "draft_question": "",
+            "reason": "Issue already has an open linked or cross-referenced PR.",
+        }
+    lower_labels = {lbl.strip().lower() for lbl in candidate.labels}
+    hit_labels = sorted(lower_labels & _IN_PROGRESS_LABELS)
+    if hit_labels:
+        return {
+            "status": "claimed_active",
+            "who": "",
+            "when": "",
+            "evidence_quote": hit_labels[0],
+            "confidence": 100,
+            "draft_question": "",
+            "reason": f"In-progress label present: {', '.join(hit_labels)}.",
+        }
+
+    human_comments = [c for c in comments if not _is_bot_comment(c)]
+    for c in human_comments:
+        body = str(c.get("body") or "")
+        if _is_maintainer_comment(c) and (
+            _MAINTAINER_WAIT_RE.search(body) or any(p.search(body) for p in _HOLD_BLOCK_PATTERNS)
+        ):
+            return {
+                "status": "maintainer_wait",
+                "who": str(c.get("author") or ""),
+                "when": str(c.get("created_at") or ""),
+                "evidence_quote": body.strip()[:240],
+                "confidence": 100,
+                "draft_question": "",
+                "reason": f"Maintainer @{c.get('author') or 'maintainer'} requested wait/hold.",
+            }
+
+    thread_parts = [candidate.title, candidate.body]
+    for c in human_comments:
+        thread_parts.append(
+            f"[{c.get('created_at') or ''}] @{c.get('author') or 'unknown'} ({c.get('author_association') or 'NONE'}): {c.get('body') or ''}"
+        )
+    thread_text = "\n".join(p for p in thread_parts if p)
+
+    now_dt = _parse_iso_dt(now_iso or "") or datetime.now(UTC)
+
+    def _enforce_stale_window(res_dict: dict[str, Any]) -> dict[str, Any]:
+        if res_dict.get("status") != "claimed_stale":
+            return res_dict
+        when_dt = _parse_iso_dt(str(res_dict.get("when") or ""))
+        if when_dt is not None:
+            age_days = (now_dt - when_dt).total_seconds() / 86400.0
+            if age_days < float(claim_stale_days):
+                res_dict["status"] = "claimed_active"
+                res_dict["reason"] = f"Claimant activity is {age_days:.1f}d old (< {claim_stale_days}d stale window)."
+                return res_dict
+            for hc in human_comments:
+                if _is_maintainer_comment(hc):
+                    hc_dt = _parse_iso_dt(str(hc.get("created_at") or ""))
+                    if hc_dt is not None and hc_dt > when_dt:
+                        res_dict["status"] = "claimed_active"
+                        res_dict["reason"] = "Maintainer replied after claimant's last message."
+                        return res_dict
+        return res_dict
+
+    if llm_claim_judge is not None:
+        ctx = {
+            "repo": candidate.repo.full_name,
+            "issue_number": candidate.number,
+            "title": candidate.title,
+            "body": candidate.body[:3000],
+            "labels": candidate.labels,
+            "assignees": candidate.assignees,
+            "claim_stale_days": claim_stale_days,
+            "now_iso": now_dt.isoformat(),
+            "comments": human_comments[-30:],
+            "timeline": tl[-20:],
+        }
+        parsed: dict[str, Any] | None = None
+        for _attempt in range(2):
+            try:
+                raw = llm_claim_judge(ctx)
+            except Exception:  # noqa: BLE001 - fail closed on judge exception
+                raw = None
+            if not isinstance(raw, dict):
+                continue
+            status = str(raw.get("status") or "").strip().lower()
+            if status not in CLAIM_STATUSES:
+                continue
+            try:
+                conf = max(0, min(100, int(raw.get("confidence", 0))))
+            except (TypeError, ValueError):
+                continue
+            quote = str(raw.get("evidence_quote") or "").strip()
+            if status != "free" and not _verify_thread_quote(quote, thread_text):
+                continue
+            if conf < 70:
+                return {
+                    "status": "ambiguous",
+                    "who": str(raw.get("who") or ""),
+                    "when": str(raw.get("when") or ""),
+                    "evidence_quote": quote,
+                    "confidence": conf,
+                    "draft_question": "",
+                    "reason": f"Claim judge confidence {conf} < 70; failing closed.",
+                }
+            draft_q = str(raw.get("draft_question") or "").strip()
+            if "?" in draft_q:
+                draft_q = draft_q.split("?", 1)[0].strip() + "?"
+            parsed = {
+                "status": status,
+                "who": str(raw.get("who") or ""),
+                "when": str(raw.get("when") or ""),
+                "evidence_quote": quote,
+                "confidence": conf,
+                "draft_question": draft_q,
+                "reason": str(raw.get("reason") or f"LLM claim judge: {status}"),
+            }
+            break
+        if parsed is None:
+            return {
+                "status": "ambiguous",
+                "who": "",
+                "when": "",
+                "evidence_quote": "",
+                "confidence": 0,
+                "draft_question": "",
+                "reason": "Claim judge failed schema/quote validation; failing closed.",
+            }
+        return _enforce_stale_window(parsed)
+
+    # Fallback when llm_claim_judge is None (e.g. local/offline deterministic checks)
+    for c in human_comments:
+        body = str(c.get("body") or "")
+        if _is_maintainer_comment(c) and _MAINTAINER_APPROVED_OTHER_RE.search(body):
+            return {
+                "status": "maintainer_approved_other",
+                "who": str(c.get("author") or ""),
+                "when": str(c.get("created_at") or ""),
+                "evidence_quote": body.strip()[:240],
+                "confidence": 90,
+                "draft_question": "",
+                "reason": f"Maintainer @{c.get('author')} approved another contributor.",
+            }
+        if any(pat.search(body) for pat in _SOFT_CLAIM_PATTERNS):
+            when_str = str(c.get("created_at") or "")
+            res = {
+                "status": "claimed_stale",
+                "who": str(c.get("author") or ""),
+                "when": when_str,
+                "evidence_quote": body.strip()[:240],
+                "confidence": 85,
+                "draft_question": "",
+                "reason": f"Claimed by @{c.get('author') or 'contributor'} in comments.",
+            }
+            if _parse_iso_dt(when_str) is None:
+                res["status"] = "claimed_active"
+                return res
+            return _enforce_stale_window(res)
+
+    return {
+        "status": "free",
+        "who": "",
+        "when": "",
+        "evidence_quote": "",
+        "confidence": 85,
+        "draft_question": "",
+        "reason": "No active claim or maintainer hold detected.",
+    }
+
+
+def build_ai_claim_judge(
+    *,
+    preferred_backend: str = "auto",
+    agy_model: str | None = None,
+    effort: str = "low",
+    timeout_sec: int = 120,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    """Build a read-only LLM claim judge over an issue thread and timeline."""
+    agy_bin = shutil.which("agy")
+    chosen = preferred_backend.lower()
+    if chosen not in ("auto", "agy") or not agy_bin:
+        return None
+    clean_agy_model = agy_model.strip() if isinstance(agy_model, str) and agy_model.strip() else None
+    normalized_effort = normalize_agy_effort(effort)
+
+    def _judge(ctx: dict[str, Any]) -> dict[str, Any] | None:
+        prompt = (
+            "You are judging whether a GitHub issue is FREE for a new contributor to work on, or already claimed / paused.\n"
+            "Rules:\n"
+            "- Ignore bots.\n"
+            "- Any non-maintainer who asked to work on it (e.g. 'Can I work on this?', 'Mind if I pick this up?', "
+            "'would love to take this', 'please assign me', 'working on it') with no refusal => claimed_active.\n"
+            "- If claimant had no activity for >= claim_stale_days (default 14) AND no maintainer replied after => claimed_stale.\n"
+            "- If a maintainer told someone else to go ahead => maintainer_approved_other.\n"
+            "- If a maintainer said to wait / already handled / hold off => maintainer_wait.\n"
+            "- A simple technical question or repro confirmation is NOT a claim => free.\n"
+            "- If the issue lacks necessary scope/info => needs_clarification (include one short draft_question).\n"
+            "Return ONLY raw JSON:\n"
+            '{"status": "free|claimed_active|claimed_stale|maintainer_wait|maintainer_approved_other|needs_clarification|ambiguous", '
+            '"who": "username or empty", "when": "ISO timestamp or empty", '
+            '"evidence_quote": "EXACT verbatim substring from the thread (empty only if free)", '
+            '"confidence": 0-100, "draft_question": ""}\n\n'
+            f"Thread Context:\n{json.dumps(ctx, indent=2)[:12000]}"
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix="oss_claim_ro_") as ro_tmp:
+                ro_dir = Path(ro_tmp)
+                prompt_file: Path | None = None
+                if len(prompt) > 5500:
+                    prompt_file = ro_dir / ".claim_prompt.md"
+                    prompt_file.write_text(prompt, encoding="utf-8")
+                    os.chmod(prompt_file, 0o444)
+                    arg_prompt = f"Read claim prompt from `{prompt_file}` and respond ONLY with raw JSON."
+                else:
+                    arg_prompt = prompt
+                agy_cmd = [
+                    agy_bin,
+                    "-p",
+                    arg_prompt,
+                    "--mode",
+                    "plan",
+                    "--sandbox",
+                    "--effort",
+                    normalized_effort,
+                    "--output-format",
+                    "json",
+                ]
+                if clean_agy_model:
+                    agy_cmd.extend(["--model", clean_agy_model])
+                try:
+                    rc, raw = run_popen_with_timeout(
+                        agy_cmd,
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
+                    )
+                finally:
+                    if prompt_file is not None and prompt_file.exists():
+                        os.chmod(prompt_file, 0o644)
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    outer = _extract_triage_json(raw)
+                    if outer:
+                        inner = outer.get("response") if isinstance(outer.get("response"), str) else outer.get("result")
+                        if isinstance(inner, str):
+                            return _extract_triage_json(inner)
+                        if "status" in outer:
+                            return outer
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return None
+
+    return _judge
+
+
 def detect_comment_blockers(comments: list[dict[str, str]]) -> tuple[bool, list[str]]:
     """Detect whether another contributor claimed the issue or maintainers paused it."""
     blockers: list[str] = []
     claimed = False
     for comment in comments:
+        if _is_bot_comment(comment):
+            continue
         author = comment.get("author") or "unknown"
         body = comment.get("body") or ""
         if any(pat.search(body) for pat in _SOFT_CLAIM_PATTERNS):
@@ -239,13 +619,16 @@ def detect_host_incompatibility(text: str, host_os: str | None = None) -> str | 
 def evaluate_issue_triage(
     candidate: IssueCandidate,
     guidelines: RepoGuidelines | None,
-    comments: list[dict[str, str]],
+    comments: list[dict[str, Any]],
     *,
     health: RepoHealthMetrics | None = None,
     host_os: str | None = None,
     allow_trivial: bool = False,
     strict_welcoming: bool = False,
     closed_pr_attempts: list[dict[str, Any]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+    claim_stale_days: int = 14,
+    llm_claim_judge: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     llm_evaluator: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> DecisionBrief:
     """
@@ -257,6 +640,51 @@ def evaluate_issue_triage(
     comment_text = "\n".join(c.get("body") or "" for c in comments[:12])
     full_text = f"{candidate.title}\n{candidate.body}\n{comment_text}"
     lower_labels = {lbl.lower() for lbl in candidate.labels}
+
+    claim_res = judge_issue_claim(
+        candidate,
+        comments,
+        timeline=timeline,
+        llm_claim_judge=llm_claim_judge,
+        claim_stale_days=claim_stale_days,
+    )
+    claim_status = str(claim_res.get("status") or "free")
+    if claim_status in {"claimed_active", "maintainer_wait", "maintainer_approved_other", "ambiguous"}:
+        reason = str(claim_res.get("reason") or f"Claim status={claim_status}")
+        return DecisionBrief(
+            verdict=DecisionVerdict.SKIP,
+            impact_level=ImpactLevel.LOW,
+            confidence=int(claim_res.get("confidence") or 90),
+            reproducible_on_host=True,
+            already_claimed=(claim_status in {"claimed_active", "maintainer_approved_other"}),
+            host_os=active_os,
+            repo_health=health,
+            cons=[reason],
+            risks=["Active contributor overlap, maintainer hold, or non-open/PR candidate"],
+            rationale=f"Skipped before forking: {reason}",
+            claim_status=claim_status,
+            claim_who=str(claim_res.get("who") or ""),
+            claim_when=str(claim_res.get("when") or ""),
+            claim_evidence_quote=str(claim_res.get("evidence_quote") or ""),
+        )
+    if claim_status == "needs_clarification":
+        draft_q = str(claim_res.get("draft_question") or "Could you clarify the expected behavior and scope?").strip()
+        if "?" in draft_q:
+            draft_q = draft_q.split("?", 1)[0].strip() + "?"
+        return DecisionBrief(
+            verdict=DecisionVerdict.NEEDS_CLARIFICATION,
+            impact_level=ImpactLevel.LOW,
+            confidence=int(claim_res.get("confidence") or 80),
+            reproducible_on_host=True,
+            already_claimed=False,
+            host_os=active_os,
+            repo_health=health,
+            cons=[str(claim_res.get("reason") or "Needs maintainer clarification")],
+            rationale="Waiting for clarification before coding (draft question saved).",
+            claim_status="needs_clarification",
+            claim_evidence_quote=str(claim_res.get("evidence_quote") or ""),
+            draft_clarifying_question=draft_q,
+        )
 
     if "security" in lower_labels or _SECURITY_ISSUE_RE.search(f"{candidate.title}\n{candidate.body}"):
         security_note = (
@@ -460,46 +888,75 @@ def evaluate_issue_triage(
             "preliminary_cons": cons,
             "repo_health": health.model_dump() if health else None,
         }
-        ai_verdict = llm_evaluator(llm_input)
-        if isinstance(ai_verdict, dict):
-            source = "hybrid_rules+llm"
-            pros = list(ai_verdict.get("pros") or pros)
-            cons = list(ai_verdict.get("cons") or cons)
-            risks = list(ai_verdict.get("risks") or risks)
-            raw_v = str(ai_verdict.get("verdict") or "proceed").lower()
-            verdict_enum = (
-                DecisionVerdict.SKIP
-                if raw_v == "skip"
-                else (
-                    DecisionVerdict.NEEDS_CLARIFICATION
-                    if raw_v == "needs_clarification"
-                    else DecisionVerdict.PROCEED
-                )
-            )
-            ai_conf = int(ai_verdict.get("confidence", confidence))
-            rationale = str(ai_verdict.get("rationale") or "Evaluated via hybrid triage.")
-            tel = ai_verdict.get("_telemetry") if isinstance(ai_verdict.get("_telemetry"), dict) else {}
+        try:
+            ai_verdict = llm_evaluator(llm_input)
+        except Exception:  # noqa: BLE001 - fail closed when triage evaluator raises
+            ai_verdict = None
+        if not isinstance(ai_verdict, dict) or str(ai_verdict.get("verdict") or "").strip().lower() not in {
+            "proceed",
+            "needs_clarification",
+            "skip",
+        }:
             return DecisionBrief(
-                verdict=verdict_enum,
+                verdict=DecisionVerdict.SKIP,
                 impact_level=impact,
-                confidence=max(0, min(100, ai_conf)),
+                confidence=0,
                 reproducible_on_host=True,
-                already_claimed=claimed,
+                already_claimed=False,
                 host_os=active_os,
                 repo_health=health,
                 pros=pros,
-                cons=cons,
+                cons=cons + ["AI triage evaluator unavailable or returned invalid verdict."],
                 risks=risks,
-                rationale=rationale,
-                evaluation_source=source,
-                input_tokens=int(tel.get("input_tokens") or 0),
-                output_tokens=int(tel.get("output_tokens") or 0),
-                cache_read_tokens=int(tel.get("cache_read_tokens") or 0),
-                thinking_tokens=int(tel.get("thinking_tokens") or 0),
-                cost_usd=float(tel.get("cost_usd") or 0.0),
-                cost_is_estimated=bool(tel.get("cost_is_estimated", False)),
-                wall_seconds=float(tel.get("wall_seconds") or 0.0),
+                rationale="Skipped: triage_unavailable (AI triage failed; never falling back to heuristic approval).",
+                evaluation_source="triage_unavailable",
+                claim_status=claim_status,
             )
+        source = "hybrid_rules+llm"
+        pros = list(ai_verdict.get("pros") or pros)
+        cons = list(ai_verdict.get("cons") or cons)
+        risks = list(ai_verdict.get("risks") or risks)
+        raw_v = str(ai_verdict.get("verdict") or "").lower()
+        verdict_enum = (
+            DecisionVerdict.SKIP
+            if raw_v == "skip"
+            else (
+                DecisionVerdict.NEEDS_CLARIFICATION
+                if raw_v == "needs_clarification"
+                else DecisionVerdict.PROCEED
+            )
+        )
+        draft_q = str(ai_verdict.get("draft_question") or "").strip()
+        if verdict_enum == DecisionVerdict.NEEDS_CLARIFICATION and not draft_q:
+            draft_q = "Could you clarify the expected behavior and reproduction steps?"
+        if "?" in draft_q:
+            draft_q = draft_q.split("?", 1)[0].strip() + "?"
+        ai_conf = int(ai_verdict.get("confidence", confidence))
+        rationale = str(ai_verdict.get("rationale") or "Evaluated via hybrid triage.")
+        tel = ai_verdict.get("_telemetry") if isinstance(ai_verdict.get("_telemetry"), dict) else {}
+        return DecisionBrief(
+            verdict=verdict_enum,
+            impact_level=impact,
+            confidence=max(0, min(100, ai_conf)),
+            reproducible_on_host=True,
+            already_claimed=claimed,
+            host_os=active_os,
+            repo_health=health,
+            pros=pros,
+            cons=cons,
+            risks=risks,
+            rationale=rationale,
+            evaluation_source=source,
+            claim_status=claim_status,
+            draft_clarifying_question=draft_q if verdict_enum == DecisionVerdict.NEEDS_CLARIFICATION else "",
+            input_tokens=int(tel.get("input_tokens") or 0),
+            output_tokens=int(tel.get("output_tokens") or 0),
+            cache_read_tokens=int(tel.get("cache_read_tokens") or 0),
+            thinking_tokens=int(tel.get("thinking_tokens") or 0),
+            cost_usd=float(tel.get("cost_usd") or 0.0),
+            cost_is_estimated=bool(tel.get("cost_is_estimated", False)),
+            wall_seconds=float(tel.get("wall_seconds") or 0.0),
+        )
 
     confidence = max(25, min(98, confidence))
     rationale = (
@@ -767,6 +1224,18 @@ def build_ai_triage_evaluator(
         or (chosen in ("auto", "claude") and claude_bin)
         or (chosen in ("auto", "llm_api") and api_key)
     ):
-        return _call_reviewer
+        def _call_with_retry(ctx: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal timeout_sec
+            res = _call_reviewer(ctx)
+            if res is not None:
+                return res
+            orig = timeout_sec
+            try:
+                timeout_sec = max(orig * 2, 120)
+                return _call_reviewer(ctx)
+            finally:
+                timeout_sec = orig
+
+        return _call_with_retry
     return None
 

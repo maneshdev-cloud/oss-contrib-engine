@@ -65,6 +65,7 @@ class EngineSettings(BaseSettings):
     approve_dco_signoff: bool = False
     require_pr_reply_approval: bool = True
     repo_health_cache_ttl_sec: int = Field(default=21600, ge=0, le=604800)
+    claim_stale_days: int = Field(default=14, ge=1, le=365)
     github_retries: int = Field(default=3, ge=0, le=10)
     include_ai_disclosure: bool = True
 

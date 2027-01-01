@@ -70,9 +70,11 @@ from oss_contrib.security import (
 )
 from oss_contrib.store import RunStore
 from oss_contrib.triage import (
+    build_ai_claim_judge,
     build_ai_triage_evaluator,
     evaluate_issue_triage,
     format_decision_markdown,
+    judge_issue_claim,
 )
 from oss_contrib.verifier import (
     check_remote_repo_environment_fit,
@@ -978,9 +980,21 @@ class ContributionPipeline:
                     if callable(closed_prs_fn)
                     else []
                 )
+                timeline_fn = getattr(self.github, "get_issue_timeline", None)
+                issue_timeline = (
+                    timeline_fn(candidate.repo.full_name, candidate.number)
+                    if callable(timeline_fn)
+                    else []
+                )
                 active_llm_triage = llm_triage_evaluator
+                active_claim_judge = None
                 if active_llm_triage is None and getattr(backend, "name", "") != "mock":
                     active_llm_triage = build_ai_triage_evaluator(
+                        preferred_backend=backend.name,
+                        agy_model=self.settings.get_agy_triage_model(),
+                        effort=self.settings.agy_triage_effort,
+                    )
+                    active_claim_judge = build_ai_claim_judge(
                         preferred_backend=backend.name,
                         agy_model=self.settings.get_agy_triage_model(),
                         effort=self.settings.agy_triage_effort,
@@ -992,6 +1006,9 @@ class ContributionPipeline:
                     health=repo_health,
                     strict_welcoming=strict_welcoming,
                     closed_pr_attempts=closed_attempts,
+                    timeline=issue_timeline,
+                    claim_stale_days=self.settings.claim_stale_days,
+                    llm_claim_judge=active_claim_judge,
                     llm_evaluator=active_llm_triage,
                 )
                 run.decision = brief
@@ -1009,6 +1026,16 @@ class ContributionPipeline:
                 run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
                 _record_event(run, "triage", brief.rationale)
                 self._emit("triage", brief.rationale)
+                if brief.verdict == DecisionVerdict.NEEDS_CLARIFICATION and not force_triage:
+                    run.status = RunStatus.WAITING
+                    run.draft_clarifying_question = brief.draft_clarifying_question
+                    run.error = brief.rationale
+                    run.pending_summary = "Waiting: clarifying question drafted (not posted)"
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_milestone(run, "triage", "Waiting for clarification", brief.rationale, outcome="pending")
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
                 if brief.verdict != DecisionVerdict.PROCEED and not force_triage:
                     run.status = RunStatus.SKIPPED_TRIAGE
                     run.error = brief.rationale
@@ -1930,6 +1957,25 @@ class ContributionPipeline:
                     raise ValueError(
                         f"Pre-submit recheck aborted: {run.repo_full_name}#{run.issue_number} changed state/assignee."
                     )
+                comments_fn = getattr(self.github, "get_issue_comments", None)
+                if callable(comments_fn):
+                    latest_comments = comments_fn(run.repo_full_name, run.issue_number)
+                    tl_fn = getattr(self.github, "get_issue_timeline", None)
+                    latest_tl = tl_fn(run.repo_full_name, run.issue_number) if callable(tl_fn) else []
+                    recheck = judge_issue_claim(
+                        latest_issue,
+                        latest_comments,
+                        timeline=latest_tl,
+                        claim_stale_days=self.settings.claim_stale_days,
+                    )
+                    if recheck["status"] not in ("free", "claimed_stale"):
+                        run.status = RunStatus.SKIPPED_TRIAGE
+                        run.error = f"Pre-push claim re-check aborted ({recheck['status']}): {recheck.get('reason') or 'claimed'}"
+                        run.pending_summary = "Local draft preserved; issue claimed before push"
+                        _record_event(run, "claim_recheck", run.error)
+                        self._write_artifacts(run)
+                        self.store.save_run(run)
+                        return run
             if callable(getattr(self.github, "get_file_content", None)) and callable(
                 getattr(self.github, "list_directory", None)
             ):
@@ -2302,6 +2348,23 @@ class ContributionPipeline:
         if not run.pr_number or not run.pending_pr_reply:
             raise ValueError(f"Run {run_id} has no staged pending PR reply.")
         self._assert_not_killed_or_paused(run.repo_full_name)
+        if run.issue_number is not None and callable(getattr(self.github, "get_issue", None)) and callable(
+            getattr(self.github, "get_issue_comments", None)
+        ):
+            latest_issue = self.github.get_issue(run.repo_full_name, run.issue_number)
+            latest_comments = self.github.get_issue_comments(run.repo_full_name, run.issue_number)
+            tl_fn = getattr(self.github, "get_issue_timeline", None)
+            latest_tl = tl_fn(run.repo_full_name, run.issue_number) if callable(tl_fn) else []
+            recheck = judge_issue_claim(
+                latest_issue,
+                latest_comments,
+                timeline=latest_tl,
+                claim_stale_days=self.settings.claim_stale_days,
+            )
+            if recheck["status"] not in ("free", "claimed_stale"):
+                raise ValueError(
+                    f"Pre-reply claim re-check aborted ({recheck['status']}): {recheck.get('reason') or 'claimed'}"
+                )
         self.github.post_pr_comment(run.repo_full_name, run.pr_number, run.pending_pr_reply)
         _record_event(run, "reply_posted", "Posted human-approved PR comment.")
         run.pending_pr_reply = None

@@ -63,6 +63,7 @@ class RunStatus(str, Enum):
     SOLVED = "solved"
     FAILED_VERIFICATION = "failed_verification"
     NEEDS_ENV_FIX = "needs_env_fix"
+    WAITING = "waiting"
     PAUSED_CREDITS = "paused_credits"
     AWAITING_APPROVAL = "awaiting_approval"
     PR_OPENED = "pr_opened"
@@ -155,6 +156,11 @@ class DecisionBrief(BaseModel):
     risks: list[str] = Field(default_factory=list)
     rationale: str = ""
     evaluation_source: str = "deterministic_triage"
+    claim_status: str = ""
+    claim_who: str = ""
+    claim_when: str = ""
+    claim_evidence_quote: str = ""
+    draft_clarifying_question: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -179,6 +185,8 @@ class IssueCandidate(BaseModel):
     updated_at: str = ""
     html_url: str = ""
     has_linked_pr: bool = False
+    locked: bool = False
+    is_pull_request: bool = False
     score: float = 0.0
     score_reasons: list[str] = Field(default_factory=list)
     score_breakdown: dict[str, float] = Field(default_factory=dict)
@@ -403,6 +411,7 @@ class ContributionRun(BaseModel):
     pr_feedback: dict[str, Any] = Field(default_factory=dict)
     processed_comment_ids: list[str] = Field(default_factory=list)
     pending_pr_reply: str | None = None
+    draft_clarifying_question: str = ""
     follow_up_count: int = 0
     error: str | None = None
     failure_category: str = ""

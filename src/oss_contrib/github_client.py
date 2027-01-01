@@ -519,6 +519,8 @@ class GitHubClient:
             updated_at=item.get("updated_at") or "",
             html_url=item.get("html_url")
             or f"https://github.com/{clean}/issues/{issue_number}",
+            locked=bool(item.get("locked", False)),
+            is_pull_request=("pull_request" in item),
         )
 
     def get_issue_comments(self, repo_full_name: str, issue_number: int) -> list[dict[str, str]]:
@@ -533,12 +535,48 @@ class GitHubClient:
             {
                 "id": str(c.get("id") or ""),
                 "author": (c.get("user") or {}).get("login", "unknown"),
+                "user_type": str((c.get("user") or {}).get("type") or "User"),
                 "author_association": str(c.get("author_association") or "NONE"),
                 "body": c.get("body") or "",
                 "created_at": c.get("created_at") or "",
             }
             for c in items
         ]
+
+    def get_issue_timeline(self, repo_full_name: str, issue_number: int) -> list[dict[str, Any]]:
+        """Return issue timeline events (cross-referenced PRs, assignees, labels) best-effort."""
+        clean = validate_repo_full_name(repo_full_name)
+        try:
+            items = self._paginate_list(
+                f"/repos/{clean}/issues/{issue_number}/timeline",
+                params={"per_page": 50},
+                max_pages=4,
+            )
+        except (GitHubAPIError, httpx.HTTPError, OSError, ValueError):
+            return []
+        out: list[dict[str, Any]] = []
+        for ev in items:
+            if not isinstance(ev, dict):
+                continue
+            event_name = str(ev.get("event") or "")
+            actor = (ev.get("actor") or {}).get("login", "")
+            src_issue = ((ev.get("source") or {}).get("issue") or {})
+            is_open_pr = bool(
+                event_name == "cross-referenced"
+                and isinstance(src_issue, dict)
+                and "pull_request" in src_issue
+                and str(src_issue.get("state") or "").lower() == "open"
+            )
+            out.append({
+                "event": event_name,
+                "actor": actor,
+                "created_at": str(ev.get("created_at") or ""),
+                "label": str(((ev.get("label") or {}).get("name")) or ""),
+                "assignee": str(((ev.get("assignee") or {}).get("login")) or ""),
+                "is_open_cross_referenced_pr": is_open_pr,
+                "cross_pr_number": src_issue.get("number") if is_open_pr else None,
+            })
+        return out
 
     def get_closed_issue_prs(self, repo_full_name: str, issue_number: int) -> list[dict[str, Any]]:
         """Fetch closed unmerged PRs referencing #issue_number so triage can learn why prior tries failed (`E05`)."""
