@@ -1,5 +1,17 @@
 # Changelog
 
+## 2027-01-02 — Fail-closed AI policy classifier, replay-scoped `unsafe_permissions`, and OSV/betterleaks skip mark
+- **What changed:**
+  - Made `analyze_guidelines_texts` (`src/oss_contrib/policy.py`) strictly fail-closed: `SILENT` is allowed only when the LLM returns `SILENT` with `confidence >= 70` (without ambiguous rules), or when no LLM is available and governance files (`CONTRIBUTING*`, PR/issue templates, `AI_POLICY*`, `CODE_OF_CONDUCT`, `SECURITY`, `.github/*`; excluding `README*`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`) contain none of `ai`, `llm`, `gpt`, `copilot`, `claude`, `chatgpt`, `generated`, `bot`, `agent`, `automated`, `machine-written`, `slop`, `human-only`.
+  - Caught classifier exceptions, `None`/invalid responses, and post-retry non-verbatim quotes as `AMBIGUOUS` with `ai_policy_reason="classifier_unavailable"` (`RepoGuidelines.ai_policy_reason` in `src/oss_contrib/models.py`), and prevented caching of any classifier failures.
+  - Added one retry with explicit verification-failure feedback on non-verbatim quotes, bumped `build_ai_policy_classifier` default `timeout_sec` to `120` with one retry, and replaced the `3,500`-char truncation with `_build_policy_classifier_input` (first `1,500` chars per file + `+/-600`-char windows around every AI keyword hit, up to `24,000` chars total).
+  - Replaced `backend.allow_unsafe_permissions = True` mutation in `src/oss_contrib/eval_bench.py` with an explicit `replay_context=True` parameter on `ContributionPipeline.run_candidate` (`src/oss_contrib/pipeline.py`), refusing `unsafe_permissions` whenever `not replay_context`, `is_remote_repo`, or `mode != DRY_RUN`.
+  - Added `@pytest.mark.skipif` on `test_osv_and_betterleaks_wrappers_work_when_binaries_present` (`tests/test_security_hardening.py`) when `osv-scanner` or `betterleaks` are absent.
+- **Why:**
+  - Prevent `analyze_guidelines_texts` from failing open (`SILENT`) on classifier timeouts, exceptions, garbage outputs, or ungrounded quotes, and ensure `allow_unsafe_permissions` cannot be used on normal remote candidates even in `DRY_RUN`.
+- **How tested:**
+  - Observed TDD RED on `tests/test_policy.py` and `tests/test_replay_fast.py`, verified GREEN (`ruff check src tests` + `.venv\Scripts\python.exe -m pytest`: `88 passed, 1 skipped, 84 deselected`), and ran a live `agy` classifier check (`timeout_sec=120`) across 12 real repositories (`0` timeouts, `0` failures).
+
 ## 2027-01-02 — Steps 1–4 (Next Round): Denied-command logging, replay-only `--dangerously-skip-permissions` fallback after (i)–(iii) failed, and `RESTRICTED` enforcement
 - **What changed:**
   - Added `extract_agy_denied_actions` (`src/oss_contrib/agent_backends.py`), `AgentResult.denied_actions`, `TelemetryStats.denied_actions`, and `denied_commands.jsonl` artifact/replay logging (`pipeline.py`, `eval_bench.py`).

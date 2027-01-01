@@ -707,15 +707,13 @@ def run_replay_benchmark(
         )
         pipe = ContributionPipeline(github=gh, settings=cfg, store=RunStore(cfg.db_path))
         extra_cmds = [("test", spec.test_command)] if spec.test_command else None
-        active_backend = backend
-        if getattr(backend, "name", "") == "agy" and hasattr(backend, "allow_unsafe_permissions"):
-            backend.allow_unsafe_permissions = True
         run = pipe.run_candidate(
             candidate,
-            backend=active_backend,
+            backend=backend,
             mode=SubmissionMode.DRY_RUN,
             extra_commands=extra_cmds,
             skip_policy_and_triage=skip_policy_and_triage,
+            replay_context=True,
         )
         if run.telemetry.denied_actions:
             (inst_root / "denied_commands.jsonl").write_text(

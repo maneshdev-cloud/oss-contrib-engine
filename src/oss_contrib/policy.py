@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import re
 import shutil
@@ -428,6 +429,49 @@ def _unwrap_policy_llm_response(raw: str) -> dict[str, Any] | None:
     return outer if "status" in outer else None
 
 
+_AI_KEYWORD_GATE_RE = re.compile(
+    r"\b(?:ai|llms?|gpts?|copilots?|claudes?|chatgpt|generated|bots?|agents?|automated|machine-written|slop|human-only)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_keyword_gate_governance_file(path: str) -> bool:
+    """Return True for governance files subject to the fail-closed AI keyword gate (excludes README and agent instruction files)."""
+    name = Path(path).name.upper()
+    return not (name.startswith("README") or name in {"CLAUDE.MD", "AGENTS.MD", ".CURSORRULES"})
+
+
+def _build_policy_classifier_excerpt(content: str) -> str:
+    """Keep first 1,500 chars plus +/-600-char windows around every AI keyword hit."""
+    if len(content) <= 1500:
+        return content
+    intervals: list[tuple[int, int]] = [(0, min(len(content), 1500))]
+    for match in _AI_KEYWORD_GATE_RE.finditer(content):
+        start = max(0, match.start() - 600)
+        end = min(len(content), match.end() + 600)
+        intervals.append((start, end))
+    intervals.sort()
+    merged: list[list[int]] = []
+    for s, e in intervals:
+        if not merged or s > merged[-1][1]:
+            merged.append([s, e])
+        else:
+            merged[-1][1] = max(merged[-1][1], e)
+    return "\n...\n".join(content[s:e] for s, e in merged)
+
+
+def _build_policy_classifier_input(texts: dict[str, str], max_total_chars: int = 24000) -> str:
+    """Build classifier input with 1,500-char heads + +/-600-char keyword windows up to 24k chars."""
+    chunks: list[str] = []
+    for path, content in sorted(texts.items()):
+        if path.lower().endswith((".yml", ".yaml")) and ".github/issue_template" not in path.lower():
+            continue
+        excerpt = _build_policy_classifier_excerpt(content)
+        if excerpt.strip():
+            chunks.append(f"=== FILE: {path} ===\n{excerpt}")
+    return "\n\n".join(chunks)[:max_total_chars]
+
+
 def build_ai_policy_classifier(
     *,
     preferred_backend: str = "auto",
@@ -436,7 +480,7 @@ def build_ai_policy_classifier(
     model: str | None = None,
     agy_model: str | None = None,
     effort: str = "low",
-    timeout_sec: int = 45,
+    timeout_sec: int = 120,
 ) -> Callable[[str, dict[str, str]], dict[str, Any] | None] | None:
     """Build a read-only LLM classifier over repository governance texts."""
     agy_bin = shutil.which("agy")
@@ -446,18 +490,109 @@ def build_ai_policy_classifier(
     clean_agy_model = agy_model.strip() if isinstance(agy_model, str) and agy_model.strip() else None
     normalized_effort = normalize_agy_effort(effort)
 
-    def _classify(repo_full_name: str, texts: dict[str, str]) -> dict[str, Any] | None:
+    def _run_once(prompt: str) -> dict[str, Any] | None:
+        with tempfile.TemporaryDirectory(prefix="oss_policy_ro_") as ro_tmp:
+            ro_dir = Path(ro_tmp)
+            if (chosen in ("auto", "agy")) and agy_bin:
+                agy_cmd = [
+                    agy_bin,
+                    "-p",
+                    prompt if len(prompt) <= 5500 else "",
+                    "--mode",
+                    "plan",
+                    "--sandbox",
+                    "--effort",
+                    normalized_effort,
+                    "--output-format",
+                    "json",
+                ]
+                prompt_file: Path | None = None
+                if len(prompt) > 5500:
+                    prompt_file = ro_dir / ".policy_prompt.md"
+                    prompt_file.write_text(prompt, encoding="utf-8")
+                    os.chmod(prompt_file, 0o444)
+                    agy_cmd[2] = f"Read policy prompt from `{prompt_file}` and respond ONLY with raw JSON."
+                if clean_agy_model:
+                    agy_cmd.extend(["--model", clean_agy_model])
+                try:
+                    rc, raw = run_popen_with_timeout(
+                        agy_cmd,
+                        cwd=ro_dir,
+                        env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
+                    )
+                finally:
+                    if prompt_file is not None and prompt_file.exists():
+                        os.chmod(prompt_file, 0o644)
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    parsed = _unwrap_policy_llm_response(raw)
+                    if parsed:
+                        return parsed
+
+            if (chosen in ("auto", "codex")) and codex_bin:
+                rc, raw = run_popen_with_timeout(
+                    [codex_bin, "exec", "-s", "read-only", "-"],
+                    cwd=ro_dir,
+                    env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
+                    timeout_sec=timeout_sec,
+                    shell=False,
+                    stdin_text=prompt,
+                )
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    parsed = _extract_json_block(raw)
+                    if parsed and "status" in parsed:
+                        return parsed
+
+            if (chosen in ("auto", "claude")) and claude_bin:
+                rc, raw = run_popen_with_timeout(
+                    [claude_bin, "-p", "--output-format", "json", "--permission-mode", "plan", "--tools", ""],
+                    cwd=ro_dir,
+                    env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
+                    timeout_sec=timeout_sec,
+                    shell=False,
+                    stdin_text=prompt,
+                )
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    parsed = _unwrap_policy_llm_response(raw)
+                    if parsed:
+                        return parsed
+
+        if (chosen in ("auto", "llm_api")) and api_key:
+            url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+            resp = httpx.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model or "gpt-4o-mini",
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                timeout=float(timeout_sec),
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            parsed = _extract_json_block(content)
+            if parsed and "status" in parsed:
+                return parsed
+        return None
+
+    def _classify(
+        repo_full_name: str,
+        texts: dict[str, str],
+        *,
+        feedback: str | None = None,
+    ) -> dict[str, Any] | None:
         if not texts:
             return None
-        joined = "\n\n".join(
-            f"=== FILE: {path} ===\n{content[:3500]}"
-            for path, content in sorted(texts.items())
-            if not path.lower().endswith((".yml", ".yaml")) or ".github/issue_template" in path.lower()
-        )[:14000]
+        joined = _build_policy_classifier_input(texts, max_total_chars=24000)
         if not joined.strip():
             return None
+        feedback_block = f"CORRECTION: {feedback}\n\n" if feedback else ""
         prompt = (
             f"Classify repository `{repo_full_name}`'s policy on AI/LLM contributions strictly from these governance files.\n"
+            f"{feedback_block}"
             "Valid statuses: EXPLICIT_BAN, RESTRICTED, DISCLOSURE_REQUIRED, EXPLICITLY_ALLOWED, SILENT, AMBIGUOUS.\n"
             "Return ONLY raw JSON matching:\n"
             '{"status": "EXPLICIT_BAN|RESTRICTED|DISCLOSURE_REQUIRED|EXPLICITLY_ALLOWED|SILENT|AMBIGUOUS", '
@@ -465,94 +600,13 @@ def build_ai_policy_classifier(
             '"source_file": "exact filename containing evidence_quote", "confidence": 0-100}\n\n'
             f"{joined}"
         )
-        try:
-            with tempfile.TemporaryDirectory(prefix="oss_policy_ro_") as ro_tmp:
-                ro_dir = Path(ro_tmp)
-                if (chosen in ("auto", "agy")) and agy_bin:
-                    agy_cmd = [
-                        agy_bin,
-                        "-p",
-                        prompt if len(prompt) <= 5500 else "",
-                        "--mode",
-                        "plan",
-                        "--sandbox",
-                        "--effort",
-                        normalized_effort,
-                        "--output-format",
-                        "json",
-                    ]
-                    prompt_file: Path | None = None
-                    if len(prompt) > 5500:
-                        prompt_file = ro_dir / ".policy_prompt.md"
-                        prompt_file.write_text(prompt, encoding="utf-8")
-                        os.chmod(prompt_file, 0o444)
-                        agy_cmd[2] = f"Read policy prompt from `{prompt_file}` and respond ONLY with raw JSON."
-                    if clean_agy_model:
-                        agy_cmd.extend(["--model", clean_agy_model])
-                    try:
-                        rc, raw = run_popen_with_timeout(
-                            agy_cmd,
-                            cwd=ro_dir,
-                            env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
-                            timeout_sec=timeout_sec,
-                            shell=False,
-                        )
-                    finally:
-                        if prompt_file is not None and prompt_file.exists():
-                            os.chmod(prompt_file, 0o644)
-                    if rc == 0 and not is_quota_or_credit_error(raw):
-                        parsed = _unwrap_policy_llm_response(raw)
-                        if parsed:
-                            return parsed
-
-                if (chosen in ("auto", "codex")) and codex_bin:
-                    rc, raw = run_popen_with_timeout(
-                        [codex_bin, "exec", "-s", "read-only", "-"],
-                        cwd=ro_dir,
-                        env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
-                        timeout_sec=timeout_sec,
-                        shell=False,
-                        stdin_text=prompt,
-                    )
-                    if rc == 0 and not is_quota_or_credit_error(raw):
-                        parsed = _extract_json_block(raw)
-                        if parsed and "status" in parsed:
-                            return parsed
-
-                if (chosen in ("auto", "claude")) and claude_bin:
-                    rc, raw = run_popen_with_timeout(
-                        [claude_bin, "-p", "--output-format", "json", "--permission-mode", "plan", "--tools", ""],
-                        cwd=ro_dir,
-                        env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
-                        timeout_sec=timeout_sec,
-                        shell=False,
-                        stdin_text=prompt,
-                    )
-                    if rc == 0 and not is_quota_or_credit_error(raw):
-                        parsed = _unwrap_policy_llm_response(raw)
-                        if parsed:
-                            return parsed
-
-            if (chosen in ("auto", "llm_api")) and api_key:
-                url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
-                resp = httpx.post(
-                    url,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model or "gpt-4o-mini",
-                        "temperature": 0.0,
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                    timeout=float(timeout_sec),
-                )
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = _extract_json_block(content)
-                if parsed and "status" in parsed:
-                    return parsed
-        except (OSError, httpx.HTTPError, ValueError, KeyError, subprocess.SubprocessError):
-            return None
+        for _attempt in range(2):
+            try:
+                res = _run_once(prompt)
+                if res is not None:
+                    return res
+            except (OSError, httpx.HTTPError, ValueError, KeyError, subprocess.SubprocessError):
+                continue
         return None
 
     if (
@@ -627,6 +681,8 @@ def analyze_guidelines_texts(
     confidence = 100
     conditions: list[str] = []
     ai_policy: AIPolicyStatus | None = None
+    ai_policy_reason = ""
+    classifier_failed = False
 
     # 1. Extract machine-checkable RESTRICTED conditions first (repos explicitly allowing AI under rules)
     conds, cond_ev, cond_src = _extract_restricted_conditions(ai_scan_sources)
@@ -699,21 +755,43 @@ def analyze_guidelines_texts(
                     if not source_file:
                         source_file = spath
 
-    # 4. LLM classifier when regexes couldn't decide, with strict verbatim quote verification
+    # 4. Fail-closed LLM classifier & keyword gate
+    def _invoke_classifier(texts_map: dict[str, str], feedback: str | None = None) -> dict[str, Any] | None:
+        assert llm_classifier is not None
+        try:
+            sig = inspect.signature(llm_classifier)
+            if feedback is not None and "feedback" in sig.parameters:
+                return llm_classifier(repo_full_name, texts_map, feedback=feedback)  # type: ignore[call-arg]
+            return llm_classifier(repo_full_name, texts_map)
+        except Exception:  # noqa: BLE001 - fail closed on any classifier exception
+            return None
+
+    keyword_gate_sources = [
+        (p, c) for p, c in ai_scan_sources if _is_keyword_gate_governance_file(p)
+    ]
+    has_ai_keyword = any(_AI_KEYWORD_GATE_RE.search(c) for _, c in keyword_gate_sources)
+
     if ai_policy is None and llm_classifier is not None and ai_scan_sources:
         llm_texts = {p: c for p, c in ai_scan_sources if c.strip()}
-        raw_res = llm_classifier(repo_full_name, llm_texts)
-        if isinstance(raw_res, dict):
+        raw_res = _invoke_classifier(llm_texts)
+        if not isinstance(raw_res, dict):
+            ai_policy = AIPolicyStatus.AMBIGUOUS
+            ai_policy_reason = "classifier_unavailable"
+            classifier_failed = True
+            confidence = 0
+        else:
             mapped = _map_status_token(str(raw_res.get("status") or ""))
-            raw_conf = raw_res.get("confidence", 0)
-            try:
-                conf_val = max(0, min(100, int(raw_conf)))
-            except (TypeError, ValueError):
-                conf_val = 0
-            quote = str(raw_res.get("evidence_quote") or "").strip()
-            raw_src = str(raw_res.get("source_file") or "").strip()
-
-            if mapped == AIPolicyStatus.SILENT:
+            if mapped is None:
+                ai_policy = AIPolicyStatus.AMBIGUOUS
+                ai_policy_reason = "classifier_unavailable"
+                classifier_failed = True
+                confidence = 0
+            elif mapped == AIPolicyStatus.SILENT:
+                try:
+                    conf_val = max(0, min(100, int(raw_res.get("confidence", 0))))
+                except (TypeError, ValueError):
+                    conf_val = 0
+                raw_src = str(raw_res.get("source_file") or "").strip()
                 has_ambig_rule = any(
                     pat.search(line)
                     for _, sc in ai_scan_sources
@@ -728,20 +806,67 @@ def analyze_guidelines_texts(
                     ai_policy = AIPolicyStatus.AMBIGUOUS
                     confidence = conf_val
                     source_file = raw_src
-            elif mapped is not None:
-                quote_ok, verified_quote, resolved_src = _verify_quote_in_texts(
-                    quote, raw_src, llm_texts
-                )
-                if quote_ok:
-                    evidence = [verified_quote]
-                    source_file = resolved_src
-                    confidence = conf_val
-                    if mapped == AIPolicyStatus.EXPLICIT_BAN:
-                        ai_policy = AIPolicyStatus.EXPLICIT_BAN
-                    elif mapped == AIPolicyStatus.AMBIGUOUS or conf_val < 70:
-                        ai_policy = AIPolicyStatus.AMBIGUOUS
-                    else:
-                        ai_policy = mapped
+            else:
+                # Non-SILENT status: require exact verbatim quote, with 1 retry on verification failure
+                for attempt_idx in range(2):
+                    if attempt_idx == 1:
+                        raw_res = _invoke_classifier(
+                            llm_texts,
+                            feedback=(
+                                "Your previous evidence_quote failed exact verbatim substring verification. "
+                                "Return an EXACT character-for-character substring from the provided files."
+                            ),
+                        )
+                        if not isinstance(raw_res, dict):
+                            ai_policy = AIPolicyStatus.AMBIGUOUS
+                            ai_policy_reason = "classifier_unavailable"
+                            classifier_failed = True
+                            confidence = 0
+                            break
+                        mapped = _map_status_token(str(raw_res.get("status") or ""))
+                        if mapped is None:
+                            ai_policy = AIPolicyStatus.AMBIGUOUS
+                            ai_policy_reason = "classifier_unavailable"
+                            classifier_failed = True
+                            confidence = 0
+                            break
+                        if mapped == AIPolicyStatus.SILENT:
+                            try:
+                                conf_val = max(0, min(100, int(raw_res.get("confidence", 0))))
+                            except (TypeError, ValueError):
+                                conf_val = 0
+                            if conf_val >= 70:
+                                ai_policy = AIPolicyStatus.SILENT
+                                confidence = conf_val
+                            else:
+                                ai_policy = AIPolicyStatus.AMBIGUOUS
+                                confidence = conf_val
+                            break
+                    try:
+                        conf_val = max(0, min(100, int(raw_res.get("confidence", 0))))
+                    except (TypeError, ValueError):
+                        conf_val = 0
+                    quote = str(raw_res.get("evidence_quote") or "").strip()
+                    raw_src = str(raw_res.get("source_file") or "").strip()
+                    quote_ok, verified_quote, resolved_src = _verify_quote_in_texts(
+                        quote, raw_src, llm_texts
+                    )
+                    if quote_ok:
+                        evidence = [verified_quote]
+                        source_file = resolved_src
+                        confidence = conf_val
+                        if mapped == AIPolicyStatus.EXPLICIT_BAN:
+                            ai_policy = AIPolicyStatus.EXPLICIT_BAN
+                        elif mapped == AIPolicyStatus.AMBIGUOUS or conf_val < 70:
+                            ai_policy = AIPolicyStatus.AMBIGUOUS
+                        else:
+                            ai_policy = mapped
+                        break
+                if ai_policy is None:
+                    ai_policy = AIPolicyStatus.AMBIGUOUS
+                    ai_policy_reason = "classifier_unavailable"
+                    classifier_failed = True
+                    confidence = 0
 
     # 5. Explicit hedged-rule fallback (no bare \b(ai|claude)\b fallback!)
     if ai_policy is None:
@@ -756,9 +881,15 @@ def analyze_guidelines_texts(
                         source_file = spath
 
     if ai_policy is None:
-        ai_policy = AIPolicyStatus.SILENT
+        if llm_classifier is None and has_ai_keyword:
+            ai_policy = AIPolicyStatus.AMBIGUOUS
+            ai_policy_reason = "classifier_unavailable"
+            classifier_failed = True
+            confidence = 0
+        else:
+            ai_policy = AIPolicyStatus.SILENT
 
-    if not force_refresh or cache_key not in _POLICY_CLASSIFICATION_CACHE:
+    if not classifier_failed and (not force_refresh or cache_key not in _POLICY_CLASSIFICATION_CACHE):
         with _POLICY_CACHE_LOCK:
             _POLICY_CLASSIFICATION_CACHE[cache_key] = (
                 ai_policy,
@@ -790,6 +921,7 @@ def analyze_guidelines_texts(
         ai_policy_source_file=source_file,
         ai_policy_confidence=confidence,
         ai_policy_conditions=conditions,
+        ai_policy_reason=ai_policy_reason,
         governance_hash=gov_hash,
         needs_human_review=(ai_policy == AIPolicyStatus.AMBIGUOUS),
         requires_issue_assignment=requires_assignment,

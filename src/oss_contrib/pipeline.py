@@ -665,23 +665,33 @@ class ContributionPipeline:
         reviewer: Callable[[ContributionRun, str], tuple[bool, str]] | None = None,
         approve_dco_signoff: bool | None = None,
         skip_policy_and_triage: bool = False,
+        replay_context: bool = False,
     ) -> ContributionRun:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
         effective_mode = mode or self.settings.mode
+        is_remote_repo = _is_remote_git_url(candidate.repo.clone_url)
         backend_unsafe = bool(getattr(backend, "allow_unsafe_permissions", False))
-        if backend_unsafe and effective_mode != SubmissionMode.DRY_RUN:
+        if backend_unsafe and (
+            effective_mode != SubmissionMode.DRY_RUN or not replay_context or is_remote_repo
+        ):
             raise ValueError(
-                "Refusing live/non-dry-run execution with unsafe_permissions=True "
+                "Refusing execution with unsafe_permissions=True "
                 "(--dangerously-skip-permissions is restricted to isolated DRY_RUN replay only)."
             )
+        scoped_replay_unsafe = bool(
+            replay_context
+            and effective_mode == SubmissionMode.DRY_RUN
+            and not is_remote_repo
+            and getattr(backend, "name", "") == "agy"
+            and hasattr(backend, "allow_unsafe_permissions")
+        )
         effective_approve_dco = (
             self.settings.approve_dco_signoff
             if approve_dco_signoff is None
             else approve_dco_signoff
         )
         assigned_run_id = run_id or uuid.uuid4().hex[:10]
-        is_remote_repo = _is_remote_git_url(candidate.repo.clone_url)
         require_container = _requires_container_for_url(self.settings, candidate.repo.clone_url)
         run = ContributionRun(
             run_id=assigned_run_id,
@@ -696,7 +706,7 @@ class ContributionPipeline:
             pending_summary="Scouting and checking repository policy",
         )
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
-        if backend_unsafe:
+        if backend_unsafe or scoped_replay_unsafe:
             run.telemetry.unsafe_permissions = True
         _record_milestone(
             run,
@@ -707,6 +717,9 @@ class ContributionPipeline:
         self.store.save_run(run)
         lock_acquired = False
         repo_lock_acquired = False
+        prev_unsafe = bool(getattr(backend, "allow_unsafe_permissions", False))
+        if scoped_replay_unsafe:
+            backend.allow_unsafe_permissions = True
 
         live_ctx = bind_live_sink(
             self.store,
@@ -1721,6 +1734,8 @@ class ContributionPipeline:
             self.store.save_run(run)
             return run
         finally:
+            if scoped_replay_unsafe and hasattr(backend, "allow_unsafe_permissions"):
+                backend.allow_unsafe_permissions = prev_unsafe
             try:
                 if lock_acquired:
                     self.store.release_issue_lock(

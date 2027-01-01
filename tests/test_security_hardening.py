@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from oss_contrib.agent_backends import OpenAICompatibleBackend, ScriptedMockBackend
 from oss_contrib.config import EngineSettings
@@ -263,6 +266,10 @@ def test_parent_symlink_traversal_blocked_in_aci(tmp_path) -> None:
     assert "symlink" in out.lower() or "unsafe" in out.lower() or "error" in out.lower()
 
 
+@pytest.mark.skipif(
+    not (shutil.which("osv-scanner") and shutil.which("betterleaks")),
+    reason="osv-scanner and betterleaks binaries not present",
+)
 def test_osv_and_betterleaks_wrappers_work_when_binaries_present(tmp_path) -> None:
     req = tmp_path / "requirements.txt"
     req.write_text("requests==2.32.3\n", encoding="utf-8")

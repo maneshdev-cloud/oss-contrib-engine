@@ -428,6 +428,38 @@ def test_live_run_refuses_unsafe_permissions_flag(tmp_path):
             pipe.run_candidate(cand, backend=unsafe_backend, mode=blocked_mode)
 
 
+def test_dry_run_on_normal_remote_candidate_refuses_unsafe_backend(tmp_path):
+    import pytest
+
+    from oss_contrib.agent_backends import AgyCliBackend
+    from oss_contrib.config import EngineSettings
+    from oss_contrib.models import IssueCandidate, RepoSummary, SubmissionMode
+    from oss_contrib.pipeline import ContributionPipeline
+    from oss_contrib.store import RunStore
+
+    class _StubGH:
+        pass
+
+    cfg = EngineSettings(
+        workspace_dir=tmp_path / "ws",
+        artifacts_dir=tmp_path / "art",
+        db_path=tmp_path / "db.sqlite",
+    )
+    pipe = ContributionPipeline(github=_StubGH(), settings=cfg, store=RunStore(cfg.db_path))
+    remote_repo = RepoSummary(
+        full_name="org/remote-demo",
+        owner="org",
+        name="remote-demo",
+        license_spdx="MIT",
+        clone_url="https://github.com/org/remote-demo.git",
+    )
+    cand = IssueCandidate(repo=remote_repo, number=1, title="Bug", body="Details")
+    unsafe_backend = AgyCliBackend(allow_unsafe_permissions=True)
+
+    with pytest.raises(ValueError, match="replay"):
+        pipe.run_candidate(cand, backend=unsafe_backend, mode=SubmissionMode.DRY_RUN)
+
+
 def test_restricted_conditions_enforced_in_pipeline_pr_gate(tmp_path):
     import pytest
 

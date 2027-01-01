@@ -196,6 +196,7 @@ class RepoGuidelines(BaseModel):
     ai_policy_source_file: str = ""
     ai_policy_confidence: int = 100
     ai_policy_conditions: list[str] = Field(default_factory=list)
+    ai_policy_reason: str = ""
     governance_hash: str = ""
     needs_human_review: bool = False
     requires_issue_assignment: bool = False
@@ -221,7 +222,10 @@ class RepoGuidelines(BaseModel):
         if self.ai_policy == AIPolicyStatus.EXPLICIT_BAN:
             reasons.append("Repository explicitly restricts AI/automated pull requests.")
         elif self.ai_policy == AIPolicyStatus.AMBIGUOUS:
-            reasons.append("Repository AI contribution policy is ambiguous; needs human review.")
+            if self.ai_policy_reason == "classifier_unavailable":
+                reasons.append("Repository AI contribution policy is ambiguous (classifier_unavailable); needs human review.")
+            else:
+                reasons.append("Repository AI contribution policy is ambiguous; needs human review.")
         if self.requires_issue_assignment:
             reasons.append("Repository requires prior issue assignment before opening a PR.")
         if self.requires_pre_discussion:
