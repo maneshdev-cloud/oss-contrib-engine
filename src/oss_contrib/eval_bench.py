@@ -569,6 +569,7 @@ def run_replay_benchmark(
     per_instance_timeout_sec: int = 240,
     max_attempts: int = 2,
     max_workers: int = 1,
+    skip_policy_and_triage: bool = True,
     sandbox_mode: str = "docker",
     require_container: bool = True,
     on_progress: Callable[[str, str], None] | None = None,
@@ -683,6 +684,7 @@ def run_replay_benchmark(
             backend=backend,
             mode=SubmissionMode.DRY_RUN,
             extra_commands=extra_cmds,
+            skip_policy_and_triage=skip_policy_and_triage,
         )
 
         patch_text = ""

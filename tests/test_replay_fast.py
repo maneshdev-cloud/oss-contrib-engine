@@ -213,3 +213,78 @@ def test_replay_workspace_has_no_gold_or_hidden_test_leak(tmp_path):
     assert observed_clean["checked"] is True
     assert report.resolved_instances == 1
     assert report.results[0].resolved is True
+
+
+def test_agy_build_command_uses_narrow_allowlist_never_skip_permissions(tmp_path):
+    from oss_contrib.agent_backends import AgentTask, AgyCliBackend
+
+    task = AgentTask(
+        repo_full_name="demo/demo",
+        issue_number=1,
+        issue_title="fix bug",
+        issue_body="details",
+        repo_dir=tmp_path,
+        prompt="fix bug",
+    )
+    solve_cmd = AgyCliBackend(mode="accept-edits").build_command(task)
+    assert "--dangerously-skip-permissions" not in solve_cmd
+    assert "--settings" in solve_cmd
+    settings_json = json.loads(solve_cmd[solve_cmd.index("--settings") + 1])
+    perms = settings_json["permissions"]
+    assert any("pytest" in r for r in perms["allow"])
+    assert "command(git push)" in perms["deny"]
+    assert "command(curl)" in perms["deny"]
+
+    plan_cmd = AgyCliBackend(mode="accept-edits").build_command(task, mode="plan")
+    assert "--sandbox" in plan_cmd
+    assert "--settings" not in plan_cmd
+    assert "--dangerously-skip-permissions" not in plan_cmd
+
+
+def test_replay_defaults_skip_policy_triage_and_allows_opt_in_run(tmp_path, monkeypatch):
+    bare, base_sha, _, test_patch = _make_packed_history_repo(tmp_path, "skipflags")
+    spec = ReplayInstanceSpec(
+        instance_id="demo__skip-1",
+        repo="demo/skip",
+        repo_clone_url=str(bare),
+        language="python",
+        base_commit=base_sha,
+        issue_number=1,
+        issue_title="clamp() fails",
+        problem_statement="clamp(10, 1, 5) returns 10 instead of 5.",
+        test_patch=test_patch,
+        fail_to_pass=["test_calc.py::test_hidden_fail_to_pass"],
+        pass_to_pass=["test_calc.py::test_basic"],
+    )
+    seen_flags: list[bool] = []
+
+    def _spy_run_candidate(self, candidate, *, backend, skip_policy_and_triage=False, **kw):
+        seen_flags.append(skip_policy_and_triage)
+        return ContributionRun(
+            run_id="s-1",
+            status=RunStatus.FAILED_VERIFICATION,
+            mode=SubmissionMode.DRY_RUN,
+            backend="mock",
+            repo_full_name=candidate.repo.full_name,
+            issue_number=candidate.number,
+            issue_title=candidate.title,
+        )
+
+    monkeypatch.setattr(ContributionPipeline, "run_candidate", _spy_run_candidate)
+    manifest_path = tmp_path / "m.json"
+    manifest_path.write_text(json.dumps([spec.model_dump()]), encoding="utf-8")
+    monkeypatch.setattr("oss_contrib.cli.resolve_backend", lambda *a, **kw: ScriptedMockBackend(lambda d: "noop"))
+
+    r1 = CliRunner().invoke(
+        app,
+        ["replay", "--manifest", str(manifest_path), "--work-root", str(tmp_path / "w1"), "--results-dir", str(tmp_path / "r1"), "--local-sandbox"],
+    )
+    assert r1.exit_code == 0, r1.stdout
+    assert seen_flags[-1] is True
+
+    r2 = CliRunner().invoke(
+        app,
+        ["replay", "--manifest", str(manifest_path), "--run-policy-triage", "--work-root", str(tmp_path / "w2"), "--results-dir", str(tmp_path / "r2"), "--local-sandbox"],
+    )
+    assert r2.exit_code == 0, r2.stdout
+    assert seen_flags[-1] is False

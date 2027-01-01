@@ -1,5 +1,16 @@
 # Changelog
 
+## 2027-01-02 — Steps 2–3: Narrow `agy` solve permissions (`--settings` allowlist) and `replay --skip-policy-triage`
+- **What changed:**
+  - Updated `AgyCliBackend.build_command` (`src/oss_contrib/agent_backends.py`) so `--mode accept-edits` passes a per-session `--settings` JSON restricting shell commands to a narrow allowlist (`python`, `python3`, `pytest`, `ruff`, `mypy`, `go test`, `node --test`, read-only `git status|diff|grep|log|show`) with explicit denies (`curl`, `wget`, `ssh`, `scp`, `git push`, `gh`, `rm -rf`, `sudo`, `Invoke-WebRequest`, `Invoke-RestMethod`), while never passing `--dangerously-skip-permissions`. Plan/triage/policy calls keep `--sandbox` with zero solve permissions.
+  - Tradeoff documented: `--settings` narrow allowlist avoids `--dangerously-skip-permissions` completely, though running `pytest` on untrusted repos inside `sandbox_mode="local"` would still execute repo Python code on host; live GitHub runs stay protected by `require_container_for_untrusted=True` + `DockerSandbox` verification and AST/diff/secret guards.
+  - Added `skip_policy_and_triage: bool = False` on `ContributionPipeline.run_candidate` (`src/oss_contrib/pipeline.py`), defaulting `True` in `run_replay_benchmark` (`src/oss_contrib/eval_bench.py`) and `oss-contrib replay --skip-policy-triage/--run-policy-triage` (`src/oss_contrib/cli.py`), cutting ~80s of redundant per-instance policy/triage calls on pre-vetted replay tasks.
+  - Added fast tests in `tests/test_replay_fast.py`.
+- **Why:**
+  - Live `agy` Step 1 diagnostics showed `--mode accept-edits` created files cleanly but auto-denied `"command"` tool calls (`pytest`) in headless mode; `--settings` `permissions.allow` enables narrow test verification without full `--dangerously-skip-permissions`.
+- **How tested:**
+  - Verified live `agy --settings` fixed `calc.py` and ran `python -m pytest -q` cleanly (`1 passed`), then ran `ruff check src tests` and `pytest` (`-m fast`).
+
 ## 2027-01-01 — Steps 1–2: Separate replay solver timeout from wall-clock cap, print stage breakdown, add parallel replay & anti-leakage fast test
 - **What changed:**
   - Updated `run_replay_benchmark` (`src/oss_contrib/eval_bench.py`) so `max_job_wall_sec = max(per_instance_timeout_sec * 3, 900)`, `agent_timeout_sec` matches `per_instance_timeout_sec`, `max_workers` supports up to 2 parallel replay workers with locked mirror prep, and `failure_category` maps unresolved runs into the 9-category failure taxonomy.

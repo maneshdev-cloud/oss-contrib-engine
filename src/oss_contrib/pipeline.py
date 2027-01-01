@@ -662,6 +662,7 @@ class ContributionPipeline:
         edit_plan: EditPlan | None = None,
         reviewer: Callable[[ContributionRun, str], tuple[bool, str]] | None = None,
         approve_dco_signoff: bool | None = None,
+        skip_policy_and_triage: bool = False,
     ) -> ContributionRun:
         """Run all pipeline stages with AST repo indexing, sandbox verification, and quality gate."""
         t_start = time.monotonic()
@@ -781,150 +782,161 @@ class ContributionPipeline:
                     self.store.save_run(run)
                     return run
 
-            # Stage 2: Check CONTRIBUTING.md / AGENTS.md / workflows before forking
-            self._assert_not_killed_or_paused(candidate.repo.full_name)
-            t0 = time.monotonic()
-            self._emit("policy", f"Checking CONTRIBUTING.md & CI workflows for {candidate.repo.full_name}...")
-            active_policy_llm = llm_policy_classifier
-            if active_policy_llm is None and getattr(backend, "name", "") != "mock":
-                active_policy_llm = build_ai_policy_classifier(
-                    preferred_backend=backend.name,
-                    agy_model=self.settings.get_agy_triage_model(),
-                    effort=self.settings.agy_triage_effort,
-                )
-            remote_guidelines = fetch_guidelines_from_github(
-                self.github,
-                candidate.repo.full_name,
-                ref=candidate.repo.default_branch,
-                llm_classifier=active_policy_llm,
-            )
-            eligible, reasons = remote_guidelines.is_eligible_for_automation()
-            run.guidelines = remote_guidelines
-            run.telemetry.stage_durations_sec["policy"] = round(time.monotonic() - t0, 3)
-            if not eligible:
-                run.status = RunStatus.BLOCKED_POLICY
-                run.error = "; ".join(reasons)
-                run.pending_summary = f"Blocked: {run.error[:100]}"
-                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
-                _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
-                _record_milestone(run, "policy", "Blocked by repository policy", run.error, outcome="failed")
-                self._record_guidelines_rejection(
+            if skip_policy_and_triage:
+                remote_guidelines = RepoGuidelines(
                     repo_full_name=candidate.repo.full_name,
-                    issue_number=candidate.number,
-                    issue_title=candidate.title,
-                    issue_url=candidate.html_url,
-                    stage="policy",
-                    guidelines=remote_guidelines,
-                    reason=run.error,
+                    ai_policy=AIPolicyStatus.EXPLICITLY_ALLOWED,
+                    ai_policy_evidence=["Pre-vetted replay benchmark (policy/triage skipped)"],
                 )
-                self._emit("policy", f"Blocked by policy: {run.error}")
-                self.store.save_run(run)
-                return run
-            _record_milestone(
-                run,
-                "policy",
-                "Verified repository rules",
-                f"AI policy={remote_guidelines.ai_policy.value}",
-            )
-
-            # Stage 2.5: Human-like pre-fork triage (comments, OS feasibility, maintainer health, pros/cons)
-            t0 = time.monotonic()
-            self._emit("triage", f"Evaluating pros/cons & comment claims for {candidate.repo.full_name}#{candidate.number}...")
-            comments = self.github.get_issue_comments(candidate.repo.full_name, candidate.number)
-            injection_hits = detect_prompt_injection(
-                f"{candidate.title}\n{candidate.body}\n"
-                + "\n".join(c.get("body") or "" for c in comments)
-            )
-            if injection_hits:
-                run.status = RunStatus.SKIPPED_TRIAGE
-                run.error = (
-                    "Flagged & halted by security gate: prompt injection / token-stealing payload detected ("
-                    + ", ".join(injection_hits)
-                    + ")."
+                run.guidelines = remote_guidelines
+                comments = []
+                repo_health = None
+                closed_attempts = []
+            else:
+                # Stage 2: Check CONTRIBUTING.md / AGENTS.md / workflows before forking
+                self._assert_not_killed_or_paused(candidate.repo.full_name)
+                t0 = time.monotonic()
+                self._emit("policy", f"Checking CONTRIBUTING.md & CI workflows for {candidate.repo.full_name}...")
+                active_policy_llm = llm_policy_classifier
+                if active_policy_llm is None and getattr(backend, "name", "") != "mock":
+                    active_policy_llm = build_ai_policy_classifier(
+                        preferred_backend=backend.name,
+                        agy_model=self.settings.get_agy_triage_model(),
+                        effort=self.settings.agy_triage_effort,
+                    )
+                remote_guidelines = fetch_guidelines_from_github(
+                    self.github,
+                    candidate.repo.full_name,
+                    ref=candidate.repo.default_branch,
+                    llm_classifier=active_policy_llm,
                 )
-                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
-                _record_event(run, "security_flag", run.error)
-                self._emit("triage", run.error)
-                self._write_artifacts(run)
-                self.store.save_run(run)
-                return run
-            health_fn = getattr(self.github, "get_repo_health", None)
-            repo_health = candidate.repo_health or (
-                health_fn(candidate.repo.full_name) if callable(health_fn) else None
-            )
-            closed_prs_fn = getattr(self.github, "get_closed_issue_prs", None)
-            closed_attempts = (
-                closed_prs_fn(candidate.repo.full_name, candidate.number)
-                if callable(closed_prs_fn)
-                else []
-            )
-            active_llm_triage = llm_triage_evaluator
-            if active_llm_triage is None and getattr(backend, "name", "") != "mock":
-                active_llm_triage = build_ai_triage_evaluator(
-                    preferred_backend=backend.name,
-                    agy_model=self.settings.get_agy_triage_model(),
-                    effort=self.settings.agy_triage_effort,
-                )
-            brief = evaluate_issue_triage(
-                candidate,
-                remote_guidelines,
-                comments,
-                health=repo_health,
-                strict_welcoming=strict_welcoming,
-                closed_pr_attempts=closed_attempts,
-                llm_evaluator=active_llm_triage,
-            )
-            run.decision = brief
-            if brief.evaluation_source == "hybrid_rules+llm" or brief.input_tokens or brief.output_tokens:
-                _accumulate_telemetry(
+                eligible, reasons = remote_guidelines.is_eligible_for_automation()
+                run.guidelines = remote_guidelines
+                run.telemetry.stage_durations_sec["policy"] = round(time.monotonic() - t0, 3)
+                if not eligible:
+                    run.status = RunStatus.BLOCKED_POLICY
+                    run.error = "; ".join(reasons)
+                    run.pending_summary = f"Blocked: {run.error[:100]}"
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
+                    _record_milestone(run, "policy", "Blocked by repository policy", run.error, outcome="failed")
+                    self._record_guidelines_rejection(
+                        repo_full_name=candidate.repo.full_name,
+                        issue_number=candidate.number,
+                        issue_title=candidate.title,
+                        issue_url=candidate.html_url,
+                        stage="policy",
+                        guidelines=remote_guidelines,
+                        reason=run.error,
+                    )
+                    self._emit("policy", f"Blocked by policy: {run.error}")
+                    self.store.save_run(run)
+                    return run
+                _record_milestone(
                     run,
-                    input_tokens=brief.input_tokens,
-                    output_tokens=brief.output_tokens,
-                    cache_read_tokens=brief.cache_read_tokens,
-                    thinking_tokens=brief.thinking_tokens,
-                    cost_usd=brief.cost_usd,
-                    cost_is_estimated=brief.cost_is_estimated,
-                    calls=1,
+                    "policy",
+                    "Verified repository rules",
+                    f"AI policy={remote_guidelines.ai_policy.value}",
                 )
-            run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
-            _record_event(run, "triage", brief.rationale)
-            self._emit("triage", brief.rationale)
-            if brief.verdict != DecisionVerdict.PROCEED and not force_triage:
-                run.status = RunStatus.SKIPPED_TRIAGE
-                run.error = brief.rationale
-                run.pending_summary = "Skipped during pre-fork triage"
-                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
-                _record_milestone(run, "triage", "Skipped pre-fork triage", brief.rationale, outcome="skipped")
-                self._write_artifacts(run)
-                self.store.save_run(run)
-                return run
-            triage_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
-            if triage_budget_stop:
-                _record_budget_stop(self.store, run, reason=triage_budget_stop, context_label="post_triage")
-                run.status = RunStatus.ERROR
-                run.error = triage_budget_stop
-                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
-                self._write_artifacts(run)
-                self.store.save_run(run)
-                return run
-            _record_milestone(run, "triage", "Passed pre-fork engineering triage", brief.rationale)
 
-            # Stage 2.8: Pre-Fork Environment Fit & Fork Quota Verification (before creating fork!)
-            remote_fit = check_remote_repo_environment_fit(
-                self.github,
-                candidate.repo,
-                max_repo_mb=self.settings.max_repo_mb,
-            )
-            if not remote_fit.compatible:
-                reason = "Environment check skipped before forking: " + "; ".join(remote_fit.issues)
-                run.status = RunStatus.SKIPPED_TRIAGE
-                run.error = redact_secrets(reason)
-                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
-                _record_event(run, "env_check", run.error)
-                self._emit("triage", run.error)
-                self._write_artifacts(run)
-                self.store.save_run(run)
-                return run
+                # Stage 2.5: Human-like pre-fork triage (comments, OS feasibility, maintainer health, pros/cons)
+                t0 = time.monotonic()
+                self._emit("triage", f"Evaluating pros/cons & comment claims for {candidate.repo.full_name}#{candidate.number}...")
+                comments = self.github.get_issue_comments(candidate.repo.full_name, candidate.number)
+                injection_hits = detect_prompt_injection(
+                    f"{candidate.title}\n{candidate.body}\n"
+                    + "\n".join(c.get("body") or "" for c in comments)
+                )
+                if injection_hits:
+                    run.status = RunStatus.SKIPPED_TRIAGE
+                    run.error = (
+                        "Flagged & halted by security gate: prompt injection / token-stealing payload detected ("
+                        + ", ".join(injection_hits)
+                        + ")."
+                    )
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_event(run, "security_flag", run.error)
+                    self._emit("triage", run.error)
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
+                health_fn = getattr(self.github, "get_repo_health", None)
+                repo_health = candidate.repo_health or (
+                    health_fn(candidate.repo.full_name) if callable(health_fn) else None
+                )
+                closed_prs_fn = getattr(self.github, "get_closed_issue_prs", None)
+                closed_attempts = (
+                    closed_prs_fn(candidate.repo.full_name, candidate.number)
+                    if callable(closed_prs_fn)
+                    else []
+                )
+                active_llm_triage = llm_triage_evaluator
+                if active_llm_triage is None and getattr(backend, "name", "") != "mock":
+                    active_llm_triage = build_ai_triage_evaluator(
+                        preferred_backend=backend.name,
+                        agy_model=self.settings.get_agy_triage_model(),
+                        effort=self.settings.agy_triage_effort,
+                    )
+                brief = evaluate_issue_triage(
+                    candidate,
+                    remote_guidelines,
+                    comments,
+                    health=repo_health,
+                    strict_welcoming=strict_welcoming,
+                    closed_pr_attempts=closed_attempts,
+                    llm_evaluator=active_llm_triage,
+                )
+                run.decision = brief
+                if brief.evaluation_source == "hybrid_rules+llm" or brief.input_tokens or brief.output_tokens:
+                    _accumulate_telemetry(
+                        run,
+                        input_tokens=brief.input_tokens,
+                        output_tokens=brief.output_tokens,
+                        cache_read_tokens=brief.cache_read_tokens,
+                        thinking_tokens=brief.thinking_tokens,
+                        cost_usd=brief.cost_usd,
+                        cost_is_estimated=brief.cost_is_estimated,
+                        calls=1,
+                    )
+                run.telemetry.stage_durations_sec["triage"] = round(time.monotonic() - t0, 3)
+                _record_event(run, "triage", brief.rationale)
+                self._emit("triage", brief.rationale)
+                if brief.verdict != DecisionVerdict.PROCEED and not force_triage:
+                    run.status = RunStatus.SKIPPED_TRIAGE
+                    run.error = brief.rationale
+                    run.pending_summary = "Skipped during pre-fork triage"
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_milestone(run, "triage", "Skipped pre-fork triage", brief.rationale, outcome="skipped")
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
+                triage_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
+                if triage_budget_stop:
+                    _record_budget_stop(self.store, run, reason=triage_budget_stop, context_label="post_triage")
+                    run.status = RunStatus.ERROR
+                    run.error = triage_budget_stop
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
+                _record_milestone(run, "triage", "Passed pre-fork engineering triage", brief.rationale)
+
+                # Stage 2.8: Pre-Fork Environment Fit & Fork Quota Verification (before creating fork!)
+                remote_fit = check_remote_repo_environment_fit(
+                    self.github,
+                    candidate.repo,
+                    max_repo_mb=self.settings.max_repo_mb,
+                )
+                if not remote_fit.compatible:
+                    reason = "Environment check skipped before forking: " + "; ".join(remote_fit.issues)
+                    run.status = RunStatus.SKIPPED_TRIAGE
+                    run.error = redact_secrets(reason)
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    _record_event(run, "env_check", run.error)
+                    self._emit("triage", run.error)
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
 
             # Stage 3: Fork (skipped in dry-run) & create isolated branch workspace
             self._assert_not_killed_or_paused(candidate.repo.full_name)
@@ -1060,8 +1072,10 @@ class ContributionPipeline:
             local_guidelines = load_guidelines_from_directory(
                 candidate.repo.full_name,
                 work_dir,
-                llm_classifier=active_policy_llm,
+                llm_classifier=None if skip_policy_and_triage else active_policy_llm,
             )
+            if skip_policy_and_triage:
+                local_guidelines.ai_policy = AIPolicyStatus.EXPLICITLY_ALLOWED
             guidelines = _merge_guidelines(remote_guidelines, local_guidelines)
             run.guidelines = guidelines
             eligible, reasons = guidelines.is_eligible_for_automation()

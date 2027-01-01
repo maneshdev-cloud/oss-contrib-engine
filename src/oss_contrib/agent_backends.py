@@ -602,6 +602,27 @@ def _enforce_ro_snapshot_and_revert(
     return mutated
 
 
+_AGY_NARROW_SOLVE_PERMISSIONS: dict[str, Any] = {
+    "permissions": {
+        "allow": [
+            r"command(regex:^(python|python3|pytest|ruff|mypy|go\s+test|node\s+--test|git\s+(status|diff|grep|log|show))\b.*)",
+        ],
+        "deny": [
+            "command(curl)",
+            "command(wget)",
+            "command(ssh)",
+            "command(scp)",
+            "command(git push)",
+            "command(gh)",
+            "command(rm -rf)",
+            "command(sudo)",
+            "command(Invoke-WebRequest)",
+            "command(Invoke-RestMethod)",
+        ],
+    }
+}
+
+
 class AgyCliBackend:
     """Runs Antigravity CLI non-interactively with scrubbed environment as coordinator/solver."""
 
@@ -655,6 +676,8 @@ class AgyCliBackend:
             cmd.extend(["--model", chosen_model])
         if active_mode == "plan":
             cmd.append("--sandbox")
+        elif active_mode == "accept-edits":
+            cmd.extend(["--settings", json.dumps(_AGY_NARROW_SOLVE_PERMISSIONS)])
         cmd.extend(["--print-timeout", f"{max(30, timeout_sec)}s"])
         return cmd
 

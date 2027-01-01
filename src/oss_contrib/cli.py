@@ -719,6 +719,7 @@ def replay_command(
     timeout_sec: Annotated[int, typer.Option("--timeout-sec")] = 240,
     max_attempts: Annotated[int, typer.Option("--max-attempts")] = 2,
     workers: Annotated[int, typer.Option("--workers", min=1, max=2)] = 1,
+    skip_policy_triage: Annotated[bool, typer.Option("--skip-policy-triage/--run-policy-triage")] = True,
     local_sandbox: Annotated[bool, typer.Option("--local-sandbox", help="Offline unit-test override only")] = False,
 ) -> None:
     """Replay closed merged GitHub issues up to patch stage and grade against hidden tests."""
@@ -735,6 +736,7 @@ def replay_command(
             per_instance_timeout_sec=timeout_sec,
             max_attempts=max_attempts,
             max_workers=workers,
+            skip_policy_and_triage=skip_policy_triage,
             sandbox_mode="local" if local_sandbox else "docker",
             require_container=not local_sandbox,
             on_progress=progress.update,
