@@ -31,7 +31,7 @@ from oss_contrib.eval_bench import run_benchmark_suite
 from oss_contrib.git_ops import GitCommandError
 from oss_contrib.github_client import GitHubAPIError, GitHubClient, find_gh_executable
 from oss_contrib.models import DiscoverFilter, RepoGuidelines, RunStatus, SubmissionMode
-from oss_contrib.pipeline import ContributionPipeline
+from oss_contrib.pipeline import ContributionPipeline, reset_all_engine_state
 from oss_contrib.preflight import run_system_preflight
 from oss_contrib.sandbox import DockerSandbox
 from oss_contrib.store import RunStore
@@ -796,3 +796,39 @@ def dashboard(
         autopilot_defaults=ap_defaults,
     )
     uvicorn.run(web_app, host=host, port=port)
+
+
+@app.command("reset")
+def reset_state(
+    delete_forks: Annotated[bool, typer.Option("--delete-forks/--no-delete-forks")] = False,
+    close_prs: Annotated[bool, typer.Option("--close-prs/--no-close-prs")] = True,
+) -> None:
+    """Clear all local runs, workspaces, artifacts, locks, and optionally remote forks/open PRs."""
+    settings = EngineSettings()
+    store = RunStore(settings.db_path)
+    tok = settings.get_github_token()
+    gh = GitHubClient(token=tok, max_retries=settings.github_retries) if (delete_forks or close_prs) else None
+    try:
+        res = reset_all_engine_state(
+            store,
+            settings,
+            github=gh,
+            delete_remote_forks=delete_forks,
+            close_open_prs=close_prs,
+        )
+    finally:
+        if gh is not None:
+            gh.close()
+    console.print(
+        f"[green]Local reset complete:[/green] cleared {sum(res['cleared_tables'].values())} DB rows, "
+        f"removed {res['removed_paths_count']} workspace/artifact entries."
+    )
+    if res["deleted_forks"]:
+        console.print(f"[green]Deleted remote forks:[/green] {', '.join(res['deleted_forks'])}")
+    if res["fork_delete_errors"]:
+        for err in res["fork_delete_errors"]:
+            console.print(f"[yellow]Remote cleanup note ({err['target']}):[/yellow] {err['error']}")
+
+
+if __name__ == "__main__":
+    app()

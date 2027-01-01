@@ -60,6 +60,7 @@ class RunStatus(str, Enum):
     FORKED = "forked"
     SOLVED = "solved"
     FAILED_VERIFICATION = "failed_verification"
+    PAUSED_CREDITS = "paused_credits"
     AWAITING_APPROVAL = "awaiting_approval"
     PR_OPENED = "pr_opened"
     MERGED = "merged"
@@ -321,6 +322,16 @@ class ContributionSummary(BaseModel):
     files_summary: list[str] = Field(default_factory=list)
 
 
+class ActionMilestone(BaseModel):
+    """Structured non-log milestone entry showing exact steps taken on a repository."""
+
+    ts: str = Field(default_factory=utc_now_iso)
+    stage: str
+    title: str
+    detail: str = ""
+    outcome: str = "done"
+
+
 class ContributionRun(BaseModel):
     """Persistent state for one end-to-end contribution pipeline run."""
 
@@ -337,6 +348,10 @@ class ContributionRun(BaseModel):
     workspace_path: str | None = None
     staged_commit_sha: str | None = None
     staged_summary_hash: str | None = None
+    checkpoint_stage: str = ""
+    pending_summary: str = ""
+    priority_reason: str = ""
+    action_steps: list[ActionMilestone] = Field(default_factory=list)
     guidelines: RepoGuidelines | None = None
     decision: DecisionBrief | None = None
     edit_plan: EditPlan | None = None
@@ -353,6 +368,7 @@ class ContributionRun(BaseModel):
     pr_url: str | None = None
     pr_number: int | None = None
     pr_state: str | None = None
+    pr_feedback: dict[str, Any] = Field(default_factory=dict)
     processed_comment_ids: list[str] = Field(default_factory=list)
     pending_pr_reply: str | None = None
     follow_up_count: int = 0

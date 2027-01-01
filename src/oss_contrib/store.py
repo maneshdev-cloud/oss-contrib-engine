@@ -92,6 +92,17 @@ class RunStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS repo_locks (
+                    repo_key TEXT PRIMARY KEY,
+                    worker_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    heartbeat_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT NOT NULL,
@@ -208,6 +219,67 @@ class RunStore:
                 "DELETE FROM issue_locks WHERE lock_key = ? AND worker_id = ?",
                 (lock_key, worker_id),
             )
+
+    def acquire_repo_lock(
+        self,
+        repo_full_name: str,
+        worker_id: str,
+        *,
+        run_id: str = "",
+        ttl_sec: int = 1200,
+    ) -> bool:
+        """Acquire exclusive repository-level mutex lock so two workers never collide on one repo."""
+        repo_key = repo_full_name.strip().lower()
+        now_dt = datetime.now(UTC).replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        exp_iso = (now_dt + timedelta(seconds=ttl_sec)).isoformat()
+        with self._session() as conn:
+            conn.execute("DELETE FROM repo_locks WHERE repo_key = ? AND expires_at <= ?", (repo_key, now_iso))
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO repo_locks (repo_key, worker_id, run_id, expires_at, heartbeat_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (repo_key, worker_id, run_id or worker_id, exp_iso, now_iso),
+                )
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
+    def refresh_repo_lock(self, repo_full_name: str, worker_id: str, *, ttl_sec: int = 1200) -> bool:
+        """Extend repository lock TTL during long-running verification or coding stages."""
+        repo_key = repo_full_name.strip().lower()
+        now_dt = datetime.now(UTC).replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        exp_iso = (now_dt + timedelta(seconds=ttl_sec)).isoformat()
+        with self._session() as conn:
+            cur = conn.execute(
+                """
+                UPDATE repo_locks
+                SET expires_at = ?, heartbeat_at = ?
+                WHERE repo_key = ? AND worker_id = ?
+                """,
+                (exp_iso, now_iso, repo_key, worker_id),
+            )
+            return cur.rowcount == 1
+
+    def release_repo_lock(self, repo_full_name: str, worker_id: str) -> None:
+        """Release repository-level lock if owned by worker_id."""
+        repo_key = repo_full_name.strip().lower()
+        with self._session() as conn:
+            conn.execute(
+                "DELETE FROM repo_locks WHERE repo_key = ? AND worker_id = ?",
+                (repo_key, worker_id),
+            )
+
+    def list_active_repo_locks(self) -> list[dict[str, Any]]:
+        """List non-expired active repository locks."""
+        now_iso = datetime.now(UTC).replace(microsecond=0).isoformat()
+        with self._session() as conn:
+            conn.execute("DELETE FROM repo_locks WHERE expires_at <= ?", (now_iso,))
+            rows = conn.execute("SELECT * FROM repo_locks ORDER BY heartbeat_at DESC").fetchall()
+        return [dict(r) for r in rows]
 
     def count_open_prs(self, *, repo_full_name: str | None = None) -> int:
         """Count currently tracked open PRs (overall or for repo_full_name)."""
@@ -604,7 +676,9 @@ class RunStore:
             for row in rows:
                 run = ContributionRun.model_validate_json(row["payload_json"])
                 run.status = RunStatus.ERROR
-                run.error = "Interrupted on prior shutdown; queued for automatic resume."
+                stage_note = f" at stage `{run.checkpoint_stage}`" if run.checkpoint_stage else ""
+                run.error = f"Interrupted on prior shutdown{stage_note}; queued for automatic resume."
+                run.pending_summary = f"Pending: Auto-resume from checkpoint ({run.checkpoint_stage or 'start'})"
                 run.updated_at = now
                 conn.execute(
                     "UPDATE runs SET status = ?, updated_at = ?, payload_json = ? WHERE run_id = ?",
@@ -612,6 +686,9 @@ class RunStore:
                 )
                 recovered += 1
             conn.execute("DELETE FROM issue_locks")
+            conn.execute("DELETE FROM repo_locks")
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return recovered
 
     def mark_running_runs_terminated(
@@ -638,6 +715,7 @@ class RunStore:
                 run = ContributionRun.model_validate_json(row["payload_json"])
                 run.status = RunStatus.CLOSED
                 run.error = redact_secrets(reason)
+                run.pending_summary = f"Stopped: {run.error}"
                 run.updated_at = now
                 conn.execute(
                     "UPDATE runs SET status = ?, updated_at = ?, payload_json = ? WHERE run_id = ?",
@@ -646,12 +724,17 @@ class RunStore:
                 if run.issue_number is not None:
                     lock_key = f"{run.repo_full_name.lower()}#{int(run.issue_number)}"
                     conn.execute("DELETE FROM issue_locks WHERE lock_key = ?", (lock_key,))
+                conn.execute(
+                    "DELETE FROM repo_locks WHERE repo_key = ?",
+                    (run.repo_full_name.strip().lower(),),
+                )
                 changed += 1
             return changed
 
     def list_resumable_runs(self, *, limit: int = 30) -> list[ContributionRun]:
-        """Return leftover, interrupted, or closed-before-merge runs eligible for priority resume."""
+        """Return leftover, paused, interrupted, or closed-before-merge runs eligible for priority resume."""
         resumable_statuses = (
+            RunStatus.PAUSED_CREDITS.value,
             RunStatus.DISCOVERED.value,
             RunStatus.FORKED.value,
             RunStatus.ERROR.value,
@@ -671,6 +754,139 @@ class RunStore:
                 (*resumable_statuses, limit),
             ).fetchall()
         return [ContributionRun.model_validate_json(r["payload_json"]) for r in rows]
+
+    def clear_all_records(self) -> dict[str, int]:
+        """Completely clear all runs, locks, blocklists, control flags, audit logs, and live events."""
+        counts: dict[str, int] = {}
+        with self._session() as conn:
+            for tbl in (
+                "runs",
+                "blocked_repos",
+                "control_flags",
+                "issue_locks",
+                "repo_locks",
+                "audit_events",
+                "live_events",
+            ):
+                cur = conn.execute(f"DELETE FROM {tbl}")
+                counts[tbl] = int(cur.rowcount or 0)
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        return counts
+
+    @staticmethod
+    def _derive_pending_summary(r: ContributionRun) -> str:
+        if r.pending_summary:
+            return r.pending_summary
+        st = r.status
+        if st == RunStatus.MERGED:
+            return "Nothing pending — PR merged"
+        if st == RunStatus.PR_OPENED:
+            fb = r.pr_feedback or {}
+            reviews = fb.get("reviews") or []
+            if any(str(rv.get("state", "")).upper() == "CHANGES_REQUESTED" for rv in reviews):
+                return "Pending: Maintainer requested changes on PR"
+            if fb.get("failing_checks"):
+                return f"Pending: CI check failing ({', '.join(fb['failing_checks'][:2])})"
+            return f"Pending: Maintainer review on PR #{r.pr_number}"
+        if st == RunStatus.AWAITING_APPROVAL:
+            return "Pending: Your Approve PR decision"
+        if st == RunStatus.PAUSED_CREDITS:
+            return "Paused: AI coding credits exhausted — waiting to resume"
+        if st == RunStatus.RUNNING:
+            return f"In progress ({r.checkpoint_stage or 'executing'})"
+        if st == RunStatus.FORKED:
+            return "Pending: Solve & verify on cloned fork branch"
+        if st == RunStatus.CLOSED and r.pr_number:
+            return "Closed without merge — review feedback captured"
+        if st in (RunStatus.ERROR, RunStatus.FAILED_VERIFICATION, RunStatus.CLOSED):
+            return "Pending: Auto-resume from checkpoint"
+        if st == RunStatus.BLOCKED_POLICY:
+            return "Blocked: Policy or security gate"
+        if st == RunStatus.SKIPPED_TRIAGE:
+            return "Skipped during pre-fork triage"
+        return st.value
+
+    def repo_ledger_entries(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Return structured per-repository action ledger items for Repo History & PRs UI + `...` dossier."""
+        entries: list[dict[str, Any]] = []
+        for r in self.list_runs(limit=limit):
+            if not r.repo_full_name or ":" in r.repo_full_name:
+                continue
+            repo_url = f"https://github.com/{r.repo_full_name}"
+            issue_url = r.issue_url or (f"{repo_url}/issues/{r.issue_number}" if r.issue_number else repo_url)
+            fork_url = f"https://github.com/{r.fork_full_name}" if r.fork_full_name else ""
+            forked = bool(r.fork_full_name)
+            cloned = bool(r.branch_name or r.workspace_path or any(a.stage in ("fork", "clone") for a in r.action_steps))
+            pr_feedback = dict(r.pr_feedback or {})
+            pr_merged = (r.status == RunStatus.MERGED) or bool(pr_feedback.get("merged"))
+            steps = [a.model_dump() for a in (r.action_steps or [])]
+            if not steps and r.events:
+                steps = [
+                    {
+                        "ts": ev.get("ts", r.updated_at),
+                        "stage": ev.get("stage", "step"),
+                        "title": str(ev.get("stage", "Step")).replace("_", " ").title(),
+                        "detail": str(ev.get("message", ""))[:180],
+                        "outcome": "failed" if r.status in (RunStatus.ERROR, RunStatus.FAILED_VERIFICATION, RunStatus.BLOCKED_POLICY) else "done",
+                    }
+                    for ev in r.events[-10:]
+                ]
+            files_changed = list(r.diff_check.files_changed) if r.diff_check else []
+            entries.append(
+                {
+                    "run_id": r.run_id,
+                    "repo_full_name": r.repo_full_name,
+                    "issue_number": r.issue_number,
+                    "issue_title": r.issue_title,
+                    "repo_url": repo_url,
+                    "issue_url": issue_url,
+                    "fork_full_name": r.fork_full_name,
+                    "fork_url": fork_url,
+                    "branch_name": r.branch_name,
+                    "forked": forked,
+                    "cloned": cloned,
+                    "status": r.status.value,
+                    "mode": r.mode.value,
+                    "backend": r.backend,
+                    "checkpoint_stage": r.checkpoint_stage,
+                    "pending_summary": self._derive_pending_summary(r),
+                    "can_resume": r.status in (
+                        RunStatus.PAUSED_CREDITS,
+                        RunStatus.DISCOVERED,
+                        RunStatus.FORKED,
+                        RunStatus.ERROR,
+                        RunStatus.FAILED_VERIFICATION,
+                        RunStatus.CLOSED,
+                    ) and not pr_merged,
+                    "can_approve": r.status in (RunStatus.AWAITING_APPROVAL, RunStatus.SOLVED),
+                    "action_steps": steps,
+                    "files_changed": files_changed,
+                    "insertions": r.diff_check.insertions if r.diff_check else 0,
+                    "deletions": r.diff_check.deletions if r.diff_check else 0,
+                    "diff_patch": r.diff_patch or "",
+                    "quality_score": r.quality.score if r.quality else None,
+                    "summary_title": r.summary.pr_title if r.summary else "",
+                    "summary_md": r.summary.explanation_md if r.summary else "",
+                    "decision_rationale": r.decision.rationale if r.decision else "",
+                    "pr_number": r.pr_number,
+                    "pr_url": r.pr_url or "",
+                    "pr_state": r.pr_state or ("merged" if pr_merged else ("open" if r.pr_number else "")),
+                    "pr_merged": pr_merged,
+                    "pr_feedback": pr_feedback,
+                    "error": r.error or "",
+                    "created_at": r.created_at,
+                    "updated_at": r.updated_at,
+                }
+            )
+        return entries
 
     def history_entries(self, *, limit: int = 200) -> list[dict[str, Any]]:
         """Return durable contribution history with direct clickable GitHub URLs (`repo`, `issue`, `fork`, `pr`)."""

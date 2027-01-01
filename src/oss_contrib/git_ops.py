@@ -10,11 +10,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from oss_contrib.diff_guard import redact_secrets
-from oss_contrib.live_log import emit_live
+from oss_contrib.live_log import GLOBAL_CANCELLATION, _kill_proc_tree, current_run_id, emit_live
 
 
 class GitCommandError(RuntimeError):
@@ -97,39 +98,75 @@ def _run_git(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     strip_output: bool = True,
+    timeout_sec: int | None = None,
 ) -> str:
     empty_hooks = Path(tempfile.gettempdir()) / "oss_contrib_empty_hooks"
     empty_hooks.mkdir(parents=True, exist_ok=True)
     safe_flags = ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={empty_hooks}"]
     cmd = ["git", *safe_flags, *args]
     verb = _infer_git_verb(args)
+    eff_timeout = timeout_sec if timeout_sec is not None else (
+        180 if verb in ("clone", "fetch", "pull", "push") else 60
+    )
     if verb in _LOGGED_GIT_VERBS:
         safe_arg_text = redact_secrets(" ".join(shlex.quote(a) if " " in a else a for a in args))
         stage = "clone" if verb == "clone" else ("push" if verb == "push" else ("commit" if verb == "commit" else "fork"))
         emit_live("git", stage, f"git {safe_arg_text}", level="cmd")
-    res = subprocess.run(
+
+    rid = current_run_id()
+    proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        check=False,
     )
-    if res.returncode != 0:
-        err_msg = redact_secrets(res.stderr.strip() or res.stdout.strip())
+    GLOBAL_CANCELLATION.register_process(rid, proc)
+    deadline = time.monotonic() + max(5, eff_timeout)
+    cancelled = False
+    timed_out = False
+    stdout_text = ""
+    stderr_text = ""
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                stdout_text, stderr_text = proc.communicate()
+                break
+            if GLOBAL_CANCELLATION.is_cancelled(rid):
+                cancelled = True
+                _kill_proc_tree(proc)
+                stdout_text, stderr_text = proc.communicate()
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_proc_tree(proc)
+                stdout_text, stderr_text = proc.communicate()
+                break
+            time.sleep(0.15)
+    finally:
+        GLOBAL_CANCELLATION.unregister_process(proc)
+
+    if cancelled:
+        raise GitCommandError(f"git {verb or 'command'} cancelled by operator.")
+    if timed_out:
+        raise GitCommandError(f"git {verb or 'command'} timed out after {eff_timeout}s.")
+    if proc.returncode != 0:
+        err_msg = redact_secrets(stderr_text.strip() or stdout_text.strip())
         if verb in _LOGGED_GIT_VERBS:
-            emit_live("git", verb, f"git {verb} failed ({res.returncode}): {err_msg[:300]}", level="error")
+            emit_live("git", verb, f"git {verb} failed ({proc.returncode}): {err_msg[:300]}", level="error")
         raise GitCommandError(
-            f"git failed ({res.returncode}) running `{' '.join(cmd)}`:\n"
-            f"{res.stderr.strip() or res.stdout.strip()}"
+            f"git failed ({proc.returncode}) running `{' '.join(cmd)}`:\n"
+            f"{stderr_text.strip() or stdout_text.strip()}"
         )
     if verb in _LOGGED_GIT_VERBS:
-        out_hint = redact_secrets((res.stdout or res.stderr or "").strip())
+        out_hint = redact_secrets((stdout_text or stderr_text or "").strip())
         if out_hint:
             emit_live("git", verb, out_hint.splitlines()[-1][:300], level="output")
-    return res.stdout.strip() if strip_output else res.stdout.rstrip("\r\n\0")
+    return stdout_text.strip() if strip_output else stdout_text.rstrip("\r\n\0")
 
 
 class GitWorkspace:

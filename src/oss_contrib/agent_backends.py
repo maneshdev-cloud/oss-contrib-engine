@@ -55,6 +55,28 @@ class AgentResult(BaseModel):
     output_tokens: int = 0
     cost_usd: float = 0.0
     model_name: str = ""
+    quota_exhausted: bool = False
+
+
+_QUOTA_OR_CREDIT_RE = re.compile(
+    r"(?:"
+    r"\b402\b[^\n]{0,40}(?:payment|credit|billing|quota)"
+    r"|insufficient[_\s]+quota"
+    r"|out\s+of\s+(?:ai\s+)?credits"
+    r"|credits?\s+(?:exhausted|depleted|exceeded|limit)"
+    r"|credit\s+balance"
+    r"|exceeded\s+your\s+current\s+quota"
+    r"|billing\s+hard\s+limit"
+    r"|usage\s+limit\s+reached"
+    r"|you\s+have\s+run\s+out\s+of\s+credits"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_quota_or_credit_error(text: str | None) -> bool:
+    """Return True when agent CLI or API error output indicates exhausted credits/quota."""
+    return bool(text and _QUOTA_OR_CREDIT_RE.search(text))
 
 
 def _estimate_token_cost_usd(input_tokens: int, output_tokens: int, model: str = "") -> float:
@@ -233,15 +255,18 @@ class ClaudeCliBackend:
         if raw_cost is None:
             raw_cost = (parsed or {}).get("cost_usd")
         cost_usd = float(raw_cost) if raw_cost is not None else _estimate_token_cost_usd(in_tok, out_tok, "claude")
+        ok = rc == 0 and not is_error
+        q_hit = (not ok) and (is_quota_or_credit_error(summary) or is_quota_or_credit_error(raw))
         return AgentResult(
             backend_name=self.name,
-            success=(rc == 0 and not is_error),
+            success=ok,
             summary=summary[:4000],
             raw_output=raw[-6000:],
             input_tokens=in_tok,
             output_tokens=out_tok,
             cost_usd=cost_usd,
             model_name=str((parsed or {}).get("model") or "claude-cli"),
+            quota_exhausted=q_hit,
         )
 
 
@@ -324,6 +349,8 @@ class CodexCliBackend:
                 output_tokens=out_tok,
                 cost_usd=_estimate_token_cost_usd(in_tok, out_tok, "codex"),
                 model_name="codex-cli",
+                quota_exhausted=(rc != 0)
+                and (is_quota_or_credit_error(last_msg) or is_quota_or_credit_error(raw)),
             )
         finally:
             last_msg_path.unlink(missing_ok=True)
@@ -476,11 +503,14 @@ class AgyCliBackend:
             parsed = _extract_json_block(raw)
             is_error = bool(parsed and parsed.get("is_error"))
             summary = str(parsed.get("result", raw)) if parsed else raw
+            ok = rc == 0 and not is_error
             return AgentResult(
                 backend_name=self.name,
-                success=(rc == 0 and not is_error),
+                success=ok,
                 summary=summary[:4000],
                 raw_output=raw[-6000:],
+                quota_exhausted=(not ok)
+                and (is_quota_or_credit_error(summary) or is_quota_or_credit_error(raw)),
             )
         finally:
             prompt_file.unlink(missing_ok=True)
@@ -898,6 +928,7 @@ class OpenAICompatibleBackend:
                     model_name=self.model,
                 )
             if resp.status_code >= 400:
+                q_hit = resp.status_code == 402 or is_quota_or_credit_error(resp.text)
                 return AgentResult(
                     backend_name=self.name,
                     success=False,
@@ -907,6 +938,7 @@ class OpenAICompatibleBackend:
                     output_tokens=cum_out,
                     cost_usd=_estimate_token_cost_usd(cum_in, cum_out, self.model),
                     model_name=self.model,
+                    quota_exhausted=q_hit,
                 )
             try:
                 data = resp.json()
@@ -1009,6 +1041,8 @@ class FallbackChainBackend:
         on_progress: Callable[[str, str], None] | None = None,
     ) -> AgentResult:
         errors: list[str] = []
+        all_quota = True
+        any_quota = False
         for idx, backend in enumerate(self._backends):
             if on_progress is not None:
                 on_progress("solve_stream", f"Running backend `{backend.name}` ({idx + 1}/{len(self._backends)})...")
@@ -1018,14 +1052,21 @@ class FallbackChainBackend:
                 res = backend.run(task, timeout_sec=timeout_sec)
             if res.success:
                 return res
+            q_hit = bool(getattr(res, "quota_exhausted", False)) or is_quota_or_credit_error(res.summary)
+            any_quota = any_quota or q_hit
+            all_quota = all_quota and q_hit
             errors.append(f"{backend.name}: {res.summary[:300]}")
             if on_progress is not None:
-                on_progress("solve_stream", f"`{backend.name}` failed, trying fallback...")
+                on_progress(
+                    "solve_stream",
+                    f"`{backend.name}` {'exhausted credits/quota' if q_hit else 'failed'}, trying fallback...",
+                )
         return AgentResult(
             backend_name=self.name,
             success=False,
             summary="All backends failed: " + " | ".join(errors),
             raw_output="\n".join(errors),
+            quota_exhausted=bool(errors) and (all_quota or any_quota),
         )
 
 

@@ -16,7 +16,11 @@ from typing import Any
 
 import httpx
 
-from oss_contrib.agent_backends import AgentTask, CodingAgentBackend
+from oss_contrib.agent_backends import (
+    AgentTask,
+    CodingAgentBackend,
+    is_quota_or_credit_error,
+)
 from oss_contrib.ast_guard import inspect_patch_integrity
 from oss_contrib.config import EngineSettings
 from oss_contrib.diff_guard import evaluate_diff_safety, redact_secrets
@@ -31,6 +35,7 @@ from oss_contrib.git_ops import (
 from oss_contrib.github_client import GitHubAPIError
 from oss_contrib.live_log import GLOBAL_CANCELLATION, bind_live_sink, emit_live
 from oss_contrib.models import (
+    ActionMilestone,
     AIPolicyStatus,
     ContributionRun,
     ContributionSummary,
@@ -73,7 +78,29 @@ from oss_contrib.verifier import (
 
 
 def _record_event(run: ContributionRun, stage: str, message: str) -> None:
+    run.checkpoint_stage = stage
     run.events.append({"ts": utc_now_iso(), "stage": stage, "message": redact_secrets(message)})
+
+
+def _record_milestone(
+    run: ContributionRun,
+    stage: str,
+    title: str,
+    detail: str = "",
+    *,
+    outcome: str = "done",
+) -> None:
+    """Append or update a clean non-log human action milestone on the repository run."""
+    clean_detail = redact_secrets(detail)[:260]
+    run.checkpoint_stage = stage
+    run.action_steps.append(
+        ActionMilestone(
+            stage=stage,
+            title=title,
+            detail=clean_detail,
+            outcome=outcome,
+        )
+    )
 
 
 _HOSTILE_OR_STOP_RE = re.compile(
@@ -522,17 +549,26 @@ class ContributionPipeline:
         )
         run = ContributionRun(
             run_id=assigned_run_id,
-            status=RunStatus.DISCOVERED,
+            status=RunStatus.RUNNING,
             mode=effective_mode,
             backend=backend.name,
             repo_full_name=candidate.repo.full_name,
             issue_number=candidate.number,
             issue_title=candidate.title,
             issue_url=candidate.html_url,
+            checkpoint_stage="discover",
+            pending_summary="Scouting and checking repository policy",
         )
         _record_event(run, "discover", f"Selected {candidate.repo.full_name}#{candidate.number}")
+        _record_milestone(
+            run,
+            "discover",
+            f"Scouted issue #{candidate.number}",
+            candidate.title[:140],
+        )
         self.store.save_run(run)
         lock_acquired = False
+        repo_lock_acquired = False
 
         live_ctx = bind_live_sink(
             self.store,
@@ -544,7 +580,16 @@ class ContributionPipeline:
             self._emit("discover", f"Selected {candidate.repo.full_name}#{candidate.number}: {candidate.title[:70]}")
             sandbox = select_sandbox(self.settings.sandbox_mode, require_container=require_container)
             run.telemetry.sandbox_kind = sandbox.kind
-            self._assert_not_killed_or_paused(candidate.repo.full_name)
+            self._assert_not_killed_or_paused(candidate.repo.full_name, run_id=assigned_run_id)
+            if not self.store.acquire_repo_lock(
+                candidate.repo.full_name,
+                assigned_run_id,
+                run_id=assigned_run_id,
+            ):
+                raise RuntimeError(
+                    f"Repository {candidate.repo.full_name} is already active in another worker."
+                )
+            repo_lock_acquired = True
             if not self.store.acquire_issue_lock(
                 candidate.repo.full_name, candidate.number, assigned_run_id
             ):
@@ -599,11 +644,19 @@ class ContributionPipeline:
             if not eligible:
                 run.status = RunStatus.BLOCKED_POLICY
                 run.error = "; ".join(reasons)
+                run.pending_summary = f"Blocked: {run.error[:100]}"
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 _record_event(run, "policy", f"Blocked by repository policy: {run.error}")
+                _record_milestone(run, "policy", "Blocked by repository policy", run.error, outcome="failed")
                 self._emit("policy", f"Blocked by policy: {run.error}")
                 self.store.save_run(run)
                 return run
+            _record_milestone(
+                run,
+                "policy",
+                "Verified repository rules",
+                f"AI policy={remote_guidelines.ai_policy.value}",
+            )
 
             # Stage 2.5: Human-like pre-fork triage (comments, OS feasibility, maintainer health, pros/cons)
             t0 = time.monotonic()
@@ -655,10 +708,13 @@ class ContributionPipeline:
             if brief.verdict != DecisionVerdict.PROCEED and not force_triage:
                 run.status = RunStatus.SKIPPED_TRIAGE
                 run.error = brief.rationale
+                run.pending_summary = "Skipped during pre-fork triage"
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_milestone(run, "triage", "Skipped pre-fork triage", brief.rationale, outcome="skipped")
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
+            _record_milestone(run, "triage", "Passed pre-fork engineering triage", brief.rationale)
 
             # Stage 2.8: Pre-Fork Environment Fit & Fork Quota Verification (before creating fork!)
             remote_fit = check_remote_repo_environment_fit(
@@ -757,9 +813,14 @@ class ContributionPipeline:
             run.branch_name = branch_name
             run.workspace_path = str(work_dir)
             run.status = RunStatus.FORKED
+            run.pending_summary = "Cloned fork branch; running baseline checks"
             run.telemetry.stage_durations_sec["fork_clone"] = round(time.monotonic() - t0, 3)
             _record_event(run, "fork", f"Cloned fork {run.fork_full_name} onto branch {branch_name}")
+            if run.fork_full_name:
+                _record_milestone(run, "fork", "Forked / synced upstream fork", run.fork_full_name)
+            _record_milestone(run, "clone", "Cloned isolated feature branch", branch_name)
             self.store.save_run(run)
+            self.store.refresh_repo_lock(candidate.repo.full_name, assigned_run_id)
 
             malware_hits = detect_malicious_repo_behavior(work_dir)
             if malware_hits:
@@ -851,10 +912,17 @@ class ContributionPipeline:
                 "baseline",
                 f"Indexed {repo_map.indexed_files} files; baseline verification passed={baseline.passed}",
             )
+            _record_milestone(
+                run,
+                "baseline",
+                "Ran baseline checks & AST map",
+                f"{repo_map.indexed_files} files indexed; baseline passed={baseline.passed}",
+            )
             self._emit(
                 "baseline",
                 f"Indexed {repo_map.indexed_files} files (baseline passed={baseline.passed})",
             )
+            self.store.refresh_repo_lock(candidate.repo.full_name, assigned_run_id)
 
             # Stage 4b & 5: Explicit written EditPlan + self-correct loop with AST & loop detection
             base_sha = ws.current_head_sha()
@@ -885,6 +953,12 @@ class ContributionPipeline:
                 "plan",
                 f"Plan ({active_plan.source}): root_cause={active_plan.root_cause[:100]}; files={active_plan.planned_files}",
             )
+            _record_milestone(
+                run,
+                "plan",
+                "Created edit plan",
+                f"{active_plan.root_cause[:120]} ({len(active_plan.planned_files)} planned file(s))",
+            )
             self._emit(
                 "plan",
                 f"Plan ({active_plan.source}): root_cause={active_plan.root_cause[:100]}; files={active_plan.planned_files}",
@@ -902,8 +976,10 @@ class ContributionPipeline:
             t_solve = time.monotonic()
 
             max_attempts = self.settings.max_fix_attempts + 1
+            quota_halted = False
             for attempt in range(1, max_attempts + 1):
-                self._assert_not_killed_or_paused(candidate.repo.full_name)
+                self._assert_not_killed_or_paused(candidate.repo.full_name, run_id=assigned_run_id)
+                self.store.refresh_repo_lock(candidate.repo.full_name, assigned_run_id)
                 run.telemetry.solve_attempts = attempt
                 prompt = _build_agent_prompt(
                     candidate,
@@ -933,6 +1009,7 @@ class ContributionPipeline:
                 )
                 _record_event(run, "solve", f"Attempt {attempt} with backend `{backend.name}`")
                 self._emit("solve", f"Running `{backend.name}` agent (attempt {attempt}/{max_attempts})...")
+                run.pending_summary = f"Solving issue with {backend.name} (attempt {attempt}/{max_attempts})"
                 self.store.save_run(run)
                 agent_res = _invoke_backend(
                     backend,
@@ -951,6 +1028,10 @@ class ContributionPipeline:
                     run.telemetry.model_name = agent_res.model_name
                 agent_summary = redact_secrets(agent_res.summary)
                 if not agent_res.success:
+                    if getattr(agent_res, "quota_exhausted", False) or is_quota_or_credit_error(agent_summary):
+                        quota_halted = True
+                        run.error = f"AI credits/quota exhausted: {agent_summary[:400]}"
+                        break
                     _record_event(
                         run,
                         "solve_warning",
@@ -1150,6 +1231,24 @@ class ContributionPipeline:
             run.telemetry.stage_durations_sec["solve_verify"] = round(
                 time.monotonic() - t_solve, 3
             )
+            if quota_halted:
+                run.status = RunStatus.PAUSED_CREDITS
+                run.checkpoint_stage = "solve"
+                run.pending_summary = "Paused: AI coding credits exhausted — waiting to resume"
+                run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                _record_event(run, "solve", run.error or "Paused due to credit/quota exhaustion.")
+                _record_milestone(
+                    run,
+                    "solve",
+                    "Paused on credit limit",
+                    run.error or "Credits exhausted; workspace preserved",
+                    outcome="pending",
+                )
+                self._emit("solve", run.pending_summary)
+                self._write_artifacts(run)
+                self.store.save_run(run)
+                return run
+
             run.diff_check = diff_check
             run.diff_patch = redact_secrets(diff_text[:25000])
             run.verification = verification
@@ -1251,13 +1350,21 @@ class ContributionPipeline:
             run.staged_summary_hash = _summary_hash(summary)
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "commit", f"Committed {commit_sha[:8]} on {branch_name}")
+            _record_milestone(
+                run,
+                "commit",
+                "Verified patch & committed locally",
+                f"{commit_sha[:8]} ({len(diff_check.files_changed)} files, quality {quality.score}/100)",
+            )
             self._emit("commit", f"Committed {commit_sha[:8]} on {branch_name}")
             self._write_artifacts(run)
 
             # Stage 7: Gate or raise PR
             if effective_mode == SubmissionMode.DRY_RUN:
                 run.status = RunStatus.SOLVED
+                run.pending_summary = "Solved locally (dry-run — no PR pushed)"
                 _record_event(run, "dry_run", "Dry-run complete; branch committed locally.")
+                _record_milestone(run, "gate", "Completed dry-run", commit_sha[:8])
                 self._emit("done", f"Dry-run complete ({commit_sha[:8]}).")
                 self.store.save_run(run)
                 return run
@@ -1274,7 +1381,9 @@ class ContributionPipeline:
                 if dco_or_cla_requires_approval:
                     gate_reasons.append("DCO Signed-off-by / CLA requires explicit human approval (`D05`)")
                 gate_msg = "; ".join(gate_reasons) if gate_reasons else "Staged for human approval before pushing/PR."
+                run.pending_summary = "Pending: Your Approve PR decision"
                 _record_event(run, "gate", gate_msg)
+                _record_milestone(run, "gate", "Ready at Review Gate", gate_msg, outcome="pending")
                 self._emit("gate", gate_msg)
                 self._emit("done", f"Staged for review approval (run_id={run.run_id}).")
                 self.store.save_run(run)
@@ -1289,8 +1398,10 @@ class ContributionPipeline:
         except _RepoPausedError as exc:
             run.status = RunStatus.BLOCKED_POLICY
             run.error = redact_secrets(str(exc))
+            run.pending_summary = f"Paused: {run.error}"
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "paused", run.error)
+            _record_milestone(run, "policy", "Repository paused", run.error, outcome="skipped")
             self._emit("policy", run.error)
             self.store.save_run(run)
             return run
@@ -1307,8 +1418,10 @@ class ContributionPipeline:
         ) as exc:
             run.status = RunStatus.ERROR
             run.error = redact_secrets(str(exc))
+            run.pending_summary = f"Pending: Retry/resume ({run.error[:90]})"
             run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
             _record_event(run, "error", run.error)
+            _record_milestone(run, run.checkpoint_stage or "error", "Run interrupted", run.error, outcome="failed")
             self._emit("error", run.error)
             self.store.save_run(run)
             return run
@@ -1318,6 +1431,8 @@ class ContributionPipeline:
                     self.store.release_issue_lock(
                         candidate.repo.full_name, candidate.number, assigned_run_id
                     )
+                if repo_lock_acquired:
+                    self.store.release_repo_lock(candidate.repo.full_name, assigned_run_id)
             finally:
                 live_ctx.__exit__(None, None, None)
 
@@ -1467,7 +1582,9 @@ class ContributionPipeline:
             run.pr_url = pr["html_url"]
             run.pr_state = pr.get("state", "open")
             run.status = RunStatus.PR_OPENED
+            run.pending_summary = f"Pending: Maintainer review on PR #{run.pr_number}"
             _record_event(run, "pr", f"Opened PR #{run.pr_number}: {run.pr_url}")
+            _record_milestone(run, "pr", f"Opened PR #{run.pr_number}", run.pr_url or "")
             self._emit("pr", f"Opened PR #{run.pr_number}: {run.pr_url}")
         self._write_artifacts(run)
         self.store.save_run(run)
@@ -1609,6 +1726,8 @@ class ContributionPipeline:
         head_sha = (pr.get("head") or {}).get("sha") or ""
         checks = self.github.get_pr_checks(run.repo_full_name, head_sha) if head_sha else []
         comments = self.github.get_pull_request_comments(run.repo_full_name, run.pr_number)
+        reviews_fn = getattr(self.github, "get_pull_request_reviews", None)
+        reviews = reviews_fn(run.repo_full_name, run.pr_number) if callable(reviews_fn) else []
 
         seen_ids = set(run.processed_comment_ids)
         new_comments: list[dict[str, Any]] = []
@@ -1625,21 +1744,75 @@ class ContributionPipeline:
                 hostile_halt = True
 
         awaiting_ci_approval = any(chk.get("conclusion") == "action_required" for chk in checks)
-        run.pr_state = pr.get("state", run.pr_state)
+        failing_checks = [
+            str(chk.get("name") or "ci")
+            for chk in checks
+            if chk.get("conclusion") not in (None, "success", "skipped", "neutral")
+        ]
+        is_merged = bool(pr.get("merged"))
+        run.pr_state = "merged" if is_merged else pr.get("state", run.pr_state)
+
+        if is_merged:
+            closed_reason = "Merged by maintainer"
+        elif run.pr_state == "closed":
+            note = ""
+            if reviews:
+                note = str(reviews[-1].get("body") or reviews[-1].get("state") or "")[:180]
+            elif comments:
+                note = str(comments[-1].get("body") or "")[:180]
+            closed_reason = (
+                f"Closed without merging: {redact_secrets(note)}"
+                if note
+                else "Closed without merging"
+            )
+        elif any(str(rv.get("state") or "").upper() == "CHANGES_REQUESTED" for rv in reviews):
+            closed_reason = "Open — maintainer requested changes"
+        elif failing_checks:
+            closed_reason = f"Open — CI check failing ({', '.join(failing_checks[:2])})"
+        else:
+            closed_reason = "Open — awaiting maintainer review"
+
+        run.pr_feedback = {
+            "merged": is_merged,
+            "pr_state": run.pr_state or "open",
+            "closed_reason": closed_reason,
+            "reviews": reviews[-15:],
+            "comments": comments[-15:],
+            "failing_checks": failing_checks,
+            "awaiting_ci_approval": awaiting_ci_approval,
+            "last_checked_at": utc_now_iso(),
+        }
+
         if hostile_halt:
             reason = "Maintainer requested stop or raised hostile complaint on PR; halting automation without reply (`K04`)."
             self.store.block_repo(run.repo_full_name, reason)
             run.status = RunStatus.BLOCKED_POLICY
             run.error = reason
+            run.pending_summary = "Blocked: Maintainer requested stop"
             _record_event(run, "hostile_halt", reason)
-        elif pr.get("merged"):
+            _record_milestone(run, "watch", "Halted by maintainer request", reason, outcome="failed")
+        elif is_merged:
             run.status = RunStatus.MERGED
+            run.pending_summary = "Nothing pending — PR merged"
             _prune_workspace(run.workspace_path)
             run.workspace_path = None
+            _record_milestone(run, "watch", f"PR #{run.pr_number} merged", closed_reason)
         elif pr.get("state") == "closed":
             run.status = RunStatus.CLOSED
+            run.pending_summary = closed_reason
             _prune_workspace(run.workspace_path)
             run.workspace_path = None
+            _record_milestone(run, "watch", f"PR #{run.pr_number} closed unmerged", closed_reason, outcome="failed")
+        else:
+            run.pending_summary = closed_reason
+            if new_comments or reviews:
+                _record_milestone(
+                    run,
+                    "watch",
+                    "Captured PR feedback",
+                    f"{len(reviews)} review(s), {len(comments)} comment(s)",
+                    outcome="pending",
+                )
 
         _record_event(
             run,
@@ -1873,6 +2046,12 @@ class ContributionPipeline:
                         run.pending_pr_reply = reply_text
                         _record_event(run, "reply_staged", "Staged PR reply for human approval (`K02`).")
             _record_event(run, "respond", "Pushed follow-up fixes to PR branch.")
+            _record_milestone(
+                run,
+                "respond",
+                "Addressed PR feedback",
+                f"Updated branch {run.branch_name}" if push_update else "Verified follow-up changes locally",
+            )
             self._write_artifacts(run)
             self.store.save_run(run)
             return run
@@ -1889,3 +2068,92 @@ class ContributionPipeline:
             _record_event(run, "respond_error", run.error)
             self.store.save_run(run)
             return run
+
+
+def reset_all_engine_state(
+    store: RunStore,
+    settings: EngineSettings,
+    *,
+    github: Any = None,
+    delete_remote_forks: bool = False,
+    close_open_prs: bool = True,
+) -> dict[str, Any]:
+    """
+    Completely reset local engine DB, workspaces, artifacts, locks, and optionally
+    close open engine PRs and delete remote user forks cleanly without losing code.
+    """
+    term_counts = GLOBAL_CANCELLATION.terminate_all(
+        store=store,
+        reason="Resetting engine state cleanly.",
+    )
+    GLOBAL_CANCELLATION.reset_global()
+
+    closed_prs: list[str] = []
+    deleted_forks: list[str] = []
+    fork_delete_errors: list[dict[str, str]] = []
+
+    if close_open_prs and github is not None:
+        close_fn = getattr(github, "close_pull_request", None)
+        if callable(close_fn):
+            for open_run in store.list_runs(status=RunStatus.PR_OPENED, limit=100):
+                if open_run.pr_number is None:
+                    continue
+                try:
+                    close_fn(open_run.repo_full_name, open_run.pr_number)
+                    closed_prs.append(f"{open_run.repo_full_name}#{open_run.pr_number}")
+                except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                    fork_delete_errors.append(
+                        {
+                            "target": f"{open_run.repo_full_name}#{open_run.pr_number}",
+                            "error": redact_secrets(str(exc)),
+                        }
+                    )
+
+    if delete_remote_forks and github is not None:
+        list_fn = getattr(github, "list_user_forks", None)
+        del_fn = getattr(github, "delete_repository", None)
+        if callable(list_fn) and callable(del_fn):
+            try:
+                user_forks = list_fn(limit=100)
+            except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                user_forks = []
+                fork_delete_errors.append(
+                    {"target": "list_user_forks", "error": redact_secrets(str(exc))}
+                )
+            for fk in user_forks:
+                fk_name = str(fk.get("fork_full_name") or "").strip()
+                if not fk_name:
+                    continue
+                try:
+                    del_fn(fk_name)
+                    deleted_forks.append(fk_name)
+                except (GitHubAPIError, httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                    msg = redact_secrets(str(exc))
+                    if "403" in msg or "admin" in msg.lower():
+                        msg += " (Token lacks `delete_repo` scope — run `gh auth refresh -h github.com -s delete_repo`.)"
+                    fork_delete_errors.append({"target": fk_name, "error": msg})
+
+    removed_dirs: list[str] = []
+    for target_root in (
+        settings.workspace_dir,
+        settings.artifacts_dir,
+        settings.db_path.parent / "backups",
+    ):
+        if target_root.exists():
+            for child in list(target_root.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child, onexc=_handle_remove_readonly)
+                else:
+                    child.unlink(missing_ok=True)
+                removed_dirs.append(str(child))
+
+    cleared_tables = store.clear_all_records()
+    return {
+        "local_cleared": True,
+        "cleared_tables": cleared_tables,
+        "removed_paths_count": len(removed_dirs),
+        "terminated": term_counts,
+        "closed_prs": closed_prs,
+        "deleted_forks": deleted_forks,
+        "fork_delete_errors": fork_delete_errors,
+    }

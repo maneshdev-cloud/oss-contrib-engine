@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import concurrent.futures
 import contextlib
 import hmac
 import json
+import queue
 import subprocess
 import threading
 import time
@@ -38,12 +40,14 @@ from oss_contrib.models import (
     SubmissionMode,
     utc_now_iso,
 )
-from oss_contrib.pipeline import ContributionPipeline
+from oss_contrib.pipeline import ContributionPipeline, reset_all_engine_state
 from oss_contrib.preflight import run_system_preflight
 from oss_contrib.scheduler import (
     GLOBAL_WRITE_PACER,
+    NonBlockingRepoQueue,
     assess_parallel_capacity,
-    collect_priority_work_items,
+    qualify_candidate_item,
+    scout_raw_candidates,
 )
 from oss_contrib.store import RunStore
 from oss_contrib.triage import build_ai_triage_evaluator
@@ -135,6 +139,17 @@ class KillSwitchRequest(BaseModel):
     reason: str = "Dashboard kill switch"
 
 
+class ResetRequest(BaseModel):
+    delete_remote_forks: bool = False
+    close_open_prs: bool = True
+
+
+class RespondRequest(BaseModel):
+    backend: str = "auto"
+    push_update: bool = True
+    approve_reply: bool = True
+
+
 class PauseRepoRequest(BaseModel):
     repo_full_name: str
     paused: bool = True
@@ -157,7 +172,13 @@ class AutopilotStartRequest(BaseModel):
 
 
 class AutopilotController:
-    """Thread-safe multitask autopilot loop with GitHub anti-ban rate pacing and instant termination."""
+    """
+    Continuous 4-stage pipelined coordinator:
+      Stage A (Scout)   -> feeds raw issues/forks/leftovers into intake_queue continuously
+      Stage B (Qualify) -> validates policy/triage/env pre-fork into NonBlockingRepoQueue
+      Stage C (Execute) -> parallel Docker-isolated workers pull distinct-repo items non-blockingly
+      Stage D (Watch)   -> polls open/recent PRs for CI checks, merge state & maintainer feedback
+    """
 
     def __init__(
         self,
@@ -177,10 +198,22 @@ class AutopilotController:
         self._rate_limit_fn = rate_limit_fn
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._wake_work = threading.Event()
+        self._threads: list[threading.Thread] = []
         self._next_cycle_mono: float | None = None
         self._recent_rate_limit_hit = False
+        self._credits_paused = False
         self._active_workers: dict[str, dict[str, Any]] = {}
+        self._active_repos: set[str] = set()
+        self._intake_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=48)
+        self._ready_queue = NonBlockingRepoQueue()
+        self._seen_pipeline_keys: set[tuple[str, int]] = set()
+        self._stage_states: dict[str, str] = {
+            "scout": "idle",
+            "qualify": "idle",
+            "execute": "idle",
+            "watch": "idle",
+        }
         self._state: dict[str, Any] = {
             "running": False,
             "mode": SubmissionMode.REVIEW_GATE.value,
@@ -203,12 +236,19 @@ class AutopilotController:
             "next_cycle_at": None,
             "last_error": None,
             "consecutive_errors": 0,
+            "credits_paused": False,
         }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             snap = dict(self._state)
             snap["active_workers"] = list(self._active_workers.values())
+            snap["active_repos"] = sorted(self._active_repos)
+            snap["intake_depth"] = self._intake_queue.qsize()
+            snap["ready_queue"] = self._ready_queue.snapshot()
+            snap["ready_depth"] = self._ready_queue.pending_count()
+            snap["stages"] = dict(self._stage_states)
+            snap["credits_paused"] = self._credits_paused
             if self._next_cycle_mono is not None and snap["running"]:
                 snap["seconds_until_next_cycle"] = max(
                     0,
@@ -222,13 +262,27 @@ class AutopilotController:
         with self._lock:
             return list(self._active_workers.values())
 
+    def _set_stage(self, name: str, status_str: str) -> None:
+        with self._lock:
+            self._stage_states[name] = status_str
+
     def _register_worker(self, info: dict[str, Any]) -> None:
+        repo_key = str(info.get("repo_full_name") or "").strip().lower()
         with self._lock:
             self._active_workers[info["run_id"]] = info
+            if repo_key:
+                self._active_repos.add(repo_key)
 
     def _unregister_worker(self, run_id: str) -> None:
         with self._lock:
-            self._active_workers.pop(run_id, None)
+            removed = self._active_workers.pop(run_id, None)
+            if removed:
+                repo_key = str(removed.get("repo_full_name") or "").strip().lower()
+                if repo_key and not any(
+                    str(w.get("repo_full_name") or "").strip().lower() == repo_key
+                    for w in self._active_workers.values()
+                ):
+                    self._active_repos.discard(repo_key)
 
     def _set_phase(self, phase: str, detail: str, *, next_sec: float | None = None) -> None:
         with self._lock:
@@ -242,6 +296,16 @@ class AutopilotController:
             else:
                 self._next_cycle_mono = None
                 self._state["next_cycle_at"] = None
+
+    def _drain_queues(self) -> None:
+        self._ready_queue.clear()
+        while True:
+            try:
+                self._intake_queue.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            self._seen_pipeline_keys.clear()
 
     def start(self, req: AutopilotStartRequest) -> dict[str, Any]:
         preflight = self._preflight_fn(True)
@@ -264,11 +328,21 @@ class AutopilotController:
         )
         req_workers = req.max_workers or self.settings.max_parallel_workers
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if any(t.is_alive() for t in self._threads):
                 return self.status()
             self._stop_event.clear()
+            self._wake_work.clear()
             self._next_cycle_mono = None
             self._recent_rate_limit_hit = False
+            self._credits_paused = False
+            self._active_repos.clear()
+            self._seen_pipeline_keys.clear()
+            self._stage_states = {
+                "scout": "active" if not req.watch_only else "idle",
+                "qualify": "active" if not req.watch_only else "idle",
+                "execute": "active" if not req.watch_only else "idle",
+                "watch": "active",
+            }
             self._state.update(
                 {
                     "running": True,
@@ -284,51 +358,79 @@ class AutopilotController:
                     "issue_number": req.issue_number,
                     "include_existing_forks": req.include_existing_forks,
                     "allow_unknown_ai_policy": eff_unknown,
-                    "phase": "starting",
-                    "phase_detail": "Starting Antigravity multitask coordinator...",
+                    "phase": "running",
+                    "phase_detail": "Continuous 4-stage Antigravity pipeline active...",
                     "started_at": utc_now_iso(),
                     "last_error": None,
                     "consecutive_errors": 0,
+                    "credits_paused": False,
                 }
             )
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                args=(req,),
-                name="oss-contrib-autopilot",
-                daemon=True,
-            )
-            self._thread.start()
+            self._threads = [
+                threading.Thread(
+                    target=self._scout_loop,
+                    args=(req,),
+                    name="oss-stage-scout",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._qualify_loop,
+                    args=(req, eff_unknown),
+                    name="oss-stage-qualify",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._dispatch_loop,
+                    args=(req, eff_unknown),
+                    name="oss-stage-execute",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._watch_loop,
+                    args=(req,),
+                    name="oss-stage-watch",
+                    daemon=True,
+                ),
+            ]
+            for t in self._threads:
+                t.start()
 
         self.store.append_live_event(
             source="autopilot",
             stage="init",
             level="ok",
             message=(
-                f"Automation started (mode={req.mode.value}, lang={req.language}, "
+                f"Continuous staged automation started (mode={req.mode.value}, lang={req.language}, "
                 f"max_workers={req_workers}, forks={'on' if req.include_existing_forks else 'off'})."
             ),
         )
         return self.status()
 
     def stop(self) -> dict[str, Any]:
-        """Gracefully stop scheduler without crashing active work."""
+        """Gracefully stop scheduler stages without abandoning saved checkpoints."""
         with self._lock:
             self._stop_event.set()
-            worker = self._thread
+            self._wake_work.set()
+            threads = list(self._threads)
             was_running = bool(self._state["running"])
             self._state["running"] = False
             self._state["phase"] = "idle"
             self._state["phase_detail"] = "Automation stopped gracefully"
             self._state["next_cycle_at"] = None
             self._next_cycle_mono = None
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=2.0)
+            self._stage_states = {k: "idle" for k in self._stage_states}
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=2.0)
+        with self._lock:
+            self._threads = []
+        self._drain_queues()
         if was_running:
             self.store.append_live_event(
                 source="autopilot",
                 stage="init",
                 level="warn",
-                message="Automation stopped (existing steps saved).",
+                message="Automation stopped (checkpoints saved cleanly).",
             )
         return self.status()
 
@@ -336,20 +438,27 @@ class AutopilotController:
         """Immediately halt automation AND kill all active worker subprocesses & Docker containers."""
         with self._lock:
             self._stop_event.set()
+            self._wake_work.set()
             self._state["running"] = False
             self._state["phase"] = "terminated"
             self._state["phase_detail"] = "Terminated active tasks by operator"
             self._state["next_cycle_at"] = None
             self._next_cycle_mono = None
             self._active_workers.clear()
-            worker = self._thread
+            self._active_repos.clear()
+            self._stage_states = {k: "terminated" for k in self._stage_states}
+            threads = list(self._threads)
 
         counts = GLOBAL_CANCELLATION.terminate_all(
             store=self.store,
             reason="Terminated by operator.",
         )
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=2.0)
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=2.0)
+        with self._lock:
+            self._threads = []
+        self._drain_queues()
         self.store.append_live_event(
             source="autopilot",
             stage="gate",
@@ -394,7 +503,6 @@ class AutopilotController:
         )
         local_gh: GitHubClient | None = None
         try:
-            # Give parallel threads their own httpx client instance when creating real clients
             base_gh = self._github_provider()
             if isinstance(base_gh, GitHubClient):
                 local_gh = GitHubClient(
@@ -409,9 +517,9 @@ class AutopilotController:
             with bind_live_sink(self.store, run_id=run_id, repo_full_name=cand.repo.full_name):
                 pipe._emit(
                     "discover",
-                    f"[{item.get('priority_reason', 'auto')}] Starting {cand.repo.full_name}#{cand.number} (branching & solving)...",
+                    f"[{item.get('priority_reason', 'auto')}] Starting {cand.repo.full_name}#{cand.number}...",
                 )
-                return pipe.run_candidate(
+                result_run = pipe.run_candidate(
                     cand,
                     backend=backend_obj,
                     mode=req.mode,
@@ -419,6 +527,16 @@ class AutopilotController:
                     allow_unknown_ai_policy=eff_unknown,
                     llm_triage_evaluator=triage_eval,
                 )
+                if result_run.status == RunStatus.PAUSED_CREDITS:
+                    self._credits_paused = True
+                    with self._lock:
+                        self._state["credits_paused"] = True
+                        self._state["last_error"] = result_run.error
+                    self._set_phase(
+                        "paused_credits",
+                        "Paused safely: AI coding credits exhausted (checkpoints preserved)",
+                    )
+                return result_run
         except GitHubRateLimitError as exc:
             self._recent_rate_limit_hit = True
             GLOBAL_WRITE_PACER.trigger_rate_backoff(90.0)
@@ -436,60 +554,244 @@ class AutopilotController:
             if local_gh is not None:
                 local_gh.close()
 
-    def _run_loop(self, req: AutopilotStartRequest) -> None:
-        if self._stop_event.wait(0.15):
-            return
-        eff_unknown = (
-            True
-            if req.allow_unknown_ai_policy is None
-            else req.allow_unknown_ai_policy
-        )
-        while not self._stop_event.is_set() and not GLOBAL_CANCELLATION.is_cancelled():
-            killed, kill_reason = self.store.get_global_kill()
-            if killed:
-                self.store.append_live_event(
-                    source="autopilot",
-                    stage="gate",
-                    level="error",
-                    message=f"Automation paused by Emergency Stop: {kill_reason}",
-                )
-                with self._lock:
-                    self._state["running"] = False
-                    self._state["phase"] = "halted"
-                    self._state["phase_detail"] = f"Kill switch armed: {kill_reason}"
-                    self._state["last_error"] = kill_reason
-                    self._next_cycle_mono = None
-                break
-
+    def _should_halt_for_kill(self) -> bool:
+        if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
+            return True
+        killed, kill_reason = self.store.get_global_kill()
+        if killed:
+            self.store.append_live_event(
+                source="autopilot",
+                stage="gate",
+                level="error",
+                message=f"Automation paused by Emergency Stop: {kill_reason}",
+            )
             with self._lock:
-                self._state["cycle_count"] += 1
-                cycle_num = self._state["cycle_count"]
-                self._state["last_cycle_at"] = utc_now_iso()
+                self._state["running"] = False
+                self._state["phase"] = "halted"
+                self._state["phase_detail"] = f"Kill switch armed: {kill_reason}"
+                self._state["last_error"] = kill_reason
+                self._next_cycle_mono = None
+            self._stop_event.set()
+            return True
+        return False
 
-            open_runs = self.store.list_runs(status=RunStatus.PR_OPENED, limit=25)
-            should_log_cycle = (cycle_num == 1) or bool(open_runs) or (not req.watch_only)
-            if should_log_cycle:
+    def _scout_loop(self, req: AutopilotStartRequest) -> None:
+        if self._stop_event.wait(0.1):
+            return
+        local_gh: GitHubClient | None = None
+        try:
+            base_gh = self._github_provider()
+            gh = (
+                GitHubClient(
+                    token=self.settings.get_github_token(),
+                    max_retries=self.settings.github_retries,
+                )
+                if isinstance(base_gh, GitHubClient)
+                else base_gh
+            )
+            if gh is not base_gh:
+                local_gh = gh
+
+            while not self._should_halt_for_kill():
+                if req.watch_only or self._credits_paused:
+                    self._set_stage("scout", "paused" if self._credits_paused else "idle")
+                    if self._stop_event.wait(5.0):
+                        break
+                    continue
+
+                queued_total = self._intake_queue.qsize() + self._ready_queue.pending_count()
+                target_buffer = max(4, min(12, (req.max_workers or self.settings.max_parallel_workers) * 3))
+                if queued_total >= target_buffer:
+                    self._set_stage("scout", f"stocked ({queued_total})")
+                    if self._stop_event.wait(4.0):
+                        break
+                    continue
+
+                self._set_stage("scout", "scanning")
+                with self._lock:
+                    self._state["cycle_count"] += 1
+                    cycle_num = self._state["cycle_count"]
+                    self._state["last_cycle_at"] = utc_now_iso()
+                    seen_copy = set(self._seen_pipeline_keys)
+
                 self.store.append_live_event(
                     source="autopilot",
-                    stage="init",
+                    stage="discover",
                     level="info",
-                    message=f"Cycle #{cycle_num} started (mode={req.mode.value}, open_prs={len(open_runs)}).",
+                    message=f"Stage A (Scout) cycle #{cycle_num}: replenishing candidate queue (buffer={queued_total}/{target_buffer})...",
                 )
-            try:
-                base_pipe = self._pipeline_factory(None)
-                with bind_live_sink(self.store):
-                    if open_runs:
-                        self._set_phase("watching", f"Watching {len(open_runs)} open PR(s)...")
-                    for open_run in open_runs:
-                        if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
+                try:
+                    with bind_live_sink(self.store):
+                        if req.explicit_repo and req.issue_number:
+                            key = (req.explicit_repo.lower(), int(req.issue_number))
+                            raw_items = (
+                                []
+                                if key in seen_copy
+                                else [
+                                    {
+                                        "candidate": gh.get_issue(req.explicit_repo, req.issue_number),
+                                        "priority_reason": "explicit_target",
+                                        "resume_run_id": None,
+                                    }
+                                ]
+                            )
+                        else:
+                            raw_items = scout_raw_candidates(
+                                github=gh,
+                                store=self.store,
+                                languages=[req.language] if req.language else ["python"],
+                                search_query=req.search_query,
+                                limit=max(6, target_buffer),
+                                include_existing_forks=req.include_existing_forks,
+                                extra_skip_keys=seen_copy,
+                            )
+                    enqueued = 0
+                    for item in raw_items:
+                        if self._stop_event.is_set():
                             break
-                        base_pipe.watch_run(open_run.run_id)
+                        cand = item["candidate"]
+                        key = (cand.repo.full_name.lower(), int(cand.number))
+                        with self._lock:
+                            if key in self._seen_pipeline_keys:
+                                continue
+                            self._seen_pipeline_keys.add(key)
+                        try:
+                            self._intake_queue.put(item, timeout=1.0)
+                            enqueued += 1
+                        except queue.Full:
+                            break
+                    self._set_stage("scout", f"ready (+{enqueued})" if enqueued else "waiting")
+                    wait_sec = 8.0 if enqueued else min(float(req.interval_sec), 60.0)
+                except GitHubRateLimitError as exc:
+                    self._recent_rate_limit_hit = True
+                    GLOBAL_WRITE_PACER.trigger_rate_backoff(90.0)
+                    self._set_stage("scout", "throttled")
+                    self.store.append_live_event(
+                        source="autopilot",
+                        stage="discover",
+                        level="warn",
+                        message=f"Stage A (Scout) throttled cleanly on GitHub quota: {redact_secrets(str(exc))}",
+                    )
+                    wait_sec = 45.0
+                except (
+                    GitHubAPIError,
+                    httpx.HTTPError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                ) as exc:
+                    self._set_stage("scout", "recovering")
+                    with self._lock:
+                        self._state["last_error"] = redact_secrets(str(exc))
+                        self._state["consecutive_errors"] += 1
+                    wait_sec = 15.0
 
-                    if not req.watch_only and not self._stop_event.is_set() and not GLOBAL_CANCELLATION.is_cancelled():
-                        rl = self._rate_limit_fn(True)
+                if self._stop_event.wait(wait_sec):
+                    break
+        finally:
+            self._set_stage("scout", "idle")
+            if local_gh is not None:
+                local_gh.close()
+
+    def _qualify_loop(self, req: AutopilotStartRequest, eff_unknown: bool) -> None:
+        local_gh: GitHubClient | None = None
+        try:
+            base_gh = self._github_provider()
+            gh = (
+                GitHubClient(
+                    token=self.settings.get_github_token(),
+                    max_retries=self.settings.github_retries,
+                )
+                if isinstance(base_gh, GitHubClient)
+                else base_gh
+            )
+            if gh is not base_gh:
+                local_gh = gh
+
+            while not self._should_halt_for_kill():
+                if req.watch_only or self._credits_paused:
+                    self._set_stage("qualify", "idle")
+                    if self._stop_event.wait(2.0):
+                        break
+                    continue
+                try:
+                    raw_item = self._intake_queue.get(timeout=0.5)
+                except queue.Empty:
+                    self._set_stage("qualify", f"idle (ready={self._ready_queue.pending_count()})")
+                    continue
+
+                cand = raw_item["candidate"]
+                self._set_stage("qualify", f"checking {cand.repo.full_name}#{cand.number}")
+                try:
+                    with bind_live_sink(self.store):
+                        ok, res = qualify_candidate_item(
+                            raw_item,
+                            github=gh,
+                            store=self.store,
+                            allow_unknown_ai_policy=eff_unknown,
+                            max_repo_mb=self.settings.max_repo_mb,
+                        )
+                    if ok and isinstance(res, dict):
+                        self._ready_queue.push(res)
+                        self._wake_work.set()
+                        self.store.append_live_event(
+                            source="autopilot",
+                            stage="policy",
+                            level="ok",
+                            repo_full_name=cand.repo.full_name,
+                            message=f"Stage B (Qualify) cleared {cand.repo.full_name}#{cand.number} -> Ready Queue ({self._ready_queue.pending_count()} waiting)",
+                        )
+                except GitHubRateLimitError:
+                    self._recent_rate_limit_hit = True
+                    self._intake_queue.put(raw_item)
+                    if self._stop_event.wait(30.0):
+                        break
+                except (
+                    GitHubAPIError,
+                    httpx.HTTPError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                ) as exc:
+                    self.store.append_live_event(
+                        source="autopilot",
+                        stage="policy",
+                        level="warn",
+                        repo_full_name=cand.repo.full_name,
+                        message=f"Stage B (Qualify) error on {cand.repo.full_name}#{cand.number}: {redact_secrets(str(exc))}",
+                    )
+        finally:
+            self._set_stage("qualify", "idle")
+            if local_gh is not None:
+                local_gh.close()
+
+    def _dispatch_loop(self, req: AutopilotStartRequest, eff_unknown: bool) -> None:
+        max_pool = max(1, min(5, req.max_workers or self.settings.max_parallel_workers))
+        in_flight: dict[concurrent.futures.Future[ContributionRun | None], tuple[str, str]] = {}
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_pool) as pool:
+                while not self._should_halt_for_kill():
+                    # Reap any completed workers immediately without waiting for slow siblings
+                    done_futs = [f for f in list(in_flight) if f.done()]
+                    for fut in done_futs:
+                        repo_key, issue_tag = in_flight.pop(fut)
+                        try:
+                            fut.result()
+                        except (RuntimeError, ValueError, OSError, GitHubAPIError) as exc:
+                            self.store.append_live_event(
+                                source="autopilot",
+                                stage="error",
+                                level="error",
+                                repo_full_name=repo_key,
+                                message=f"Worker exception on {issue_tag}: {redact_secrets(str(exc))}",
+                            )
+                        self._wake_work.set()
+
+                    if not req.watch_only and not self._credits_paused:
+                        rl = self._rate_limit_fn(False)
                         pf = self._preflight_fn(False)
                         cap = assess_parallel_capacity(
-                            requested_max=req.max_workers or self.settings.max_parallel_workers,
+                            requested_max=max_pool,
                             docker_available=bool(pf.get("docker_available", True)),
                             core_remaining=rl.get("core_remaining"),
                             search_remaining=rl.get("search_remaining"),
@@ -497,143 +799,113 @@ class AutopilotController:
                             recent_rate_limit_hit=self._recent_rate_limit_hit,
                         )
                         safe_workers = int(cap["safe_workers"])
-                        self.store.append_live_event(
-                            source="autopilot",
-                            stage="init",
-                            level="info",
-                            message=f"Concurrency plan: {cap['reason']}",
-                        )
 
-                        if req.explicit_repo and req.issue_number:
-                            cand = self._github_provider().get_issue(req.explicit_repo, req.issue_number)
-                            work_items = [{"candidate": cand, "priority_reason": "explicit_target"}]
-                        else:
-                            self._set_phase(
-                                "discovering",
-                                "Checking incomplete runs, existing forks & GitHub repositories...",
-                            )
-                            work_items = collect_priority_work_items(
-                                github=self._github_provider(),
-                                store=self.store,
-                                languages=[req.language] if req.language else ["python"],
-                                search_query=req.search_query,
-                                limit=max(safe_workers, min(req.limit, 5)),
-                                include_existing_forks=req.include_existing_forks,
-                                allow_unknown_ai_policy=eff_unknown,
-                                max_repo_mb=self.settings.max_repo_mb,
-                                on_progress=base_pipe._emit,
-                            )
-
-                        batch = work_items[:safe_workers]
-                        if batch and not self._stop_event.is_set():
-                            repos_preview = ", ".join(
-                                f"{it['candidate'].repo.full_name}#{it['candidate'].number}"
-                                for it in batch
-                            )
-                            self._set_phase(
-                                "solving",
-                                f"Running {len(batch)} pipeline(s): {repos_preview}",
-                            )
+                        with self._lock:
+                            busy_repos = set(self._active_repos) | {
+                                r for (r, _) in in_flight.values()
+                            }
+                        while len(in_flight) < safe_workers and not self._stop_event.is_set():
+                            item = self._ready_queue.pop_next_available(busy_repos)
+                            if item is None:
+                                break
+                            cand = item["candidate"]
+                            rkey = cand.repo.full_name.lower()
+                            busy_repos.add(rkey)
                             self.store.append_live_event(
                                 source="autopilot",
                                 stage="discover",
                                 level="ok",
-                                message=f"Dispatching {len(batch)} pipeline(s) across {safe_workers} worker(s): {repos_preview}",
+                                repo_full_name=cand.repo.full_name,
+                                message=(
+                                    f"Stage C (Execute) dispatching {cand.repo.full_name}#{cand.number} "
+                                    f"(slot {len(in_flight) + 1}/{safe_workers}, queued={self._ready_queue.pending_count()})"
+                                ),
                             )
-                            if len(batch) == 1 or safe_workers == 1:
-                                for item in batch:
-                                    if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
-                                        break
-                                    self._run_worker_item(item, req=req, eff_unknown=eff_unknown)
-                            else:
-                                with concurrent.futures.ThreadPoolExecutor(
-                                    max_workers=min(safe_workers, len(batch))
-                                ) as pool:
-                                    futs = [
-                                        pool.submit(
-                                            self._run_worker_item,
-                                            item,
-                                            req=req,
-                                            eff_unknown=eff_unknown,
-                                        )
-                                        for item in batch
-                                    ]
-                                    for fut in concurrent.futures.as_completed(futs):
-                                        fut.result()
-                        else:
-                            self.store.append_live_event(
-                                source="autopilot",
-                                stage="discover",
-                                level="info",
-                                message="No new eligible issues found in this scan; will check next cycle.",
+                            fut = pool.submit(
+                                self._run_worker_item,
+                                item,
+                                req=req,
+                                eff_unknown=eff_unknown,
                             )
-                with self._lock:
-                    self._state["last_error"] = None
-                    self._state["consecutive_errors"] = 0
-                    self._recent_rate_limit_hit = False
-            except GitHubRateLimitError as exc:
-                self._recent_rate_limit_hit = True
-                clean_err = redact_secrets(str(exc))
-                with self._lock:
-                    self._state["last_error"] = clean_err
-                    self._state["consecutive_errors"] += 1
-                    self._state["phase"] = "throttled"
-                    self._state["phase_detail"] = "Rate limited — cooling down safely"
-                self.store.append_live_event(
-                    source="autopilot",
-                    stage="error",
-                    level="warn",
-                    message=f"GitHub rate limit reached; throttling cleanly: {clean_err}",
-                )
-            except (
-                GitHubAPIError,
-                GitCommandError,
-                httpx.HTTPError,
-                subprocess.SubprocessError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                KeyError,
-                IndexError,
-            ) as exc:
-                clean_err = redact_secrets(str(exc))
-                with self._lock:
-                    self._state["last_error"] = clean_err
-                    self._state["consecutive_errors"] += 1
-                    self._state["phase"] = "error"
-                    self._state["phase_detail"] = clean_err[:140]
-                self.store.append_live_event(
-                    source="autopilot",
-                    stage="error",
-                    level="error",
-                    message=f"Cycle #{cycle_num} error: {clean_err}",
-                )
+                            in_flight[fut] = (rkey, f"{cand.repo.full_name}#{cand.number}")
 
-            if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
-                break
-            mode_note = "watching PRs" if req.watch_only else f"autonomous ({req.mode.value})"
-            self._set_phase(
-                "waiting",
-                f"Synced · {mode_note} ready",
-                next_sec=float(req.interval_sec),
+                    if self._credits_paused:
+                        self._set_stage("execute", "paused (credits)")
+                    elif in_flight:
+                        active_str = ", ".join(tag for (_, tag) in in_flight.values())
+                        self._set_stage("execute", f"{len(in_flight)} active: {active_str}")
+                        self._set_phase(
+                            "solving",
+                            f"Running {len(in_flight)} pipeline(s) continuously ({self._ready_queue.pending_count()} queued)",
+                        )
+                    else:
+                        self._set_stage("execute", f"ready (queued={self._ready_queue.pending_count()})")
+                        if self._state.get("phase") not in ("halted", "terminated", "paused_credits"):
+                            self._set_phase(
+                                "discovering" if self._intake_queue.qsize() or self._stage_states.get("scout") == "scanning" else "waiting",
+                                "Continuous pipeline scanning & monitoring...",
+                                next_sec=float(min(req.interval_sec, 60)),
+                            )
+
+                    self._wake_work.wait(timeout=0.5)
+                    self._wake_work.clear()
+        finally:
+            self._set_stage("execute", "idle")
+            with self._lock:
+                self._state["running"] = False
+                if self._state["phase"] not in ("terminated", "halted", "paused_credits"):
+                    self._state["phase"] = "idle"
+                    self._state["phase_detail"] = "Autopilot idle"
+                self._state["next_cycle_at"] = None
+                self._next_cycle_mono = None
+
+    def _watch_loop(self, req: AutopilotStartRequest) -> None:
+        local_gh: GitHubClient | None = None
+        try:
+            base_gh = self._github_provider()
+            gh = (
+                GitHubClient(
+                    token=self.settings.get_github_token(),
+                    max_retries=self.settings.github_retries,
+                )
+                if isinstance(base_gh, GitHubClient)
+                else base_gh
             )
-            if should_log_cycle:
-                self.store.append_live_event(
-                    source="autopilot",
-                    stage="init",
-                    level="info",
-                    message=f"Cycle #{cycle_num} complete; next check in {req.interval_sec}s.",
-                )
-            if self._stop_event.wait(float(req.interval_sec)):
-                break
+            if gh is not base_gh:
+                local_gh = gh
 
-        with self._lock:
-            self._state["running"] = False
-            if self._state["phase"] not in ("terminated", "halted"):
-                self._state["phase"] = "idle"
-                self._state["phase_detail"] = "Autopilot idle"
-            self._state["next_cycle_at"] = None
-            self._next_cycle_mono = None
+            pipe = self._pipeline_factory(gh)
+            if self._stop_event.wait(0.5):
+                return
+            while not self._should_halt_for_kill():
+                open_runs = self.store.list_runs(status=RunStatus.PR_OPENED, limit=25)
+                # Also backfill feedback once for closed/merged runs missing pr_feedback
+                closed_needing_fb = [
+                    r
+                    for r in self.store.list_runs(status=RunStatus.CLOSED, limit=15)
+                    if r.pr_number and not r.pr_feedback
+                ]
+                targets = [*open_runs, *closed_needing_fb]
+                if targets:
+                    self._set_stage("watch", f"checking {len(targets)} PR(s)")
+                    for pr_run in targets:
+                        if self._stop_event.is_set() or GLOBAL_CANCELLATION.is_cancelled():
+                            break
+                        try:
+                            with bind_live_sink(self.store, run_id=pr_run.run_id, repo_full_name=pr_run.repo_full_name):
+                                pipe.watch_run(pr_run.run_id)
+                        except (GitHubAPIError, httpx.HTTPError, KeyError, RuntimeError, ValueError):
+                            pass
+                else:
+                    self._set_stage("watch", "idle (0 open PRs)")
+
+                wait_s = min(float(req.interval_sec), 60.0)
+                if self._stop_event.wait(wait_s):
+                    break
+        finally:
+            self._set_stage("watch", "idle")
+            if local_gh is not None:
+                local_gh.close()
 
 
 def _format_sse(event: str, payload: Any, *, event_id: int | None = None) -> str:
@@ -919,6 +1191,15 @@ def create_dashboard_app(
             "system": _build_system_status(log_events=False, runs=runs),
         }
 
+    def _graceful_shutdown() -> None:
+        autopilot_ctrl.stop()
+        GLOBAL_CANCELLATION.terminate_all(
+            store=run_store,
+            reason="Interrupted cleanly during app shutdown.",
+        )
+
+    atexit.register(_graceful_shutdown)
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if shared_state["github"] is None:
@@ -974,6 +1255,10 @@ def create_dashboard_app(
     def index() -> str:
         return DASHBOARD_HTML
 
+    @app.get("/ledger", response_class=HTMLResponse)
+    def ledger_page() -> str:
+        return DASHBOARD_HTML
+
     @app.get("/favicon.ico")
     def favicon() -> Response:
         return Response(status_code=204)
@@ -999,6 +1284,29 @@ def create_dashboard_app(
             "items": run_store.history_entries(limit=min(max(1, limit), 500)),
             "metrics": run_store.metrics_summary(),
         }
+
+    @app.get("/api/ledger")
+    def ledger(limit: int = 200) -> dict[str, Any]:
+        return {
+            "items": run_store.repo_ledger_entries(limit=min(max(1, limit), 500)),
+            "metrics": run_store.metrics_summary(),
+        }
+
+    @app.post("/api/system/reset")
+    def system_reset(req: ResetRequest) -> dict[str, Any]:
+        autopilot_ctrl.stop()
+        gh = _get_gh() if (req.delete_remote_forks or req.close_open_prs) else shared_state.get("github")
+        result = reset_all_engine_state(
+            run_store,
+            cfg,
+            github=gh,
+            delete_remote_forks=req.delete_remote_forks,
+            close_open_prs=req.close_open_prs,
+        )
+        with forks_lock:
+            forks_cache["ts"] = 0.0
+            forks_cache["data"] = None
+        return result
 
     @app.get("/api/forks")
     def forks_and_resumable() -> dict[str, Any]:
@@ -1409,8 +1717,26 @@ def create_dashboard_app(
                 "run": snapshot["run"].model_dump(),
                 "checks": snapshot["checks"],
                 "comments": snapshot["comments"],
+                "pr_feedback": snapshot["run"].pr_feedback,
             }
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/respond")
+    def respond_to_pr_endpoint(run_id: str, req: RespondRequest) -> dict[str, Any]:
+        pipe = _pipeline()
+        backend = resolve_backend(req.backend, settings=cfg)
+        try:
+            run = pipe.respond_to_pr(
+                run_id,
+                backend=backend,
+                push_update=req.push_update,
+                approve_reply=req.approve_reply,
+            )
+            return run.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

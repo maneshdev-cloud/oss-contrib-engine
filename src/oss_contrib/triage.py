@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from oss_contrib.agent_backends import is_quota_or_credit_error
 from oss_contrib.models import (
     AIPolicyStatus,
     DecisionBrief,
@@ -22,6 +23,7 @@ from oss_contrib.models import (
     RepoHealthMetrics,
     RepoSummary,
 )
+from oss_contrib.sandbox import build_scrubbed_env, run_popen_with_timeout
 
 _SOFT_CLAIM_PATTERNS = [
     re.compile(r"\b(?:i'?m|i\s+am|we'?re)\s+(?:currently\s+)?working\s+on\b", re.IGNORECASE),
@@ -591,7 +593,7 @@ def build_ai_triage_evaluator(
                     tmp_path = None
                     arg_prompt = prompt
                 try:
-                    res = subprocess.run(
+                    rc, raw = run_popen_with_timeout(
                         [
                             agy_bin,
                             "-p",
@@ -602,43 +604,56 @@ def build_ai_triage_evaluator(
                             "json",
                             "--disable-slash-commands",
                         ],
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_sec,
-                        check=False,
+                        cwd=Path.cwd(),
+                        env=build_scrubbed_env(preserve_keys={"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+                        timeout_sec=timeout_sec,
+                        shell=False,
                     )
                 finally:
                     if tmp_path is not None:
                         tmp_path.unlink(missing_ok=True)
-                outer = _extract_triage_json(res.stdout)
-                if outer and isinstance(outer.get("result"), str):
-                    return _extract_triage_json(outer["result"])
-                return outer
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    outer = _extract_triage_json(raw)
+                    parsed = (
+                        _extract_triage_json(outer["result"])
+                        if outer and isinstance(outer.get("result"), str)
+                        else outer
+                    )
+                    if parsed:
+                        return parsed
 
             if (chosen in ("auto", "codex")) and codex_bin:
-                res = subprocess.run(
+                rc, raw = run_popen_with_timeout(
                     [codex_bin, "exec", "-s", "read-only", "-"],
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
+                    cwd=Path.cwd(),
+                    env=build_scrubbed_env(preserve_keys={"OPENAI_API_KEY"}),
+                    timeout_sec=timeout_sec,
+                    shell=False,
+                    stdin_text=prompt,
                 )
-                return _extract_triage_json(res.stdout)
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    parsed = _extract_triage_json(raw)
+                    if parsed:
+                        return parsed
 
             if (chosen in ("auto", "claude")) and claude_bin:
-                res = subprocess.run(
+                rc, raw = run_popen_with_timeout(
                     [claude_bin, "-p", "--output-format", "json"],
-                    input=prompt,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
+                    cwd=Path.cwd(),
+                    env=build_scrubbed_env(preserve_keys={"ANTHROPIC_API_KEY"}),
+                    timeout_sec=timeout_sec,
+                    shell=False,
+                    stdin_text=prompt,
                 )
-                outer = _extract_triage_json(res.stdout)
-                if outer and isinstance(outer.get("result"), str):
-                    return _extract_triage_json(outer["result"])
-                return outer
+                if rc == 0 and not is_quota_or_credit_error(raw):
+                    outer = _extract_triage_json(raw)
+                    parsed = (
+                        _extract_triage_json(outer["result"])
+                        if outer and isinstance(outer.get("result"), str)
+                        else outer
+                    )
+                    if parsed:
+                        return parsed
 
             if (chosen in ("auto", "llm_api")) and api_key:
                 url = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"

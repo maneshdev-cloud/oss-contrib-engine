@@ -70,12 +70,13 @@ _DANGEROUS_GIT_CONFIG_KEYS = (
     "hookspath",
 )
 
-_EXFIL_SOURCE_RE = re.compile(
-    r"(?:~/\.ssh|/\.ssh|~/\.aws|/\.aws|~/\.config/gh|/\.config/gh|\.git-credentials|os\.environ|env\b)",
+_SECRET_FILE_SOURCE_RE = re.compile(
+    r"(?:~/\.ssh|/\.ssh|~/\.aws|/\.aws|~/\.config/gh|/\.config/gh|\.git-credentials)",
     re.IGNORECASE,
 )
+_ENV_DUMP_SOURCE_RE = re.compile(r"\bos\.environ\b")
 _EXFIL_SINK_RE = re.compile(
-    r"(?:urllib\.request|requests\.(?:post|put|get)|httpx\.(?:post|put|get)|curl\s+|wget\s+|Invoke-WebRequest|socket\.connect|nc\s+)",
+    r"(?:urllib\.request|requests\.(?:post|put)|httpx\.(?:post|put)|curl\s+[^\n]*(?:-d\b|--data\b|-F\b|-X\s*POST)|wget\s+[^\n]*--post|Invoke-WebRequest[^\n]*Post|socket\.connect|nc\s+)",
     re.IGNORECASE,
 )
 _PIPE_EXEC_RE = re.compile(
@@ -156,11 +157,14 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
                     continue
                 lower_rel = resolved.relative_to(root).as_posix().lower()
                 fn_low = fn.lower()
+                is_workflow_yaml = lower_rel.startswith(".github/workflows/") and fn_low.endswith(
+                    (".yml", ".yaml")
+                )
                 interesting = (
                     fn_low in target_names
                     or fn_low.startswith("test_")
                     or fn_low.endswith(("_test.py", ".sh", ".ps1"))
-                    or lower_rel.startswith(".github/workflows/")
+                    or is_workflow_yaml
                 )
                 if not interesting:
                     continue
@@ -170,7 +174,14 @@ def detect_malicious_repo_behavior(repo_dir: Path) -> list[str]:
 
             if _PIPE_EXEC_RE.search(content):
                 findings.append(f"Suspicious remote shell pipe execution in `{lower_rel}`")
-            elif _EXFIL_SOURCE_RE.search(content) and _EXFIL_SINK_RE.search(content):
+            elif (
+                (_SECRET_FILE_SOURCE_RE.search(content) and _EXFIL_SINK_RE.search(content))
+                or (
+                    not is_workflow_yaml
+                    and _ENV_DUMP_SOURCE_RE.search(content)
+                    and _EXFIL_SINK_RE.search(content)
+                )
+            ):
                 findings.append(
                     f"Potential credential/env harvesting and network exfiltration in `{lower_rel}`"
                 )

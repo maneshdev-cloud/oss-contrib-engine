@@ -53,6 +53,7 @@ _AI_BAN_PATTERNS = [
 _AI_DISCLOSURE_PATTERNS = [
     re.compile(r"\bdisclos\w*\b.*\b(?:ai|llm|copilot|claude|chatgpt|agent)\b", re.IGNORECASE),
     re.compile(r"\b(?:ai|llm)[-\s]?assisted\b.*\b(?:disclos\w*|allow\w*|welcome|must)\b", re.IGNORECASE),
+    re.compile(r"\b(?:ai|llm)[-\s]+(?:prs?|pull\s+requests?|code|contributions?)\b[^\n]{0,60}\bdisclos\w*\b", re.IGNORECASE),
     re.compile(r"\bgenerated[-\s]?by\b.*\b(?:ai|llm)\b", re.IGNORECASE),
 ]
 

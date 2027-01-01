@@ -991,3 +991,39 @@ class GitHubClient:
             f"/repos/{clean}/issues/{pr_number}/comments",
             json_body={"body": body},
         )
+
+    def get_pull_request_reviews(
+        self, upstream_repo: str, pr_number: int
+    ) -> list[dict[str, Any]]:
+        """Fetch formal PR review verdicts (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`)."""
+        clean = validate_repo_full_name(upstream_repo)
+        items = self._paginate_list(
+            f"/repos/{clean}/pulls/{pr_number}/reviews",
+            params={"per_page": 50},
+            max_pages=3,
+        )
+        return [
+            {
+                "id": str(item.get("id") or ""),
+                "author": (item.get("user") or {}).get("login", "unknown"),
+                "state": str(item.get("state") or ""),
+                "body": item.get("body") or "",
+                "submitted_at": item.get("submitted_at") or "",
+            }
+            for item in items
+        ]
+
+    def close_pull_request(self, upstream_repo: str, pr_number: int) -> dict[str, Any]:
+        """Close an open pull request cleanly."""
+        clean = validate_repo_full_name(upstream_repo)
+        return self._request(
+            "PATCH",
+            f"/repos/{clean}/pulls/{pr_number}",
+            json_body={"state": "closed"},
+        )
+
+    def delete_repository(self, repo_full_name: str) -> dict[str, Any]:
+        """Delete a repository/fork owned by authenticated user (requires `delete_repo` scope)."""
+        clean = validate_repo_full_name(repo_full_name)
+        self._request("DELETE", f"/repos/{clean}")
+        return {"deleted": True, "repo": clean}
