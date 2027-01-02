@@ -57,6 +57,11 @@ from oss_contrib.policy import (
 )
 from oss_contrib.quality_gate import evaluate_contribution_quality
 from oss_contrib.repo_map import build_repo_conventions_block, build_repo_map
+from oss_contrib.reviewer import (
+    build_ai_patch_reviewer,
+    build_reviewer_context,
+    evaluate_patch_review,
+)
 from oss_contrib.sandbox import select_sandbox
 from oss_contrib.scheduler import GLOBAL_WRITE_PACER
 from oss_contrib.security import (
@@ -1406,6 +1411,8 @@ class ContributionPipeline:
             ast_violations: list[str] = []
             edit_plan_ok = True
             plan_warnings: list[str] = []
+            rev_status = "approve"
+            rev_note = "Static integrity check passed."
             seen_attempt_sigs: set[tuple[str, str]] = set()
 
             # Stage 4.8: REPRODUCE before FIX (Tasks 3.1, 3.2, 3.5, 3.7)
@@ -1775,6 +1782,74 @@ class ContributionPipeline:
                     else:
                         _record_event(run, "verify", f"Verification gate passed on attempt {attempt}")
                         self._emit("verify", f"Verification checks cleared on attempt {attempt}.")
+
+                        static_ok = not ast_violations and not verification.flaky_commands and edit_plan_ok
+                        _record_event(run, "static_integrity", f"Static integrity check passed={static_ok}")
+                        if reviewer is not None:
+                            raw_verdict, raw_note = reviewer(run, diff_text)
+                            if isinstance(raw_verdict, bool):
+                                rev_status = "approve" if (raw_verdict and static_ok) else "reject"
+                            else:
+                                rev_status = str(raw_verdict).strip().lower()
+                                if rev_status == "approve" and not static_ok:
+                                    rev_status = "reject"
+                            rev_note = str(raw_note)
+                        elif getattr(backend, "name", "") != "mock":
+                            ai_rev_fn = build_ai_patch_reviewer(
+                                preferred_backend=self.settings.reviewer_backend,
+                                model=self.settings.get_reviewer_model(),
+                                timeout_sec=self.settings.reviewer_timeout_sec,
+                            )
+                            if ai_rev_fn is None:
+                                rev_status = "reject"
+                                rev_note = "reviewer_unavailable: no independent reviewer backend available."
+                            else:
+                                base_out = "\n".join(c.output_tail[:400] for c in baseline.checks[:3])
+                                after_out = "\n".join(c.output_tail[:400] for c in verification.checks[:3])
+                                rev_ctx = build_reviewer_context(
+                                    issue_title=candidate.title,
+                                    issue_body=candidate.body,
+                                    diff_text=diff_text,
+                                    repro_test_note=verification.reproduction_note,
+                                    repro_signature=verification.reproduction_signature,
+                                    baseline_test_output=base_out,
+                                    after_test_output=after_out,
+                                    conventions_text=conventions_text,
+                                    contributing_excerpts=guidelines.raw_excerpts,
+                                )
+                                r_res = evaluate_patch_review(
+                                    rev_ctx,
+                                    llm_reviewer=ai_rev_fn,
+                                    model_used=self.settings.get_reviewer_model(),
+                                )
+                                _accumulate_telemetry(
+                                    run,
+                                    input_tokens=r_res.input_tokens,
+                                    output_tokens=r_res.output_tokens,
+                                    cost_usd=r_res.cost_usd,
+                                    cost_is_estimated=bool(r_res.cost_usd),
+                                    calls=1,
+                                )
+                                rev_status = r_res.verdict if (r_res.verdict != "approve" or static_ok) else "reject"
+                                prob_txt = "; ".join(f"[{p.severity}] {p.file}: {p.description}" for p in r_res.problems[:5])
+                                rev_note = f"{r_res.raw_verdict_note}" + (f" Problems: {prob_txt}" if prob_txt else "")
+                        else:
+                            rev_status = "approve" if static_ok else "reject"
+                            rev_note = (
+                                "Static integrity check passed."
+                                if static_ok
+                                else "Static integrity check failed."
+                            )
+
+                        if rev_status == "revise" and attempt < max_attempts and not _check_job_budget_exceeded(self.settings, run, t_start=t_start):
+                            previous_error = f"Independent reviewer requested revision:\n{rev_note}"
+                            previous_attempt_summary = f"Attempt {attempt} passed tests but reviewer requested revision: {rev_note[:240]}"
+                            _record_event(run, "review", f"revise: {rev_note}")
+                            self._emit("review", f"Reviewer requested revision on attempt {attempt}; retrying...")
+                            continue
+                        if rev_status == "revise":
+                            rev_status = "reject"
+                            rev_note = f"Revision budget exhausted: {rev_note}"
                     break
 
                 failed_logs = "\n\n".join(
@@ -1904,20 +1979,12 @@ class ContributionPipeline:
                 self.store.save_run(run)
                 return run
 
-            if reviewer is not None:
-                rev_ok, rev_note = reviewer(run, diff_text)
-            else:
-                rev_ok = not ast_violations and not verification.flaky_commands and edit_plan_ok
-                rev_note = (
-                    "Deterministic fresh review passed."
-                    if rev_ok
-                    else "Deterministic fresh review blocked submission due to integrity/plan violations."
-                )
-            run.review_verdict = "approved" if rev_ok else "blocked"
+            run.review_verdict = "approved" if rev_status == "approve" else "blocked"
             run.review_notes.append(redact_secrets(rev_note))
             _record_event(run, "review", f"{run.review_verdict}: {rev_note}")
-            if not rev_ok:
-                run.status = RunStatus.FAILED_VERIFICATION
+            if rev_status != "approve":
+                run.status = RunStatus.NO_CONFIDENT_FIX
+                run.failure_category = "review_reject"
                 run.error = redact_secrets(rev_note)
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 self._write_artifacts(run)

@@ -43,6 +43,9 @@ class EngineSettings(BaseSettings):
     agy_triage_effort: str = "low"
     agy_plan_effort: str = "low"
     agy_solve_effort: str = "high"
+    reviewer_backend: str = "agy"
+    reviewer_model: str | None = None
+    reviewer_timeout_sec: int = Field(default=120, ge=30, le=600)
     dashboard_token: SecretStr | None = None
 
     mode: SubmissionMode = SubmissionMode.DRY_RUN
@@ -104,6 +107,15 @@ class EngineSettings(BaseSettings):
 
     def get_agy_triage_model(self) -> str | None:
         return self.agy_triage_model or self.agy_model
+
+    def get_reviewer_model(self) -> str:
+        """Pick a different model family from the solver when not explicitly configured."""
+        if isinstance(self.reviewer_model, str) and self.reviewer_model.strip():
+            return self.reviewer_model.strip()
+        solver = (self.agy_model or "").lower()
+        if "hydrogen" in solver:
+            return "gemini-helium-medium"
+        return "gemini-4-hydrogen-medium"
 
     def get_github_token(self) -> str | None:
         return self.github_token.get_secret_value() if self.github_token else None
