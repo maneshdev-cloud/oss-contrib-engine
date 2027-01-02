@@ -1,0 +1,45 @@
+diff --git a/src/mistune/list_parser.py b/src/mistune/list_parser.py
+index 6d07703e..c0194223 100644
+--- a/src/mistune/list_parser.py
++++ b/src/mistune/list_parser.py
+@@ -281,9 +281,9 @@ def _match_list_item_break(
+ 
+ def _get_list_bullet(c: str) -> str:
+     if c == ".":
+-        bullet = r"\d{0,9}\."
++        bullet = r"\d{1,9}\."
+     elif c == ")":
+-        bullet = r"\d{0,9}\)"
++        bullet = r"\d{1,9}\)"
+     elif c == "*":
+         bullet = r"\*"
+     elif c == "+":
+diff --git a/tests/test_misc.py b/tests/test_misc.py
+index 918d5793..d4b72c29 100644
+--- a/tests/test_misc.py
++++ b/tests/test_misc.py
+@@ -42,6 +42,24 @@ def test_hard_wrap(self):
+         result = md("foo\nbar")
+         self.assertEqual(result.strip(), expected)
+ 
++    def test_ordered_marker_needs_a_digit(self):
++        self.assertEqual(
++            mistune.html("1. a\n. b\n"),
++            "<ol>\n<li>a\n. b</li>\n</ol>\n",
++        )
++        self.assertEqual(
++            mistune.html("1) a\n) b\n"),
++            "<ol>\n<li>a\n) b</li>\n</ol>\n",
++        )
++        self.assertEqual(
++            mistune.html("1. a\n2. b\n"),
++            "<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n",
++        )
++        self.assertEqual(
++            mistune.html("1. a\n123456789. b\n"),
++            "<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n",
++        )
++
+     def test_speedup_plugin_is_compat_noop(self):
+         base = mistune.create_markdown(escape=False)
+         compat = mistune.create_markdown(escape=False, plugins=["speedup"])

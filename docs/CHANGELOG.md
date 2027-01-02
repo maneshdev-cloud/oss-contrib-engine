@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-02 — Chunk 6 (Tasks 6.1–6.6): Independent Fresh-Context Patch Reviewer, Static Integrity Check, and 12-Case Evaluation
+- **What changed:**
+  - **6.1–6.2 (`src/oss_contrib/reviewer.py`, `src/oss_contrib/config.py`):** Added `reviewer_backend` (`"agy"`), `reviewer_model`, `reviewer_timeout_sec` (`120`), and `EngineSettings.get_reviewer_model()` (picking `gemini-4-hydrogen-medium` / `gemini-helium-medium`, a different model family from the solver). Implemented `build_reviewer_context`, `evaluate_patch_review`, and `build_ai_patch_reviewer` with fresh-context isolation (excludes solver reasoning), verbatim `evidence_quote` verification (discarding ungrounded problems), fail-closed behavior on `None`/exception/bad schema (`reviewer_unavailable`), and `write_bytes` for Windows CRLF-safe SHA-256 prompt integrity verification.
+  - **6.3–6.4 (`src/oss_contrib/pipeline.py`):** Wired `evaluate_patch_review` into `run_candidate` (used by `cli.py`, `dashboard.py`, `scheduler.py`, and `eval_bench.py`) alongside the renamed `"static integrity check"` (`static_integrity`). `revise` feeds verified problems into the next attempt within `max_attempts`; `reject` exits as `RunStatus.NO_CONFIDENT_FIX` (`failure_category="review_reject"`); `approve` requires `static_ok` before commit/PR.
+  - **6.5–6.6 (`tests/test_reviewer_gate.py`, `tests/data/reviewer_cases/`, `benchmarks/results/reviewer-2027-01-02.json`):** Added 5 mock-reviewer fast tests covering verbatim quote discard, fail-closed paths, and `approve`/`revise`/`reject` flows, plus a 12-case evaluation set (6 gold patches + 6 constructed bad patches) evaluated once with `gemini-4-hydrogen-medium` (`4/6` good approved, `6/6` bad caught, `0` false approvals).
+- **Why:**
+  - Replace the non-existent `reviewer=None` fallback with an actual independent fresh-context review gate from a different model family that blocks unverified or low-quality patches.
+- **How tested:**
+  - `ruff check src tests`, `.venv\Scripts\python.exe -m pytest`, and 12-case real reviewer eval saved in `benchmarks/results/reviewer-2027-01-02.json`.
+
 ## 2027-01-02 — Chunk 5 (Tasks 5.1–5.7): Full Context Passing, Plan-as-Advice, `NO_CONFIDENT_FIX`, Attempt Summaries, Prompt Hygiene
 - **What changed:**
   - **5.1 (`src/oss_contrib/pipeline.py`):** Passed localized `repo_map.map_text` + top snippets to `plan_task`, and passed `edit_plan`, `repro_info`, `repo_map_text`, `conventions_text`, and `previous_attempt_summary` into `_build_agent_prompt`.

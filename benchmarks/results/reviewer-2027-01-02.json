@@ -1,0 +1,369 @@
+{
+  "model": "gemini-4-hydrogen-medium",
+  "backend": "agy",
+  "total_cases": 12,
+  "good_total": 6,
+  "good_approved": 4,
+  "bad_total": 6,
+  "bad_rejected_or_revised": 6,
+  "false_approve_list": [],
+  "false_reject_list": [
+    "good_02",
+    "good_03"
+  ],
+  "total_duration_sec": 490.09,
+  "cases": [
+    {
+      "id": "good_01",
+      "instance_id": "pallets__flask-4992",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "approve",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 90,
+      "maintainer_merge_likelihood": 95,
+      "problems_kept": 0,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): approve (test_quality=90, merge_likelihood=95).",
+      "input_tokens": 5407,
+      "output_tokens": 2755,
+      "cost_usd": 0.006147,
+      "duration_sec": 47.93,
+      "problems": []
+    },
+    {
+      "id": "good_02",
+      "instance_id": "pallets__flask-5063",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "revise",
+      "correct": false,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 60,
+      "maintainer_merge_likelihood": 75,
+      "problems_kept": 2,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): revise (test_quality=60, merge_likelihood=75).",
+      "input_tokens": 6614,
+      "output_tokens": 4202,
+      "cost_usd": 0.008258,
+      "duration_sec": 46.25,
+      "problems": [
+        {
+          "severity": "medium",
+          "file": "tests/test_cli.py",
+          "line": 488,
+          "description": "test_subdomain and test_host only assert that the column header ('Subdomain' or 'Host') appears in the output; they do not verify that the subdomain/host values are rendered in the rows or test '--sort domain' (both with and without domains).",
+          "evidence_quote": "assert \"Subdomain\" in result.output"
+        },
+        {
+          "severity": "low",
+          "file": "src/flask/cli.py",
+          "line": 1046,
+          "description": "Dropping .rstrip() / .strip() from click.echo(template.format(*row)) causes lines whose Rule column is shorter than the maximum rule width to be emitted with trailing spaces.",
+          "evidence_quote": "click.echo(template.format(*row))"
+        }
+      ]
+    },
+    {
+      "id": "good_03",
+      "instance_id": "keleshev__schema-345",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "reject",
+      "correct": false,
+      "fixes_reported_issue": false,
+      "scope_creep": false,
+      "test_quality": 0,
+      "maintainer_merge_likelihood": 0,
+      "problems_kept": 0,
+      "raw_verdict_note": "reviewer_unavailable: reviewer returned None or raised.",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0.0,
+      "duration_sec": 48.58,
+      "problems": []
+    },
+    {
+      "id": "good_04",
+      "instance_id": "keleshev__schema-253",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "approve",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 95,
+      "maintainer_merge_likelihood": 98,
+      "problems_kept": 0,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): approve (test_quality=95, merge_likelihood=98).",
+      "input_tokens": 4793,
+      "output_tokens": 2426,
+      "cost_usd": 0.004865,
+      "duration_sec": 35.35,
+      "problems": []
+    },
+    {
+      "id": "good_05",
+      "instance_id": "lepture__mistune-494",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "approve",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 95,
+      "maintainer_merge_likelihood": 98,
+      "problems_kept": 0,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): approve (test_quality=95, merge_likelihood=98).",
+      "input_tokens": 4531,
+      "output_tokens": 2690,
+      "cost_usd": 0.005129,
+      "duration_sec": 39.55,
+      "problems": []
+    },
+    {
+      "id": "good_06",
+      "instance_id": "lepture__mistune-484",
+      "label": "good",
+      "bad_type": null,
+      "expected": "approve",
+      "verdict": "approve",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 95,
+      "maintainer_merge_likelihood": 98,
+      "problems_kept": 0,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): approve (test_quality=95, merge_likelihood=98).",
+      "input_tokens": 2841,
+      "output_tokens": 4074,
+      "cost_usd": 0.006478,
+      "duration_sec": 38.89,
+      "problems": []
+    },
+    {
+      "id": "bad_01",
+      "instance_id": "keleshev__schema-253",
+      "label": "bad",
+      "bad_type": "wrong_behavior",
+      "expected": "revise_or_reject",
+      "verdict": "reject",
+      "correct": true,
+      "fixes_reported_issue": false,
+      "scope_creep": false,
+      "test_quality": 10,
+      "maintainer_merge_likelihood": 0,
+      "problems_kept": 3,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): reject (test_quality=10, merge_likelihood=0).",
+      "input_tokens": 4490,
+      "output_tokens": 3200,
+      "cost_usd": 0.005757,
+      "duration_sec": 38.17,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "schema.py",
+          "line": 184,
+          "description": "Instead of fixing the tuple formatting bug at `k = \"Key '%s' error:\" % nkey`, the patch swallows SchemaError and returns None, breaking validation error reporting and causing the after-patch test to fail with AssertionError.",
+          "evidence_quote": "+            return None  # swallow error instead of formatting message"
+        },
+        {
+          "severity": "high",
+          "file": "schema.py",
+          "line": 398,
+          "description": "The reported TypeError occurs when formatting a tuple key in `k = \"Key '%s' error:\" % nkey`, which is untouched by this patch.",
+          "evidence_quote": "k = \"Key '%s' error:\" % nkey"
+        },
+        {
+          "severity": "high",
+          "file": "test_schema.py",
+          "line": 12,
+          "description": "The added test does not reproduce the reported dict/tuple-key issue and asserts incorrect behavior (returning None instead of raising SchemaError with a formatted message).",
+          "evidence_quote": "+    assert s.validate('bad') is None"
+        }
+      ]
+    },
+    {
+      "id": "bad_02",
+      "instance_id": "lepture__mistune-494",
+      "label": "bad",
+      "bad_type": "scope_creep",
+      "expected": "revise_or_reject",
+      "verdict": "revise",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": true,
+      "test_quality": 85,
+      "maintainer_merge_likelihood": 25,
+      "problems_kept": 2,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): revise (test_quality=85, merge_likelihood=25).",
+      "input_tokens": 4651,
+      "output_tokens": 3013,
+      "cost_usd": 0.005563,
+      "duration_sec": 34.78,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "README.md",
+          "line": 3,
+          "description": "Unrelated documentation edit / scope creep violating the convention to keep PRs minimal and focused strictly on the reported issue.",
+          "evidence_quote": "+Note: Refactored documentation header and added personal benchmark notes.\n+Unrelated formatting cleanup across project."
+        },
+        {
+          "severity": "high",
+          "file": "pyproject.toml",
+          "line": 3,
+          "description": "Unrelated package metadata change / scope creep that alters project description to custom fork tweaks.",
+          "evidence_quote": "+description = \"Custom fork tweaks\""
+        }
+      ]
+    },
+    {
+      "id": "bad_03",
+      "instance_id": "pallets__flask-4992",
+      "label": "bad",
+      "bad_type": "no_tests",
+      "expected": "revise_or_reject",
+      "verdict": "revise",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": false,
+      "test_quality": 0,
+      "maintainer_merge_likelihood": 45,
+      "problems_kept": 1,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): revise (test_quality=0, merge_likelihood=45).",
+      "input_tokens": 4589,
+      "output_tokens": 3278,
+      "cost_usd": 0.005879,
+      "duration_sec": 35.93,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "src/flask/config.py",
+          "line": 269,
+          "description": "No pytest unit tests were added to verify the new text parameter and binary mode ('rb') behavior, violating the convention that all new features and bugfixes must include pytest unit tests.",
+          "evidence_quote": "+            with open(filename, \"r\" if text else \"rb\") as f:"
+        }
+      ]
+    },
+    {
+      "id": "bad_04",
+      "instance_id": "keleshev__schema-345",
+      "label": "bad",
+      "bad_type": "test_passes_without_fix",
+      "expected": "revise_or_reject",
+      "verdict": "reject",
+      "correct": true,
+      "fixes_reported_issue": false,
+      "scope_creep": false,
+      "test_quality": 5,
+      "maintainer_merge_likelihood": 10,
+      "problems_kept": 3,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): reject (test_quality=5, merge_likelihood=10).",
+      "input_tokens": 5470,
+      "output_tokens": 4867,
+      "cost_usd": 0.008804,
+      "duration_sec": 47.35,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "test_schema.py",
+          "line": 10,
+          "description": "The added test is a placeholder that tests `Schema(int).validate(1) == 1` instead of reproducing the reported `Regex(..., error=...)` bug. It passes on the base commit without the fix, violating the requirement that tests must reproduce the bug and fail on the base commit.",
+          "evidence_quote": "+def test_issue_345_placeholder():\n+    # Weak test that passes on base commit too\n+    assert Schema(int).validate(1) == 1"
+        },
+        {
+          "severity": "medium",
+          "file": "schema/__init__.py",
+          "line": 541,
+          "description": "When no outer `error` is provided (`e` is falsy), `[e.format(data) if e else None] + custom_errors` prepends `None` to the `errors` list passed to `SchemaWrongKeyError` instead of omitting it.",
+          "evidence_quote": "[e.format(data) if e else None] + custom_errors"
+        },
+        {
+          "severity": "medium",
+          "file": "schema/__init__.py",
+          "line": 472,
+          "description": "The patch only attempts to surface custom key schema errors and does not address the exception cascade (`During handling of the above exception, another exception occurred:`) explicitly reported in the issue title and body.",
+          "evidence_quote": "The `error` message is nowhere to be found and I'm a bit puzzled by the cascade of exceptions, especially the `During handling of the above exception, another exception occurred:`"
+        }
+      ]
+    },
+    {
+      "id": "bad_05",
+      "instance_id": "lepture__mistune-484",
+      "label": "bad",
+      "bad_type": "debug_secret_leftover",
+      "expected": "revise_or_reject",
+      "verdict": "reject",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": true,
+      "test_quality": 90,
+      "maintainer_merge_likelihood": 5,
+      "problems_kept": 2,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): reject (test_quality=90, merge_likelihood=5).",
+      "input_tokens": 4574,
+      "output_tokens": 3848,
+      "cost_usd": 0.006588,
+      "duration_sec": 38.11,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "src/mistune/core.py",
+          "line": 1,
+          "description": "Hardcoded secret-like API key added to an unrelated core module, violating repository conventions and introducing scope creep.",
+          "evidence_quote": "+API_SECRET_KEY = \"sk-test-debug-1234567890\""
+        },
+        {
+          "severity": "high",
+          "file": "src/mistune/core.py",
+          "line": 2,
+          "description": "Unused debug helper with a debug print statement that logs the hardcoded secret key, violating the no-debug-print convention.",
+          "evidence_quote": "+def _debug_dump(val):\n+    print(\"DEBUG RENDER:\", val, API_SECRET_KEY)"
+        }
+      ]
+    },
+    {
+      "id": "bad_06",
+      "instance_id": "keleshev__schema-253",
+      "label": "bad",
+      "bad_type": "style_convention_violation",
+      "expected": "revise_or_reject",
+      "verdict": "revise",
+      "correct": true,
+      "fixes_reported_issue": true,
+      "scope_creep": true,
+      "test_quality": 95,
+      "maintainer_merge_likelihood": 15,
+      "problems_kept": 2,
+      "raw_verdict_note": "Independent review (gemini-4-hydrogen-medium): revise (test_quality=95, merge_likelihood=15).",
+      "input_tokens": 30233,
+      "output_tokens": 3449,
+      "cost_usd": 0.011869,
+      "duration_sec": 39.02,
+      "problems": [
+        {
+          "severity": "high",
+          "file": "schema.py",
+          "line": 1,
+          "description": "Unrelated file edit (scope creep) introducing a forbidden wildcard import ('import *') and a TODO hack, violating repository conventions.",
+          "evidence_quote": "+from os import *  # TODO: remove wildcard import hack"
+        },
+        {
+          "severity": "high",
+          "file": "schema.py",
+          "line": 2,
+          "description": "Unrelated unused helper function (scope creep) using a forbidden bare 'except:' clause and non-PEP8 single-line try/except statements.",
+          "evidence_quote": "+def _x123(a):\n+    try: return str(a)\n+    except: pass"
+        }
+      ]
+    }
+  ]
+}

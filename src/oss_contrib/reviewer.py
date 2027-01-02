@@ -212,8 +212,9 @@ def build_ai_patch_reviewer(
                     expected_hash = ""
                     if len(prompt) > 5500:
                         prompt_file = ro_dir / ".review_prompt.md"
-                        prompt_file.write_text(prompt, encoding="utf-8")
-                        expected_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                        prompt_bytes = prompt.encode("utf-8")
+                        prompt_file.write_bytes(prompt_bytes)
+                        expected_hash = hashlib.sha256(prompt_bytes).hexdigest()
                         os.chmod(prompt_file, 0o444)
                         arg_prompt = f"Read review prompt from `{prompt_file}` and respond ONLY with raw JSON."
                     else:

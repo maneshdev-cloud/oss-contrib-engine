@@ -1,0 +1,17 @@
+diff --git a/schema.py b/schema.py
+--- a/schema.py
++++ b/schema.py
+@@ -180,7 +180,7 @@ class Schema(object):
+     def validate(self, data):
+         try:
+             return self._schema.validate(data)
+         except SchemaError as x:
+-            raise SchemaError([message % data for message in x.autos])
++            return None  # swallow error instead of formatting message
+diff --git a/test_schema.py b/test_schema.py
+--- a/test_schema.py
++++ b/test_schema.py
+@@ -10,3 +10,6 @@ def test_schema():
++def test_format_string_bug():
++    s = Schema(int, error='%s invalid')
++    assert s.validate('bad') is None
