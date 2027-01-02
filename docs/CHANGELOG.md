@@ -1,5 +1,18 @@
 # Changelog
 
+## 2027-01-02 — Chunk 5 (Tasks 5.1–5.7): Full Context Passing, Plan-as-Advice, `NO_CONFIDENT_FIX`, Attempt Summaries, Prompt Hygiene
+- **What changed:**
+  - **5.1 (`src/oss_contrib/pipeline.py`):** Passed localized `repo_map.map_text` + top snippets to `plan_task`, and passed `edit_plan`, `repro_info`, `repo_map_text`, `conventions_text`, and `previous_attempt_summary` into `_build_agent_prompt`.
+  - **5.2 (`src/oss_contrib/pipeline.py`):** Changed `enforce_edit_plan` to plan-as-advice: extra files outside `planned_files` are allowed if they are tests, direct importers/callees of planned files, or have `PLAN_JUSTIFICATION:` in the agent summary; otherwise logs a `plan_warning` for the reviewer without failing `diff_check.passed`.
+  - **5.3 (`src/oss_contrib/pipeline.py`):** Routed post-attempt verification failures to `RunStatus.NO_CONFIDENT_FIX` (`wrong_fix_after_attempts` / `cannot_reproduce`) and added a hard guard in `_push_and_open_pr` refusing `NO_CONFIDENT_FIX`.
+  - **5.4 (`src/oss_contrib/config.py`, `src/oss_contrib/pipeline.py`):** Grounded `agent_timeout_sec=360`, `reproduce_timeout_sec=180`, and `max_fix_attempts=1` in Baseline A (`solve_verify` median `294.2s`, max `463.1s`); fed attempt 1 summary + trace into attempt 2+ and added unchanged-patch loop termination (`prev_diff_sig`).
+  - **5.5 (`src/oss_contrib/pipeline.py`):** Wrapped `previous_error` with `wrap_untrusted_text('failure_trace', ...)`, added explicit rules forbidding network access, CI/workflow edits, and dependency additions, and required a 3-part summary (Root cause, What changed, How verified).
+  - **5.6–5.7 (`tests/test_chunk5_solver_and_plan.py`):** Added 4 fast tests and ran confirmatory replay on `keleshev__schema-345` and `pallets__flask-4992`.
+- **Why:**
+  - Give the planner and solver full context without rigid plan-scope false blocks, and abstain cleanly (`NO_CONFIDENT_FIX`) instead of forcing weak patches.
+- **How tested:**
+  - `ruff check src tests` (`All checks passed!`), `.venv\Scripts\python.exe -m pytest` (`121 passed, 1 skipped, 84 deselected`), and confirmatory replay (`schema-345` PASS, `flask-4992` `no_confident_fix`).
+
 ## 2027-01-02 — Chunk 4 (Tasks 4.1–4.5): BM25 + Signal-Boosted Localization, Large-File Slicing, and Conventions Block
 - **What changed:**
   - **4.1 (`src/oss_contrib/repo_map.py`):** Replaced 200-file `os.walk` truncation and 128 KB skip with full-tree `git ls-files` discovery (respecting `.gitignore`, skipping vendored/generated/binary/lock files), pure-Python BM25 (`k1=1.5, b=0.75`) over path/symbol/content, boosts for `file:line` traceback paths, backticked identifiers, `git grep` error strings, recent git churn, related test files, and exact symbol matches, large-file context slicing, and per-(repo, commit) caching + parallel indexing (`13.5s` cold on 5,000 files).
