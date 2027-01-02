@@ -1,0 +1,225 @@
+{
+  "instances": [
+    {
+      "instance_id": "pallets__flask-4992",
+      "gold_files": [
+        "src/flask/config.py"
+      ],
+      "old_top5": [
+        "src/flask/config.py",
+        "src/flask/app.py",
+        "src/flask/cli.py",
+        "src/flask/helpers.py",
+        "src/flask/sessions.py"
+      ],
+      "new_top5": [
+        "src/flask/config.py",
+        "src/flask/app.py",
+        "src/flask/helpers.py",
+        "src/flask/sessions.py",
+        "src/flask/scaffold.py"
+      ],
+      "before": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      },
+      "after": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "pallets__flask-5063",
+      "gold_files": [
+        "src/flask/cli.py"
+      ],
+      "old_top5": [
+        "src/flask/app.py",
+        "src/flask/blueprints.py",
+        "src/flask/helpers.py",
+        "src/flask/sessions.py",
+        "src/flask/config.py"
+      ],
+      "new_top5": [
+        "src/flask/app.py",
+        "src/flask/cli.py",
+        "src/flask/blueprints.py",
+        "tests/test_basic.py",
+        "src/flask/sessions.py"
+      ],
+      "before": {
+        "r1": false,
+        "r3": false,
+        "r5": false
+      },
+      "after": {
+        "r1": false,
+        "r3": true,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "pallets__markupsafe-507",
+      "gold_files": [
+        "pyproject.toml",
+        "uv.lock"
+      ],
+      "old_top5": [
+        "pyproject.toml",
+        "tests/test_markupsafe.py",
+        "src/markupsafe/__init__.py",
+        "tests/conftest.py",
+        "tests/test_leak.py"
+      ],
+      "new_top5": [
+        "setup.py",
+        "tests/test_ext_init.py",
+        "tests/conftest.py",
+        "pyproject.toml",
+        "tests/test_leak.py"
+      ],
+      "before": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      },
+      "after": {
+        "r1": false,
+        "r3": false,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "keleshev__schema-345",
+      "gold_files": [
+        "schema/__init__.py"
+      ],
+      "old_top5": [
+        "schema/__init__.py",
+        "test_schema.py",
+        "CHANGELOG.md",
+        "test_mypy_use_callable.py",
+        "setup.py"
+      ],
+      "new_top5": [
+        "schema/__init__.py",
+        "test_schema.py",
+        "README.rst",
+        "test_mypy_use_callable.py",
+        "setup.py"
+      ],
+      "before": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      },
+      "after": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "keleshev__schema-253",
+      "gold_files": [
+        "schema/__init__.py"
+      ],
+      "old_top5": [
+        "schema/__init__.py",
+        "test_schema.py",
+        "CHANGELOG.md",
+        "test_mypy_use_callable.py",
+        "setup.py"
+      ],
+      "new_top5": [
+        "schema/__init__.py",
+        "test_schema.py",
+        "README.rst",
+        "test_mypy_use_callable.py",
+        "setup.py"
+      ],
+      "before": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      },
+      "after": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "lepture__mistune-494",
+      "gold_files": [
+        "src/mistune/list_parser.py"
+      ],
+      "old_top5": [
+        "tests/test_misc.py",
+        "tests/test_commonmark.py",
+        "tests/test_renderers.py",
+        "tests/test_def_list.py",
+        "tests/test_directives.py"
+      ],
+      "new_top5": [
+        "tests/test_misc.py",
+        "tests/test_commonmark.py",
+        "src/mistune/list_parser.py",
+        "tests/test_renderers.py",
+        "src/mistune/renderers/markdown.py"
+      ],
+      "before": {
+        "r1": false,
+        "r3": false,
+        "r5": false
+      },
+      "after": {
+        "r1": false,
+        "r3": true,
+        "r5": true
+      }
+    },
+    {
+      "instance_id": "lepture__mistune-484",
+      "gold_files": [
+        "src/mistune/renderers/markdown.py"
+      ],
+      "old_top5": [
+        "src/mistune/renderers/markdown.py",
+        "tests/test_renderers.py",
+        "benchmark/bench_edges.py",
+        "tests/test_misc.py",
+        "src/mistune/plugins/formatting.py"
+      ],
+      "new_top5": [
+        "src/mistune/renderers/markdown.py",
+        "benchmark/bench_edges.py",
+        "pyproject.toml",
+        "tests/test_renderers.py",
+        "docs/conf.py"
+      ],
+      "before": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      },
+      "after": {
+        "r1": true,
+        "r3": true,
+        "r5": true
+      }
+    }
+  ],
+  "summary": {
+    "before_r1": 5,
+    "before_r3": 5,
+    "before_r5": 5,
+    "after_r1": 4,
+    "after_r3": 6,
+    "after_r5": 7,
+    "total": 7,
+    "perf_5000_files_cold_sec": 13.505
+  }
+}

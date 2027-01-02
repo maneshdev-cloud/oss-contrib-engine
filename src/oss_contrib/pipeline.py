@@ -56,7 +56,7 @@ from oss_contrib.policy import (
     load_guidelines_from_directory,
 )
 from oss_contrib.quality_gate import evaluate_contribution_quality
-from oss_contrib.repo_map import build_repo_map
+from oss_contrib.repo_map import build_repo_conventions_block, build_repo_map
 from oss_contrib.sandbox import select_sandbox
 from oss_contrib.scheduler import GLOBAL_WRITE_PACER
 from oss_contrib.security import (
@@ -294,6 +294,7 @@ def _build_agent_prompt(
     *,
     repo_map_text: str = "",
     snippets: dict[str, str] | None = None,
+    conventions_text: str = "",
     previous_error: str | None = None,
 ) -> str:
     comment_lines = "\n".join(
@@ -346,8 +347,12 @@ def _build_agent_prompt(
         f"{forbidden_line}"
         f"- Recommended checks: {', '.join(cmd_lines) or 'auto-detected test suite'}\n\n"
         f"{untrusted_guidelines}\n\n"
-        f"## Repository Structure Map\n{repo_map_text or '(not indexed)'}\n"
-        f"{snippet_block}"
+        f"## Repository Structure Map (Starting Locations — Not a Cage)\n"
+        f"Note: These ranked files are starting locations based on BM25 and issue signals. "
+        f"You may freely search and inspect any other files in the repository with your own tools.\n"
+        f"{repo_map_text or '(not indexed)'}\n"
+        + (f"\n## Repository Conventions\n{conventions_text}\n" if conventions_text else "")
+        + f"{snippet_block}"
         f"{retry_section}\n"
         "## Instructions\n"
         "1. Make the minimal, clean fix or improvement that resolves the issue.\n"
@@ -1243,6 +1248,14 @@ class ContributionPipeline:
                 work_dir,
                 query_text=f"{candidate.title}\n{candidate.body}",
             )
+            conventions_text = build_repo_conventions_block(
+                work_dir,
+                base_sha=ws.base_sha,
+                github=self.github,
+                repo_full_name=candidate.repo.full_name,
+                guidelines=guidelines,
+                replay_mode=(effective_mode == SubmissionMode.DRY_RUN),
+            )
             run.repo_map_excerpt = repo_map.map_text
             baseline = run_verification(
                 work_dir,
@@ -1467,6 +1480,7 @@ class ContributionPipeline:
                     comments,
                     repo_map_text=repo_map.map_text,
                     snippets=repo_map.snippets,
+                    conventions_text=conventions_text,
                     previous_error=previous_error,
                 )
                 run.telemetry.prompt_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -1643,7 +1657,7 @@ class ContributionPipeline:
                     sandbox_mode=self.settings.sandbox_mode,
                     require_container=require_container,
                     changed_files=diff_check.files_changed,
-                    base_sha=base_sha,
+                    base_sha=ws.base_sha,
                     on_progress=self._emit,
                 )
                 for chk in verification.checks:

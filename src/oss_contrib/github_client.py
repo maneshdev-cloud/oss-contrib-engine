@@ -961,6 +961,26 @@ class GitHubClient:
         clean = validate_repo_full_name(upstream_repo)
         return self._request("GET", f"/repos/{clean}/pulls/{pr_number}")
 
+    def list_recent_merged_prs(self, upstream_repo: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Fetch up to `limit` recently merged PRs (read-only) for conventions inference."""
+        clean = validate_repo_full_name(upstream_repo)
+        items = self._request(
+            "GET",
+            f"/repos/{clean}/pulls",
+            params={"state": "closed", "sort": "updated", "direction": "desc", "per_page": min(30, max(limit * 2, 10))},
+        )
+        merged: list[dict[str, Any]] = []
+        for item in items if isinstance(items, list) else []:
+            if item.get("merged_at"):
+                merged.append({
+                    "number": item.get("number"),
+                    "title": item.get("title") or "",
+                    "merged_at": item.get("merged_at"),
+                })
+                if len(merged) >= limit:
+                    break
+        return merged
+
     def get_pull_request_comments(
         self, upstream_repo: str, pr_number: int
     ) -> list[dict[str, Any]]:

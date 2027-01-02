@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-02 — Chunk 4 (Tasks 4.1–4.5): BM25 + Signal-Boosted Localization, Large-File Slicing, and Conventions Block
+- **What changed:**
+  - **4.1 (`src/oss_contrib/repo_map.py`):** Replaced 200-file `os.walk` truncation and 128 KB skip with full-tree `git ls-files` discovery (respecting `.gitignore`, skipping vendored/generated/binary/lock files), pure-Python BM25 (`k1=1.5, b=0.75`) over path/symbol/content, boosts for `file:line` traceback paths, backticked identifiers, `git grep` error strings, recent git churn, related test files, and exact symbol matches, large-file context slicing, and per-(repo, commit) caching + parallel indexing (`13.5s` cold on 5,000 files).
+  - **4.2–4.3 (`src/oss_contrib/pipeline.py`, `src/oss_contrib/github_client.py`, `src/oss_contrib/repo_map.py`):** Updated `_build_agent_prompt` to present ranked candidate files with reasons as starting locations (not a cage), added `build_repo_conventions_block` (<=1,500 chars; live mode from `list_recent_merged_prs`, replay mode strictly from commits `<= base_sha`).
+  - **4.4–4.5 (`benchmarks/results/localization-2027-01-02.json`, `tests/test_localization_and_conventions.py`):** Measured offline `recall@1/@3/@5` across all 7 validated instances (`recall@5`: `5/7 -> 7/7 = 100%`) and added fast tests for 1,000-file `zzz/` ranking, traceback boost, big-file slicing, `.gitignore`, and anti-leakage conventions.
+- **Why:**
+  - Ensure large repos and non-alphabetical paths are localized accurately without leaking post-fix history in replay mode.
+- **How tested:**
+  - `ruff check src tests` (`All checks passed!`), `.venv\Scripts\python.exe -m pytest`, and offline `localization-2027-01-02.json` evaluation.
+
 ## 2027-01-02 — Chunk 3 (Tasks 3.1–3.8): Pre-Fix Reproduce Stage, Multi-Language Failure Classifiers, and `reproduction_verified` Gate
 - **What changed:**
   - **3.1–3.4 (`src/oss_contrib/verifier.py`, `src/oss_contrib/quality_gate.py`, `src/oss_contrib/models.py`):** Added `detect_reproduction_command` (`pytest`, `vitest`/`jest`/`node --test`, `go test`, `cargo test`), `classify_reproduction_failure` (separating `valid:behavior_failure` from `invalid:*` import/syntax/collection/fixture/compile/timeout/missing-runner errors and `passed_without_fix`), `is_docs_or_config_only`, `RunStatus.NO_CONFIDENT_FIX` / `NEEDS_MAINTAINER`, `VerificationReport.reproduction_signature` / `reproduction_classification` / `no_repro_reason`, `TelemetryStats.reproduction_reasons`, and enforced `reproduction_verified` as a hard gate in `evaluate_contribution_quality`.
