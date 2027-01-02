@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-02 — Chunk 3 (Tasks 3.1–3.8): Pre-Fix Reproduce Stage, Multi-Language Failure Classifiers, and `reproduction_verified` Gate
+- **What changed:**
+  - **3.1–3.4 (`src/oss_contrib/verifier.py`, `src/oss_contrib/quality_gate.py`, `src/oss_contrib/models.py`):** Added `detect_reproduction_command` (`pytest`, `vitest`/`jest`/`node --test`, `go test`, `cargo test`), `classify_reproduction_failure` (separating `valid:behavior_failure` from `invalid:*` import/syntax/collection/fixture/compile/timeout/missing-runner errors and `passed_without_fix`), `is_docs_or_config_only`, `RunStatus.NO_CONFIDENT_FIX` / `NEEDS_MAINTAINER`, `VerificationReport.reproduction_signature` / `reproduction_classification` / `no_repro_reason`, `TelemetryStats.reproduction_reasons`, and enforced `reproduction_verified` as a hard gate in `evaluate_contribution_quality`.
+  - **3.5–3.7 (`src/oss_contrib/pipeline.py`, `tests/test_reproduce_gate.py`):** Added the dedicated `reproduce` stage before `solve` (with 1 retry on invalid reproduction and `NO_CONFIDENT_FIX(cannot_reproduce)` exit if still invalid), fed the failing test path + failure signature into the FIX prompt, recorded `stage_durations_sec["reproduce"]` and `reproduction_reasons` histogram, and added fast tests in `tests/test_reproduce_gate.py`.
+  - **3.8:** Ran confirmatory replay on `keleshev__schema-345` and `lepture__mistune-494` (`2/2` resolved, `2/2` `reproduction_verified=True`).
+- **Why:**
+  - Guarantee no code patch is accepted unless a test validly fails on the base commit and passes after the fix.
+- **How tested:**
+  - `ruff check src tests` (`All checks passed!`), `.venv\Scripts\python.exe -m pytest` (`112 passed, 1 skipped, 84 deselected`), and confirmatory replay (`2/2` resolved).
+
 ## 2027-01-02 — Chunk 2 (Tasks 2.1–2.9): LLM Claim Judge, Hard-Fact Gates, Fail-Closed Triage, WAITING State, Pre-Push Re-Check
 - **What changed:**
   - **2.1–2.3 (`src/oss_contrib/triage.py`, `src/oss_contrib/config.py`, `src/oss_contrib/github_client.py`):** Added `judge_issue_claim` and `build_ai_claim_judge` with schema-validated JSON output (`free | claimed_active | claimed_stale | maintainer_wait | maintainer_approved_other | needs_clarification | ambiguous`), 1 retry on schema/parse failure, verbatim thread quote verification, `confidence < 70` fail-closed gate, `claim_stale_days` (default `14`) enforcement, bot comment filtering, hard-fact code gates (assignees, open linked/cross-referenced PRs via `get_issue_timeline`, in-progress labels, maintainer wait/hold comments), and extended `_SOFT_CLAIM_PATTERNS`.
