@@ -1,5 +1,15 @@
 # Changelog
 
+## 2027-01-02 — Chunk 2 (Tasks 2.1–2.9): LLM Claim Judge, Hard-Fact Gates, Fail-Closed Triage, WAITING State, Pre-Push Re-Check
+- **What changed:**
+  - **2.1–2.3 (`src/oss_contrib/triage.py`, `src/oss_contrib/config.py`, `src/oss_contrib/github_client.py`):** Added `judge_issue_claim` and `build_ai_claim_judge` with schema-validated JSON output (`free | claimed_active | claimed_stale | maintainer_wait | maintainer_approved_other | needs_clarification | ambiguous`), 1 retry on schema/parse failure, verbatim thread quote verification, `confidence < 70` fail-closed gate, `claim_stale_days` (default `14`) enforcement, bot comment filtering, hard-fact code gates (assignees, open linked/cross-referenced PRs via `get_issue_timeline`, in-progress labels, maintainer wait/hold comments), and extended `_SOFT_CLAIM_PATTERNS`.
+  - **2.4–2.7 (`src/oss_contrib/pipeline.py`, `src/oss_contrib/models.py`, `src/oss_contrib/triage.py`):** Made `evaluate_issue_triage` strictly fail-closed when `llm_evaluator` fails (`triage_unavailable`, never falling back to heuristic `PROCEED`) with a longer-timeout retry in `build_ai_triage_evaluator`; added `RunStatus.WAITING` + `draft_clarifying_question` (saved, never posted); rejected PR-as-issue (`is_pull_request`) and closed/locked issues; wired pre-push/pre-PR and pre-reply claim re-checks into `_push_and_open_pr` and `approve_pr_reply` (preserving local draft patch on abort).
+  - **2.8–2.9 (`tests/data/claim_cases.jsonl`, `tests/test_claim_judge_and_triage.py`):** Added 42 labeled claim cases, fast mock tests covering all 42 cases and failure modes, and ran a 20-case real `agy` claim-judge evaluation.
+- **Why:**
+  - Prevent working on issues already claimed or paused by maintainers, and ensure triage/judge failures never silently approve a candidate.
+- **How tested:**
+  - `ruff check src tests` (`All checks passed!`), `.venv\Scripts\python.exe -m pytest` (`108 passed, 1 skipped, 84 deselected`), and 20-case real `agy` evaluation (`claimed_recall=1.000 (10/10)`, `blocked_precision=1.000`, `blocked_recall=1.000`).
+
 ## 2027-01-02 — Chunk 1 (Tasks 1.1–1.5): Git diff speed & pipe-deadlock fix, crash-resilient artifacts, verifier gating hierarchy, and Baseline A
 - **What changed:**
   - **1.1 (`src/oss_contrib/git_ops.py`):** Excluded workspace-internal directories (`.venv`, `node_modules`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `__pycache__`) via git pathspecs in `_parse_porcelain_status`, passed `-c core.autocrlf=false -c core.fsmonitor=false`, scoped `diff_stats()` to explicit changed-file pathspecs, logged >10s git warnings, and fixed the Windows `subprocess.Popen` pipe-buffer deadlock in `_run_git` by draining via `proc.communicate(timeout=...)` instead of `proc.poll()`.
