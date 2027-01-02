@@ -52,10 +52,12 @@ class EngineSettings(BaseSettings):
 
     max_diff_files: int = Field(default=12, ge=1, le=100)
     max_diff_lines: int = Field(default=600, ge=1, le=10000)
-    max_fix_attempts: int = Field(default=2, ge=0, le=10)
+    # Defaults grounded in Baseline A: median solve_verify=294.2s, max=463.1s
+    max_fix_attempts: int = Field(default=1, ge=0, le=5)
     max_agent_tool_turns: int = Field(default=10, ge=1, le=50)
     command_timeout_sec: int = Field(default=300, ge=5, le=3600)
-    agent_timeout_sec: int = Field(default=300, ge=5, le=3600)
+    agent_timeout_sec: int = Field(default=360, ge=30, le=3600)
+    reproduce_timeout_sec: int = Field(default=180, ge=30, le=1800)
     min_readiness_score: int = Field(default=55, ge=0, le=100)
     sandbox_mode: str = "auto"  # auto | local | docker
     require_container_for_untrusted: bool = True

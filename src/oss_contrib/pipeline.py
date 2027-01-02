@@ -23,7 +23,7 @@ from oss_contrib.agent_backends import (
     check_agy_quota_remaining,
     is_quota_or_credit_error,
 )
-from oss_contrib.ast_guard import inspect_patch_integrity
+from oss_contrib.ast_guard import _is_test_path, inspect_patch_integrity
 from oss_contrib.config import EngineSettings
 from oss_contrib.diff_guard import evaluate_diff_safety, redact_secrets
 from oss_contrib.discover import discover_candidates
@@ -295,6 +295,9 @@ def _build_agent_prompt(
     repo_map_text: str = "",
     snippets: dict[str, str] | None = None,
     conventions_text: str = "",
+    edit_plan: EditPlan | None = None,
+    repro_info: str = "",
+    previous_attempt_summary: str = "",
     previous_error: str | None = None,
 ) -> str:
     comment_lines = "\n".join(
@@ -318,8 +321,23 @@ def _build_agent_prompt(
     if snippets:
         parts = [f"### {path}\n```\n{code}\n```" for path, code in snippets.items()]
         snippet_block = "\n## Top Issue-Relevant Files\n" + "\n\n".join(parts) + "\n"
+    plan_section = ""
+    if edit_plan is not None:
+        plan_section = (
+            "\n## Edit Plan (Advice — May Expand to Tests, Direct Importers, or Justified Files)\n"
+            f"- Root cause hypothesis: {edit_plan.root_cause}\n"
+            f"- Planned files: {', '.join(edit_plan.planned_files) or '(none)'}\n"
+            f"- Test approach: {edit_plan.test_approach}\n"
+        )
+    repro_section = f"\n## Verified Reproduction Test & Signature\n{repro_info}\n" if repro_info else ""
+    attempt_hist_section = (
+        f"\n## Prior Attempt Summary\n{redact_secrets(previous_attempt_summary)}\n"
+        if previous_attempt_summary
+        else ""
+    )
     retry_section = (
-        f"\n## Previous Attempt Failure (MUST FIX)\n{redact_secrets(previous_error)}\n"
+        f"\n## Previous Attempt Failure (Untrusted Trace — MUST FIX)\n"
+        f"{wrap_untrusted_text('failure_trace', redact_secrets(previous_error))}\n"
         if previous_error
         else ""
     )
@@ -352,13 +370,17 @@ def _build_agent_prompt(
         f"You may freely search and inspect any other files in the repository with your own tools.\n"
         f"{repo_map_text or '(not indexed)'}\n"
         + (f"\n## Repository Conventions\n{conventions_text}\n" if conventions_text else "")
+        + f"{plan_section}"
+        + f"{repro_section}"
         + f"{snippet_block}"
-        f"{retry_section}\n"
-        "## Instructions\n"
-        "1. Make the minimal, clean fix or improvement that resolves the issue.\n"
-        "2. Add or update focused unit tests covering the fix.\n"
-        "3. Do not modify unrelated files, forbidden paths, lockfiles (unless required), or secrets.\n"
+        + f"{attempt_hist_section}"
+        + f"{retry_section}\n"
+        "## Strict Hygiene & Instructions\n"
+        "1. Do NOT access the network, edit CI/workflow files (`.github/workflows/*`), add dependencies, or touch unrelated files unless required (if touching a file outside the plan, include `PLAN_JUSTIFICATION: <one-line reason>`).\n"
+        "2. Make the minimal, clean fix that resolves the issue and ensure a regression test fails before the fix and passes after it.\n"
+        "3. Never modify forbidden paths, lockfiles (unless required), or secrets.\n"
         "4. Use built-in file read/search/edit tools directly for workspace navigation and editing instead of shell commands (the engine runs Docker test verification automatically after your edits).\n"
+        "5. End your response with a concise 3-part summary: Root cause, What changed, and How it was verified.\n"
     )
 
 
@@ -1319,13 +1341,20 @@ class ContributionPipeline:
             if edit_plan is not None:
                 active_plan = edit_plan
             elif callable(getattr(backend, "plan_issue", None)):
+                localized_snippets = "\n\n".join(
+                    f"### {p}\n{code[:1800]}" for p, code in list(repo_map.snippets.items())[:5]
+                )
+                plan_prompt = (
+                    f"{candidate.title}\n\n{candidate.body}\n\n"
+                    f"## Localized Files\n{repo_map.map_text}\n\n{localized_snippets}"
+                )
                 plan_task = AgentTask(
                     repo_full_name=candidate.repo.full_name,
                     issue_number=candidate.number,
                     issue_title=candidate.title,
                     issue_body=candidate.body,
                     repo_dir=work_dir,
-                    prompt=candidate.body,
+                    prompt=plan_prompt,
                     guidelines=guidelines,
                     repo_map_text=repo_map.map_text,
                 )
@@ -1366,6 +1395,9 @@ class ContributionPipeline:
             )
 
             previous_error: str | None = None
+            previous_attempt_summary: str = ""
+            repro_info_text: str = ""
+            prev_diff_sig: str = ""
             agent_summary = ""
             diff_check = None
             diff_text = ""
@@ -1373,6 +1405,7 @@ class ContributionPipeline:
             non_regression_ok = False
             ast_violations: list[str] = []
             edit_plan_ok = True
+            plan_warnings: list[str] = []
             seen_attempt_sigs: set[tuple[str, str]] = set()
 
             # Stage 4.8: REPRODUCE before FIX (Tasks 3.1, 3.2, 3.5, 3.7)
@@ -1404,7 +1437,7 @@ class ContributionPipeline:
                     repro_res = _invoke_backend(
                         backend,
                         repro_task,
-                        timeout_sec=min(self.settings.agent_timeout_sec, 300),
+                        timeout_sec=min(self.settings.reproduce_timeout_sec, self.settings.agent_timeout_sec),
                         on_progress=self._emit,
                     )
                     _accumulate_telemetry(
@@ -1447,7 +1480,7 @@ class ContributionPipeline:
                     repro_err = repro_note
                 run.telemetry.stage_durations_sec["reproduce"] = round(time.monotonic() - t_repro, 3)
                 if repro_ctx_note is not None:
-                    previous_error = repro_ctx_note
+                    repro_info_text = repro_ctx_note
                 elif repro_err is not None:
                     run.status = RunStatus.NO_CONFIDENT_FIX
                     run.failure_category = "cannot_reproduce"
@@ -1481,6 +1514,9 @@ class ContributionPipeline:
                     repo_map_text=repo_map.map_text,
                     snippets=repo_map.snippets,
                     conventions_text=conventions_text,
+                    edit_plan=active_plan,
+                    repro_info=repro_info_text,
+                    previous_attempt_summary=previous_attempt_summary,
                     previous_error=previous_error,
                 )
                 run.telemetry.prompt_hash = hashlib.sha256(prompt.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -1574,15 +1610,35 @@ class ContributionPipeline:
                     and active_plan.source in ("backend", "explicit")
                 ):
                     planned_set = {p.replace("\\", "/") for p in active_plan.planned_files}
+                    planned_stems = {Path(p).stem for p in planned_set if Path(p).stem}
                     out_of_plan = [
                         f for f in diff_check.files_changed if f.replace("\\", "/") not in planned_set
                     ]
-                    if out_of_plan:
+                    has_justification = "plan_justification:" in (agent_res.summary or "").lower()
+                    unexplained: list[str] = []
+                    for extra in out_of_plan:
+                        norm_extra = extra.replace("\\", "/")
+                        if _is_test_path(norm_extra):
+                            continue
+                        is_importer_or_callee = False
+                        extra_fp = work_dir / norm_extra
+                        if extra_fp.is_file():
+                            try:
+                                extra_txt = extra_fp.read_text(encoding="utf-8", errors="replace")[:16000]
+                                if any(re.search(rf"\b{re.escape(st)}\b", extra_txt) for st in planned_stems):
+                                    is_importer_or_callee = True
+                            except OSError:
+                                pass
+                        if not is_importer_or_callee and not has_justification:
+                            unexplained.append(norm_extra)
+                    if unexplained:
                         edit_plan_ok = False
-                        diff_check.violations.append(
-                            f"Edit exceeded written plan scope ({', '.join(out_of_plan)} not in planned_files)."
+                        warn_msg = (
+                            f"Plan-as-advice warning: extra file(s) outside plan without justification "
+                            f"({', '.join(unexplained)}); deferred to reviewer."
                         )
-                        diff_check.passed = False
+                        plan_warnings.append(warn_msg)
+                        _record_event(run, "plan_warning", warn_msg)
 
                 ast_violations = inspect_patch_integrity(
                     work_dir,
@@ -1730,11 +1786,17 @@ class ContributionPipeline:
                 err_sig = hashlib.sha256(
                     _normalize_error_for_loop(previous_error).encode("utf-8", errors="replace")
                 ).hexdigest()
-                if (diff_sig, err_sig) in seen_attempt_sigs:
-                    previous_error = f"Loop detection triggered: repeated identical edit and failure.\n{previous_error}"
+                if (prev_diff_sig and diff_sig == prev_diff_sig) or (diff_sig, err_sig) in seen_attempt_sigs:
+                    previous_error = f"Loop detection triggered: repeated identical edit/unchanged patch.\n{previous_error}"
                     _record_event(run, "loop_detected", previous_error)
                     break
+                prev_diff_sig = diff_sig
                 seen_attempt_sigs.add((diff_sig, err_sig))
+                previous_attempt_summary = (
+                    f"Attempt {attempt} edited {', '.join(diff_check.files_changed) or '(no files)'}; "
+                    f"agent note: {(agent_summary or '(none)')[:220]}; "
+                    f"failed with: {previous_error.splitlines()[0][:180] if previous_error else 'verification error'}"
+                )
                 verify_budget_stop = _check_job_budget_exceeded(self.settings, run, t_start=t_start)
                 if verify_budget_stop:
                     budget_halted = True
@@ -1790,14 +1852,25 @@ class ContributionPipeline:
                     run.status = RunStatus.NEEDS_ENV_FIX
                     run.failure_category = "env_error"
                     run.error = redact_secrets(previous_error or "Verification environment error.")
+                elif diff_check and diff_check.passed and not final_verif_ok:
+                    run.status = RunStatus.NO_CONFIDENT_FIX
+                    run.failure_category = (
+                        "cannot_reproduce"
+                        if (verification and verification.reproduction_verified is False)
+                        else "wrong_fix_after_attempts"
+                    )
+                    run.error = redact_secrets(previous_error or "No confident fix after solve attempts.")
                 else:
                     run.status = RunStatus.FAILED_VERIFICATION
-                    run.failure_category = "wrong_fix"
+                    run.failure_category = "wrong_fix_after_attempts"
                     run.error = redact_secrets(previous_error or "Verification failed.")
                 run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
                 self._write_artifacts(run)
                 self.store.save_run(run)
                 return run
+
+            if plan_warnings:
+                run.review_notes.extend(plan_warnings)
 
             # Stage 6a: Pre-PR Quality Gate & Independent Fresh-Context Review
             self._emit("quality", "Scoring patch readiness against pre-PR quality gate...")
@@ -2027,6 +2100,8 @@ class ContributionPipeline:
         draft: bool,
         request_merge_comment: bool,
     ) -> ContributionRun:
+        if run.status == RunStatus.NO_CONFIDENT_FIX:
+            raise ValueError(f"Refusing PR creation for run {run.run_id} with status NO_CONFIDENT_FIX.")
         if not run.branch_name or not run.summary:
             raise ValueError(f"Run {run.run_id} is missing branch_name or summary.")
 
