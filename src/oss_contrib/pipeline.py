@@ -1361,6 +1361,89 @@ class ContributionPipeline:
             ast_violations: list[str] = []
             edit_plan_ok = True
             seen_attempt_sigs: set[tuple[str, str]] = set()
+
+            # Stage 4.8: REPRODUCE before FIX (Tasks 3.1, 3.2, 3.5, 3.7)
+            if getattr(backend, "name", "") != "mock" and not _check_job_budget_exceeded(self.settings, run, t_start=t_start):
+                t_repro = time.monotonic()
+                repro_err: str | None = None
+                repro_ctx_note: str | None = None
+                for repro_try in (1, 2):
+                    self._assert_not_killed_or_paused(candidate.repo.full_name, run_id=assigned_run_id)
+                    repro_prompt = (
+                        f"REPRODUCE STAGE (attempt {repro_try}/2) for {candidate.repo.full_name}#{candidate.number}:\n"
+                        f"Title: {candidate.title}\n"
+                        f"Issue:\n{candidate.body[:2000]}\n\n"
+                        "Write ONLY a minimal failing test reproducing this bug. Do NOT fix production code yet.\n"
+                        + (f"Previous reproduction output was invalid:\n{repro_err}\nFix the test so it fails on the bug behavior.\n" if repro_err else "")
+                    )
+                    repro_task = AgentTask(
+                        repo_full_name=candidate.repo.full_name,
+                        issue_number=candidate.number,
+                        issue_title=candidate.title,
+                        issue_body=candidate.body,
+                        repo_dir=work_dir,
+                        prompt=repro_prompt,
+                        guidelines=guidelines,
+                        previous_error=repro_err,
+                        repo_map_text=repo_map.map_text,
+                    )
+                    self._emit("reproduce", f"Running `{backend.name}` reproduce stage (attempt {repro_try}/2)...")
+                    repro_res = _invoke_backend(
+                        backend,
+                        repro_task,
+                        timeout_sec=min(self.settings.agent_timeout_sec, 300),
+                        on_progress=self._emit,
+                    )
+                    _accumulate_telemetry(
+                        run,
+                        input_tokens=repro_res.input_tokens,
+                        output_tokens=repro_res.output_tokens,
+                        cache_read_tokens=repro_res.cache_read_tokens,
+                        thinking_tokens=repro_res.thinking_tokens,
+                        cost_usd=repro_res.cost_usd,
+                        cost_is_estimated=repro_res.cost_is_estimated,
+                        calls=1,
+                    )
+                    if repro_res.denied_actions:
+                        run.telemetry.denied_actions.extend(repro_res.denied_actions)
+                    if is_quota_or_credit_error(repro_res.raw_output or repro_res.error):
+                        break
+                    repro_stats = ws.diff_stats()
+                    repro_files = list(repro_stats.get("files_changed") or [])
+                    repro_ok, repro_note, repro_meta = verify_new_tests_reproduce_bug(
+                        work_dir,
+                        base_sha,
+                        repro_files,
+                        timeout_sec=self.settings.command_timeout_sec,
+                        sandbox_mode=self.settings.sandbox_mode,
+                        require_container=require_container,
+                        return_details=True,
+                    )
+                    cat = str(repro_meta.get("category") or "unknown")
+                    run.telemetry.reproduction_reasons[cat] = run.telemetry.reproduction_reasons.get(cat, 0) + 1
+                    _record_event(run, "reproduce", f"Attempt {repro_try}: {repro_note}")
+                    if repro_ok is True:
+                        repro_ctx_note = (
+                            f"Reproduction verified on {base_sha[:8]} ({cat}).\n"
+                            f"Modified files: {', '.join(repro_files)}\n"
+                            f"Failure signature: {repro_meta.get('signature', '')}"
+                        )
+                        break
+                    if repro_ok is None:
+                        break
+                    repro_err = repro_note
+                run.telemetry.stage_durations_sec["reproduce"] = round(time.monotonic() - t_repro, 3)
+                if repro_ctx_note is not None:
+                    previous_error = repro_ctx_note
+                elif repro_err is not None:
+                    run.status = RunStatus.NO_CONFIDENT_FIX
+                    run.failure_category = "cannot_reproduce"
+                    run.error = redact_secrets(repro_err)
+                    run.telemetry.total_duration_sec = round(time.monotonic() - t_start, 3)
+                    self._write_artifacts(run)
+                    self.store.save_run(run)
+                    return run
+
             t_solve = time.monotonic()
 
             max_attempts = self.settings.max_fix_attempts + 1
@@ -1594,19 +1677,34 @@ class ContributionPipeline:
                         )
 
                 if verification.passed or non_regression_ok:
-                    repro_ok, repro_note = verify_new_tests_reproduce_bug(
+                    repro_ok, repro_note, repro_meta = verify_new_tests_reproduce_bug(
                         work_dir,
                         base_sha,
                         diff_check.files_changed,
                         timeout_sec=self.settings.command_timeout_sec,
                         sandbox_mode=self.settings.sandbox_mode,
+                        require_container=require_container,
+                        return_details=True,
                     )
                     verification.reproduction_verified = repro_ok
                     verification.reproduction_note = repro_note
+                    verification.reproduction_classification = str(repro_meta.get("classification") or "")
+                    verification.reproduction_signature = str(repro_meta.get("signature") or "")
+                    if repro_ok is None:
+                        verification.no_repro_reason = str(repro_meta.get("category") or "non_code_change")
+                    cat = str(repro_meta.get("category") or "unknown")
+                    run.telemetry.reproduction_reasons[cat] = run.telemetry.reproduction_reasons.get(cat, 0) + 1
                     if repro_note:
                         _record_event(run, "repro_check", repro_note)
-                    _record_event(run, "verify", f"Verification gate passed on attempt {attempt}")
-                    self._emit("verify", f"Verification checks cleared on attempt {attempt}.")
+                    if repro_ok is False:
+                        _record_event(run, "reproduce", f"Reproduction gate rejected patch: {repro_note}")
+                        previous_error = f"Reproduction gate failed: {repro_note}"
+                        if attempt < max_attempts:
+                            self._emit("reproduce", f"Reproduction check failed on attempt {attempt}; retrying...")
+                            continue
+                    else:
+                        _record_event(run, "verify", f"Verification gate passed on attempt {attempt}")
+                        self._emit("verify", f"Verification checks cleared on attempt {attempt}.")
                     break
 
                 failed_logs = "\n\n".join(
@@ -1702,7 +1800,12 @@ class ContributionPipeline:
             )
             run.quality = quality
             if not quality.passed:
-                run.status = RunStatus.FAILED_VERIFICATION
+                if verification and verification.reproduction_verified is False:
+                    run.status = RunStatus.NO_CONFIDENT_FIX
+                    run.failure_category = "cannot_reproduce"
+                else:
+                    run.status = RunStatus.FAILED_VERIFICATION
+                    run.failure_category = "wrong_fix"
                 run.error = (
                     f"Quality readiness gate scored {quality.score}/100 (< {self.settings.min_readiness_score}): "
                     + "; ".join(quality.warnings)

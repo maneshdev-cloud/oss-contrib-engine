@@ -111,12 +111,25 @@ def evaluate_contribution_quality(
 
     # 3. Test coverage hygiene (20 pts)
     docs_only = _is_docs_only(diff_check.files_changed)
+    non_code_only = bool(diff_check.files_changed) and all(
+        f.lower().endswith((".md", ".rst", ".txt", ".yml", ".yaml", ".toml", ".json", ".ini", ".cfg"))
+        for f in diff_check.files_changed
+    )
     has_test_edit = any(_is_test_file(f) for f in diff_check.files_changed)
     repo_has_tests = _repo_has_tests(repo_dir)
-    if docs_only or has_test_edit:
+    if docs_only or non_code_only:
         test_pts = 20
         test_ok = True
-    elif not repo_has_tests:
+    elif verification.reproduction_verified is False:
+        test_pts = 0
+        test_ok = False
+        warnings.append(
+            "Reproduction gate failed: no valid test reproduces the bug before the fix and passes after it."
+        )
+    elif has_test_edit and verification.reproduction_verified is True:
+        test_pts = 20
+        test_ok = True
+    elif has_test_edit or not repo_has_tests:
         test_pts = 15
         test_ok = True
     else:
@@ -189,6 +202,7 @@ def evaluate_contribution_quality(
     )
 
     total_score = sum(c.points for c in checks)
+    repro_blocked = verification.reproduction_verified is False and not (docs_only or non_code_only)
     passed = (
         total_score >= min_score
         and diff_check.passed
@@ -196,6 +210,7 @@ def evaluate_contribution_quality(
         and policy_ok
         and not ast_violations
         and edit_plan_ok
+        and not repro_blocked
     )
     return QualityReport(
         score=total_score,

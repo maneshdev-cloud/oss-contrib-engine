@@ -859,6 +859,118 @@ def detect_baseline_flakiness(
     return baseline
 
 
+def is_docs_or_config_only(changed_files: list[str]) -> bool:
+    """Return True when all modified paths are docs, text, or config files."""
+    return bool(changed_files) and all(
+        f.lower().endswith((".md", ".rst", ".txt", ".yml", ".yaml", ".toml", ".json", ".ini", ".cfg"))
+        for f in changed_files
+    )
+
+
+def detect_reproduction_command(
+    repo_dir: Path,
+    test_files: list[str],
+    *,
+    portable: bool = False,
+) -> str | None:
+    """Detect the per-stack test runner command for reproduction checks (`3.4`)."""
+    stack = _detect_stack(repo_dir)
+    if stack == "python":
+        py_tests = [f for f in test_files if f.endswith(".py")]
+        if not py_tests:
+            return None
+        quoted = " ".join(shlex.quote(f) if " " in f else f for f in py_tests[:10])
+        prefix = _local_pytest_command(repo_dir, portable=portable)
+        return f"{prefix} {quoted}"
+    if stack == "node":
+        pkg_path = repo_dir / "package.json"
+        script = ""
+        deps_text = ""
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+            script = str((pkg.get("scripts") or {}).get("test") or "").lower()
+            deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+            deps_text = " ".join(deps.keys()).lower()
+        except (OSError, ValueError):
+            pass
+        js_tests = [f for f in test_files if f.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"))]
+        quoted = " ".join(shlex.quote(f) if " " in f else f for f in js_tests[:10])
+        if "vitest" in script or "vitest" in deps_text:
+            return f"npx vitest run {quoted}".strip()
+        if "jest" in script or "jest" in deps_text:
+            return f"npx jest {quoted}".strip()
+        return f"node --test {quoted}".strip()
+    if stack == "go":
+        pkgs = sorted({f"./{Path(f).parent.as_posix()}" if "/" in f else "." for f in test_files if f.endswith("_test.go")})
+        return f"go test {' '.join(pkgs) if pkgs else './...'}"
+    if stack == "rust":
+        return "cargo test"
+    return None
+
+
+def classify_reproduction_failure(stack: str, exit_code: int, output: str) -> dict[str, Any]:
+    """Classify a base-commit reproduction run into VALID behavior failure vs INVALID setup/import error."""
+    if exit_code == 0:
+        return {
+            "valid": False,
+            "category": "passed_without_fix",
+            "signature": "",
+            "reason": "Test already passed on base commit without the fix.",
+        }
+    low = output.lower()
+    if "timed out" in low or "timeout" in low and "timeouterror" not in low:
+        return {"valid": False, "category": "invalid:timeout", "signature": "timeout", "reason": "Reproduction timed out."}
+    if exit_code == 127 or "command not found" in low or "not recognized as an internal or external command" in low:
+        return {"valid": False, "category": "invalid:command_not_found", "signature": "command_not_found", "reason": "Test runner not found."}
+
+    norm_stack = stack.lower()
+    if norm_stack == "python":
+        for pat, cat in (
+            (r"\b(?:ImportError|ModuleNotFoundError):", "invalid:import_error"),
+            (r"\b(?:SyntaxError|IndentationError):", "invalid:syntax_error"),
+            (r"\bERROR collecting\b", "invalid:collection_error"),
+            (r"fixture '.+?' not found", "invalid:fixture_error"),
+            (r"\bno tests ran\b", "invalid:no_tests"),
+        ):
+            m = re.search(pat, output, re.IGNORECASE)
+            if m:
+                return {"valid": False, "category": cat, "signature": m.group(0)[:120], "reason": f"Invalid Python reproduction ({cat})."}
+    elif norm_stack in ("node", "js", "javascript", "typescript"):
+        for pat, cat in (
+            (r"\b(?:ERR_MODULE_NOT_FOUND|Cannot find module)\b", "invalid:import_error"),
+            (r"\bSyntaxError:", "invalid:syntax_error"),
+            (r"\bNo tests found\b", "invalid:no_tests"),
+        ):
+            m = re.search(pat, output, re.IGNORECASE)
+            if m:
+                return {"valid": False, "category": cat, "signature": m.group(0)[:120], "reason": f"Invalid JS reproduction ({cat})."}
+    elif norm_stack == "go":
+        for pat, cat in (
+            (r"\[build failed\]", "invalid:compile_error"),
+            (r"\b(?:undefined:|cannot find package|syntax error:)", "invalid:compile_error"),
+        ):
+            m = re.search(pat, output, re.IGNORECASE)
+            if m:
+                return {"valid": False, "category": cat, "signature": m.group(0)[:120], "reason": f"Invalid Go reproduction ({cat})."}
+    elif norm_stack == "rust":
+        for pat, cat in (
+            (r"error\[E\d+\]:", "invalid:compile_error"),
+            (r"could not compile", "invalid:compile_error"),
+        ):
+            m = re.search(pat, output, re.IGNORECASE)
+            if m:
+                return {"valid": False, "category": cat, "signature": m.group(0)[:120], "reason": f"Invalid Rust reproduction ({cat})."}
+
+    sig_lines = [ln.strip() for ln in output.splitlines() if ln.strip() and any(k in ln for k in ("FAILED", "AssertionError", "ERR_ASSERTION", "--- FAIL:", "panicked at", "Error:", "E       "))][:4]
+    sig = " | ".join(sig_lines)[:240] or f"exit={exit_code}"
+    return {
+        "valid": True,
+        "category": "valid:behavior_failure",
+        "signature": sig,
+        "reason": "Test reproduced expected failure behavior on base commit.",
+    }
+
+
 def verify_new_tests_reproduce_bug(
     repo_dir: Path,
     base_sha: str,
@@ -867,11 +979,25 @@ def verify_new_tests_reproduce_bug(
     timeout_sec: int = 120,
     sandbox_mode: str = "local",
     require_container: bool = False,
-) -> tuple[bool | None, str]:
-    """Verify modified/added Python tests FAIL on base_sha before applying the fix (`I01`)."""
-    test_files = [f.replace("\\", "/") for f in changed_files if f.endswith(".py") and _is_test_path(f)]
+    return_details: bool = False,
+) -> tuple[bool | None, str] | tuple[bool | None, str, dict[str, Any]]:
+    """Verify modified/added tests FAIL validly on base_sha before applying the fix (`3.1`, `3.3`, `3.4`)."""
+    if is_docs_or_config_only(changed_files):
+        meta = {"classification": "skipped_non_code", "category": "docs_or_config_only", "signature": ""}
+        note = "Non-code/docs/config-only change; reproduction check skipped."
+        return (None, note, meta) if return_details else (None, note)
+
+    test_files = [f.replace("\\", "/") for f in changed_files if _is_test_path(f)]
     if not test_files or not base_sha:
-        return None, "No Python test file modified or added in patch."
+        meta = {"classification": "missing_test", "category": "no_test_modified", "signature": ""}
+        note = "No test file modified or added in patch."
+        return (False, note, meta) if return_details else (False, note)
+
+    stack = _detect_stack(repo_dir)
+    if stack not in ("python", "node", "go", "rust"):
+        meta = {"classification": "unsupported", "category": "unsupported_stack", "signature": ""}
+        note = f"reproduction_unavailable: unsupported stack '{stack}'."
+        return (False, note, meta) if return_details else (False, note)
 
     with (
         tempfile.TemporaryDirectory(prefix="oss_repro_wt_") as wt_root,
@@ -893,7 +1019,9 @@ def verify_new_tests_reproduce_bug(
             check=False,
         )
         if add_res.returncode != 0:
-            return None, f"Unable to create base worktree for reproduction check: {add_res.stderr.strip()[:200]}"
+            meta = {"classification": "invalid", "category": "worktree_error", "signature": ""}
+            note = f"Unable to create base worktree for reproduction check: {add_res.stderr.strip()[:200]}"
+            return (False, note, meta) if return_details else (False, note)
         try:
             for rel in test_files:
                 src = repo_dir / rel
@@ -909,18 +1037,25 @@ def verify_new_tests_reproduce_bug(
                 require_container=require_container,
             )
             portable = sandbox.kind == "docker-isolated"
-            quoted_tests = " ".join(shlex.quote(f) if " " in f else f for f in test_files)
-            pytest_prefix = _local_pytest_command(wt_dir if (wt_dir / ".venv").exists() else repo_dir, portable=portable)
-            res = sandbox.run(f"{pytest_prefix} {quoted_tests}", cwd=wt_dir, timeout_sec=timeout_sec)
-            if res.exit_code != 0:
-                return (
-                    True,
-                    f"New/updated test(s) reproduced failure on {base_sha[:8]} before fix (exit {res.exit_code}).",
-                )
-            return (
-                False,
-                f"New/updated test(s) ALREADY PASSED on {base_sha[:8]} without the fix.",
+            repro_cmd = detect_reproduction_command(
+                wt_dir if (wt_dir / ".venv").exists() else repo_dir,
+                test_files,
+                portable=portable,
             )
+            if not repro_cmd:
+                meta = {"classification": "unsupported", "category": "unsupported_stack", "signature": ""}
+                note = "reproduction_unavailable: no test command detected."
+                return (False, note, meta) if return_details else (False, note)
+            res = sandbox.run(repro_cmd, cwd=wt_dir, timeout_sec=timeout_sec)
+            cls = classify_reproduction_failure(stack, res.exit_code, res.output_tail)
+            if cls["valid"]:
+                meta = {"classification": "valid", "category": cls["category"], "signature": cls["signature"]}
+                note = f"Valid reproduction on {base_sha[:8]} ({cls['category']}): {cls['signature']}"
+                return (True, note, meta) if return_details else (True, note)
+            classification = "passed_without_fix" if cls["category"] == "passed_without_fix" else "invalid"
+            meta = {"classification": classification, "category": cls["category"], "signature": cls["signature"]}
+            note = f"Invalid reproduction ({cls['category']}): {cls['reason']}"
+            return (False, note, meta) if return_details else (False, note)
         finally:
             subprocess.run(
                 [*git_base, "worktree", "remove", "--force", str(wt_dir)],

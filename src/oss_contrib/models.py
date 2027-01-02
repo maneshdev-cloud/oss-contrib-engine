@@ -63,6 +63,8 @@ class RunStatus(str, Enum):
     SOLVED = "solved"
     FAILED_VERIFICATION = "failed_verification"
     NEEDS_ENV_FIX = "needs_env_fix"
+    NO_CONFIDENT_FIX = "no_confident_fix"
+    NEEDS_MAINTAINER = "needs_maintainer"
     WAITING = "waiting"
     PAUSED_CREDITS = "paused_credits"
     AWAITING_APPROVAL = "awaiting_approval"
@@ -278,6 +280,9 @@ class VerificationReport(BaseModel):
     env_error: bool = False
     reproduction_verified: bool | None = None
     reproduction_note: str = ""
+    reproduction_signature: str = ""
+    reproduction_classification: str = ""
+    no_repro_reason: str = ""
 
 
 class EditPlan(BaseModel):
@@ -349,6 +354,7 @@ class TelemetryStats(BaseModel):
     prompt_hash: str = ""
     tool_versions: dict[str, str] = Field(default_factory=dict)
     denied_actions: list[dict[str, Any]] = Field(default_factory=list)
+    reproduction_reasons: dict[str, int] = Field(default_factory=dict)
     unsafe_permissions: bool = False
 
 
